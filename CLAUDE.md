@@ -114,6 +114,55 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   `GRADE_MODEL` env take either form. Embeddings always need ollama (`nomic-embed-text`).
 - CI: `cargo test` on push/PR (`.github/workflows/ci.yml`).
 
+## Usage analytics (local only) — LOG EVERYTHING RELEVANT
+
+`src/analytics.rs` keeps an append-only event log at `$MEMORY_DIR/.events.jsonl`. It never leaves
+the machine: no network call reads or sends it, ever. It is how we prove a change made endoxa
+better instead of guessing, so **anything a change does that could matter must be logged.**
+
+- **What's there.** Every line has `at`, `t` (epoch secs), `cmd`, `session`, `arm`, `repo`, `branch`,
+  `ms`, plus per-command fields:
+  - recall: `recall` (id `rXXXXXX`), `hits` (ids in printed rank order), `mode`
+    (semantic|lexical), `top`, `dropped`, `words`, `asked`.
+  - expand: `id`, `neighbors`, `from` (hit|neighbor|cold), `rank`, `depth`, `recall`.
+    These chain into drill-downs.
+  - remember: `scope`, `kind`, `prejudge` (accepted|rejected|unavailable), `linked`, `supersedes`.
+  - rate: `recall`, `labels` [{rank,id,label}], `verdict`, `note`.
+  - ask, forget.
+- **Sessions and arms.** The session id comes from `MEM_SESSION`, else `CLAUDE_SESSION_ID`, else
+  `CLAUDE_CODE_SESSION_ID`. Set `[analytics] experiment = "<name>"` and each session gets the arm
+  "on" or "off" from a hash of its id. `MEM_ARM` forces the arm. A feature under A/B test reads
+  `analytics::arm()` and acts only on "on".
+- **Rating.** Recall asks for a rating on 1 recall in `[analytics] every` (default 3, 1 = every
+  recall, 0 = never). It asks only where an agent is reading: a session id is set or `CLAUDECODE` is.
+  The rating is `mem rate [rXXXXXX] 1:used 2:irrelevant *:stale --verdict answered|partial|missed`.
+  The labels are used · relevant · irrelevant · stale · wrong.
+- **Report.** `mem stats [--by arm|session|week|repo] [--since DAYS] [--repo ID]` shows:
+  - recall: count, p50/p90 ms, zero-hit %, lexical-fallback %, re-query % (another recall within
+    120 s in the same session)
+  - drill-downs: expanded-after-recall %, expands from a hit / deeper / cold, mean hit rank, max depth
+  - rating: rated precision ((used+relevant)/labeled), used %, stale/wrong, verdicts
+  - remember: count, prejudge rejected/unavailable %
+  - ask and forget counts
+
+Rules when you change `mem`:
+- **New user-facing command:** start an `analytics::Event` at the top. Set fields as you go. The
+  line is written on drop. Call `ev.finish()` before any `process::exit`, because exit skips drops.
+- **New feature, hook, nudge, pass or fallback:** log that it fired, what it surfaced (ids, scores,
+  counts), what it skipped and why, and which arm it ran in. If you can't measure it, you can't
+  calibrate it.
+- **New outcome worth tracking:** add it to `mem stats`, and add it to `tests/analytics.rs`.
+- **Cost:** a command never reads `.events.jsonl`. Anything it needs from earlier calls, such as the
+  rating default or drill-down chaining, goes in the bounded `.analytics-state.json`. Only
+  `mem stats` reads the log.
+- **Privacy:** log ids, numbers and enums only. Query and belief text go in only through
+  `ev.text()`, which keeps them only when `[analytics] text = true`. The store can hold private
+  memory, and so can the log.
+- **Schema:** add fields, and never rename or repurpose one. The stats reader treats a missing
+  field as absent, so old logs keep working.
+- **Evidence:** a PR that claims an improvement quotes `mem stats` before and after, or explains
+  why it can't. A/B claims use `--by arm`.
+
 ## Design docs & open questions
 
 - **`docs/design/belief-memory.md`** is the main design doc (the thesis, layers, edge taxonomy,
