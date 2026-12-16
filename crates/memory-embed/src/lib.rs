@@ -248,7 +248,12 @@ pub fn extract_json(text: &str) -> Result<Value, String> {
 /// One-shot structured chat against an Ollama generation model (e.g. qwen2.5). Forces JSON
 /// output (`format: json`, temperature 0) and returns the parsed object. Used by the judgment
 /// linker. Errors (ollama down, model not pulled, non-JSON) come back as strings.
+///
+/// The context window is capped (`MEM_OLLAMA_NUM_CTX`, default 8192): every endoxa prompt is short,
+/// and ollama's default for many models (32K) makes a 14B judge reserve ~11 GB, which evicted
+/// everything else on a 32 GB laptop each consolidation pass.
 fn ollama_chat_json(url: &str, model: &str, system: &str, user: &str) -> Result<Value, String> {
+    let num_ctx: u32 = std::env::var("MEM_OLLAMA_NUM_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(8192);
     let body = json!({
         "model": model,
         "messages": [
@@ -257,7 +262,7 @@ fn ollama_chat_json(url: &str, model: &str, system: &str, user: &str) -> Result<
         ],
         "stream": false,
         "format": "json",
-        "options": { "temperature": 0 }
+        "options": { "temperature": 0, "num_ctx": num_ctx }
     })
     .to_string();
     let mut child = Command::new("curl")
