@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 mod context;
+mod hooks;
 mod plan;
 mod prejudge;
 mod promote;
@@ -34,6 +35,7 @@ struct Settings {
     recall: RecallSettings,
     remember: RememberSettings,
     worker: worker::WorkerSettings,
+    hooks: hooks::HookSettings,
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,7 +75,12 @@ impl Default for RecallSettings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { recall: RecallSettings::default(), remember: RememberSettings::default(), worker: worker::WorkerSettings::default() }
+        Settings {
+            recall: RecallSettings::default(),
+            remember: RememberSettings::default(),
+            worker: worker::WorkerSettings::default(),
+            hooks: hooks::HookSettings::default(),
+        }
     }
 }
 
@@ -133,7 +140,7 @@ fn main() {
         Cmd::InternalWorker { limit, cli, promote: false } => worker::run_worker(limit, cli),
         Cmd::InternalWorker { promote: true, .. } => worker::run_promote_only(),
         Cmd::Plan { action: None } => plan::cmd_list(),
-        Cmd::Plan { action: Some(cli::PlanCmd::Hook) } => plan::cmd_hook(),
+        Cmd::Plan { action: Some(cli::PlanCmd::Hook) } | Cmd::Hook => hooks::cmd_hook(),
         Cmd::Plan { action: Some(cli::PlanCmd::Resolve { reference, dead_end, confirmed, dropped, body }) } => {
             let outcome = match (dead_end, confirmed, dropped) {
                 (Some(w), _, _) => plan::Outcome::DeadEnd(w),

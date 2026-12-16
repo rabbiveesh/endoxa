@@ -25,9 +25,8 @@
 
 use crate::{belief_md, content_id, iso_now, slugify, store_dir, truncate, Aspects, Graph};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::Path;
 
 const STATE_FILE: &str = ".plan-state.json";
@@ -139,33 +138,17 @@ pub fn classify(subject: &str) -> Option<(&'static str, String)> {
 
 // --- the hook -------------------------------------------------------------------------------
 
-/// `mem plan hook`: one Claude Code hook event on stdin, an answer (or nothing) on stdout. Never
-/// fails the agent's action on our account: any problem here exits 0 silently.
-pub fn cmd_hook() {
-    let mut raw = String::new();
-    if std::io::stdin().read_to_string(&mut raw).is_err() {
-        return;
-    }
-    let Ok(ev) = serde_json::from_str::<Value>(&raw) else { return };
-    if let Some(cwd) = ev.get("cwd").and_then(Value::as_str) {
-        let _ = std::env::set_current_dir(cwd);
-    }
-    if let Some(out) = handle(&ev) {
-        println!("{out}");
-    }
-}
-
-fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+pub fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
-/// The hook's stdout for `ev`, if any. Split out so tests can drive it without stdin.
-fn handle(ev: &Value) -> Option<String> {
+/// The plan hooks' answer to one event (see `hooks.rs`, which wraps it for Claude Code).
+pub fn handle(ev: &Value) -> Option<Reply> {
     let dir = store_dir();
     let session_id = s(ev, "session_id").to_string();
     let event = s(ev, "hook_event_name");
     match event {
-        "SessionStart" => session_start(&dir).map(|ctx| json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}).to_string()),
+        "SessionStart" => session_start(&dir).map(Reply::Context),
         "TaskCreated" => {
             let key = format!("task:{}", s(ev, "task_id"));
             planned(&dir, &session_id, &key, s(ev, "task_subject"), s(ev, "task_description"));
@@ -173,8 +156,7 @@ fn handle(ev: &Value) -> Option<String> {
         }
         "TaskCompleted" => {
             let key = format!("task:{}", s(ev, "task_id"));
-            closing(&dir, &session_id, &key, s(ev, "task_subject"), s(ev, "task_description"), "completed")
-                .map(|reason| json!({"decision": "block", "reason": reason}).to_string())
+            closing(&dir, &session_id, &key, s(ev, "task_subject"), s(ev, "task_description"), "completed").map(Reply::Block)
         }
         "PostToolUse" => {
             let input = ev.get("tool_input").cloned().unwrap_or(Value::Null);
@@ -193,10 +175,28 @@ fn handle(ev: &Value) -> Option<String> {
                 }
                 _ => None,
             };
-            ctx.map(|c| json!({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": c}}).to_string())
+            ctx.map(Reply::Context)
         }
         _ => None,
     }
+}
+
+/// What a hook hands back: context for Claude, or (TaskCompleted only) a hold with a reason.
+pub enum Reply {
+    Context(String),
+    Block(String),
+}
+
+/// Unresolved leads this session asked about (for the Stop hook's "lead left hanging").
+pub fn asked_unresolved(session_id: &str) -> Vec<(String, String)> {
+    let dir = store_dir();
+    let st = load_state(&dir);
+    let Some(sess) = st.sessions.get(session_id) else { return Vec::new() };
+    sess.items
+        .values()
+        .filter(|i| i.asked && !i.resolved && i.belief.as_deref().is_some_and(|id| lead_open(&dir, id)))
+        .map(|i| (i.slug.clone().unwrap_or_default(), i.subject.clone()))
+        .collect()
 }
 
 /// A plan item appeared. A lead becomes a belief (once); a step is only remembered as a step.

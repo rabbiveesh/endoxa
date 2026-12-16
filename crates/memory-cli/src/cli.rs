@@ -185,6 +185,9 @@ pub enum Cmd {
         #[arg(long, conflicts_with_all = ["limit", "cli"])]
         promote: bool,
     },
+    /// The Claude Code hook entry point: one hook event as JSON on stdin (plugins/endoxa)
+    #[command(hide = true)]
+    Hook,
     /// Open leads from plans; `resolve` records what came of one (dead end, finding, dropped)
     Plan {
         #[command(subcommand)]
@@ -217,7 +220,7 @@ pub enum PlanCmd {
         #[arg(long, value_name = "B", default_value = "", allow_hyphen_values = true)]
         body: String,
     },
-    /// The Claude Code hook entry point: one hook event as JSON on stdin
+    /// Older name for `mem hook`
     #[command(hide = true)]
     Hook,
 }
