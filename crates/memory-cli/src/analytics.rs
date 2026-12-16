@@ -429,6 +429,7 @@ struct Group {
     asks: usize,
     forgets: usize,
     starts: usize,
+    turns: usize,
     fired: BTreeMap<String, usize>,
     held: usize,
 }
@@ -587,6 +588,9 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 if e["event"] == "SessionStart" {
                     g.starts += 1;
                 }
+                if e["event"] == "Stop" {
+                    g.turns += 1;
+                }
                 for f in e["fired"].as_array().into_iter().flatten() {
                     *g.fired.entry(f.as_str().unwrap_or("").to_string()).or_default() += 1;
                 }
@@ -646,8 +650,9 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
         if g.starts + g.fired.len() > 0 {
             let fired: Vec<String> = g.fired.iter().map(|(k, n)| format!("{k} {n}")).collect();
             println!(
-                "  hooks     {} session start(s) · fired: {} · held back (off arm) {}",
+                "  hooks     {} session start(s) · {} turn end(s) · fired: {} · held back (off arm) {}",
                 g.starts,
+                g.turns,
                 if fired.is_empty() { "none".into() } else { fired.join(", ") },
                 g.held
             );
