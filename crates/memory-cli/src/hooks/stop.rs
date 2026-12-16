@@ -120,6 +120,10 @@ pub fn evaluate(ev: &Value, sess: &mut Session, cfg: &HookSettings) -> Option<(&
 
 pub fn handle(ev: &Value, sess: &mut Session, cfg: &HookSettings) -> Option<String> {
     let out = evaluate(ev, sess, cfg);
+    // Every turn end is logged (the denominator for how often a nudge gets a chance).
+    if s(ev, "hook_event_name") == "Stop" {
+        super::note("turn", sess.tool_calls.saturating_sub(sess.last_stop));
+    }
     if let Some((signal, _)) = &out {
         super::note("signal", *signal);
     }
