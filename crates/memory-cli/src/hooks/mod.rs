@@ -551,7 +551,8 @@ pub fn cmd_hook() {
     if let Some(id) = ev.get("session_id").and_then(Value::as_str).filter(|v| !v.is_empty()) {
         std::env::set_var("MEM_SESSION", id);
     }
-    if let Some(cwd) = ev.get("cwd").and_then(Value::as_str) {
+    // CwdChanged: the session is in the new folder now.
+    if let Some(cwd) = ev.get("new_cwd").or_else(|| ev.get("cwd")).and_then(Value::as_str) {
         let _ = std::env::set_current_dir(cwd);
     }
     if let Some(out) = handle(&ev) {
