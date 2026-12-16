@@ -15,15 +15,17 @@
 //! rejections, nothing-found exits) are ignored; a miss is silent.
 //!
 //! Calibrated 2026-12-16 on 40 real sessions (256 failures): with nomic, unrelated text scores
-//! 0.60–0.70 and only 0.75+ was reliably relevant, so the bar is 0.75. `quick_recall` adds the
-//! rest: 3+ content words in the query, a margin over the next hits, 3+ shared words lexically.
+//! 0.60–0.70 and only 0.75+ was reliably relevant. `quick_recall` adds the rest: 3+ content words
+//! in the query, a margin over the next hits, 3+ shared words lexically. Round 2 (80 sessions, bar
+//! 0.75 with the margin): 15 surfaced, ~11 relevant; the 0.70–0.75 band was ~50% relevant, so with
+//! the margin rule in place the bar is 0.72.
 
 use super::{first_error_line, quick_recall, HookSettings, Hit, Session};
 use crate::plan::s;
 use serde_json::Value;
 
 /// Similarity a hit needs (cosine when embeddings answered, word overlap otherwise).
-const SEMANTIC_BAR: f32 = 0.75;
+const SEMANTIC_BAR: f32 = 0.72;
 const LEXICAL_BAR: f32 = 0.5;
 /// How much lower the bar is for beliefs written to be acted on.
 const TRAP_BONUS: f32 = 0.04;
