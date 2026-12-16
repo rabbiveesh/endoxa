@@ -36,7 +36,6 @@ pub fn handle(ev: &Value, sess: &mut Session, _cfg: &HookSettings) -> Option<Str
     let passing: Vec<_> = hits.into_iter().filter(|h| h.4 >= bar - if h.3 == "rule" { RULE_BONUS } else { 0.0 }).collect();
     let fresh = sess.fresh(passing.iter().map(|h| h.0.clone()));
     let shown: Vec<_> = passing.into_iter().filter(|h| fresh.contains(&h.0)).take(MAX).collect();
-    super::note("mode", if semantic { "semantic" } else { "lexical" });
     super::note("top", top);
     super::note("surfaced", shown.iter().map(|h| h.0.clone()).collect::<Vec<_>>());
     super::note("scores", shown.iter().map(|h| (h.4 * 1000.0).round() / 1000.0).collect::<Vec<_>>());
@@ -56,7 +55,6 @@ const APP_MESSAGES: &[&str] = &[
     "[request interrupted",
     "this session is being continued",
     "the app was quit",
-    "background (from the session",
     "caveat: the messages below",
 ];
 
@@ -76,7 +74,11 @@ fn strip_trailing_tags(p: &str) -> &str {
 
 /// The prompt as a query, or None when it isn't something a person typed worth recalling on.
 pub fn typed_prompt(prompt: &str) -> Option<String> {
-    let p = strip_trailing_tags(prompt.trim());
+    let mut p = strip_trailing_tags(prompt.trim());
+    // A task brief handed over from another session is real work; only its header line is stock.
+    if p.to_lowercase().starts_with("background (from the session") {
+        p = p.split_once('\n').map(|(_, rest)| rest.trim()).unwrap_or("");
+    }
     let lower = p.to_lowercase();
     if p.starts_with('<') || p.starts_with('/') || APP_MESSAGES.iter().any(|m| lower.starts_with(m)) {
         return None;
@@ -113,6 +115,10 @@ mod tests {
         assert_eq!(typed_prompt("/deploy staging now"), None);
         assert_eq!(typed_prompt("ok go"), None);
         assert_eq!(typed_prompt("[Request interrupted by user for tool use]"), None);
+        assert_eq!(
+            typed_prompt("Background (from the session that started this one):\nmove the admin panel behind the WAF allowlist").as_deref(),
+            Some("move the admin panel behind the WAF allowlist")
+        );
         assert_eq!(typed_prompt("This session is being continued from a previous conversation that ran out of context."), None);
         assert_eq!(
             typed_prompt("why is the monitor flapping again?\n<widget_context_hint>\ndatadog dashboards\n</widget_context_hint>").as_deref(),
