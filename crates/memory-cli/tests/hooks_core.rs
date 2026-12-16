@@ -10,7 +10,13 @@ fn the_session_record_tracks_failures_passes_writes_and_repos() {
     let a = sb.repo("alpha");
     let b = sb.repo("beta");
     assert_eq!(sb.hook(&a, bash_fail("s1", "cargo test -p foo", "Exit code 101\nerror[E0425]: cannot find value `x`")), "");
+    // a retry with no change in between isn't a pass; one after an edit is
     sb.hook(&a, bash_ok("s1", "cargo test -p foo"));
+    assert_eq!(sb.state()["sessions"]["s1"]["failures"][0]["passed"], false);
+    sb.hook(&a, json!({"session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": "Edit", "tool_input": {"file_path": "src/lib.rs"}}));
+    sb.hook(&a, bash_ok("s1", "cd crates/foo; cargo test 2>&1 | tail -3"));
+    // a nothing-found exit isn't a failure at all
+    sb.hook(&a, bash_fail("s1", "grep -r nope .", "Exit code 1"));
     sb.hook(&a, bash_ok("s1", "mem remember 'x is y'"));
     sb.hook(&b, bash_ok("s1", "ls"));
     let st = sb.state();
@@ -18,6 +24,7 @@ fn the_session_record_tracks_failures_passes_writes_and_repos() {
     assert_eq!(s["failures"][0]["key"], "cargo test");
     assert_eq!(s["failures"][0]["first_line"], "error[E0425]: cannot find value `x`");
     assert_eq!(s["failures"][0]["passed"], true);
+    assert_eq!(s["failures"].as_array().unwrap().len(), 1);
     assert_eq!(s["mem_writes"], 1);
     assert_eq!(s["repos"], json!(["alpha", "beta"]));
     assert_eq!(st["repo_pairs"]["alpha|beta"], 1);
