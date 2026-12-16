@@ -121,6 +121,8 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   (verdict: flat files win today; binary vector sidecar first, DuckDB+vss past a few thousand beliefs).
 - `docs/design/open-questions-eval.md` — the empirical settlement of the HOLEs (the experiment map +
   verdicts V1–V6). Read this before re-opening any HOLE.
+- `docs/design/aspects.md` — named belief aspects (kind, grounding, force, temporality, generality…)
+  from a judge pass over two live stores, plus the soft-worlds proposal (branch = weight, not wall).
 - `docs/design/next-experiments.md` — the ordered action queue the verdicts force (implement winners
   N1–N4, close gaps N5–N7, run the Linker A/B N8). The "what to do next" doc.
 
