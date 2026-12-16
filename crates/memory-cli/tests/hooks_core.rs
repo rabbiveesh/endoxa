@@ -64,5 +64,5 @@ fn session_start_exports_the_session_and_hooks_log_their_arm() {
     assert_eq!(ev[0]["held"], false, "plan context is a write convention, not a held-back nudge");
 
     let stats = sb.mem(&a, &["stats", "--by", "arm"]);
-    assert!(stats.contains("1 session start(s) · fired: plan 1"), "{stats}");
+    assert!(stats.contains("1 session start(s) · 0 turn end(s) · fired: plan 1"), "{stats}");
 }
