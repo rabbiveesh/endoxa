@@ -11,7 +11,7 @@ mod cli;
 
 use memory_consolidate::{novelty_pair_key, Consolidator, NoveltyDreamer, Orchestrator, ProbeRecord, Reducer, SweepVerdict, Sweeper};
 use memory_core::{
-    content_id, cosine, iso_now, Belief, Cadence, Confidence, EdgeKind, Graph, Hint, LinkCtx,
+    Aspects, content_id, cosine, iso_now, Belief, Cadence, Confidence, EdgeKind, Graph, Hint, LinkCtx,
     LinkProposal, Relation, StructuralConfidence,
 };
 use serde::Deserialize;
@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 
+mod prejudge;
 mod promote;
 mod worker;
 mod worlds;
@@ -29,7 +30,24 @@ mod worlds;
 #[serde(default)]
 struct Settings {
     recall: RecallSettings,
+    remember: RememberSettings,
     worker: worker::WorkerSettings,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+struct RememberSettings {
+    /// Judge each new belief before storing it: reject bundles of several claims, fill in the
+    /// aspects the author didn't give. Env: `MEM_REMEMBER_PREJUDGE=false`.
+    prejudge: bool,
+    /// The prejudge model ref (provider seam). `PREJUDGE_MODEL` env overrides.
+    prejudge_model: String,
+}
+
+impl Default for RememberSettings {
+    fn default() -> Self {
+        RememberSettings { prejudge: true, prejudge_model: "claude:sonnet".into() }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -37,17 +55,20 @@ struct Settings {
 struct RecallSettings {
     /// L1 serendipity: push a cross-domain bridge line after recall hits.
     bridges: bool,
+    /// The security context reads run in: public | team | private. Beliefs whose audience is
+    /// above it are invisible (untagged = private). Env: `MEM_RECALL_AUDIENCE=team`.
+    audience: String,
 }
 
 impl Default for RecallSettings {
     fn default() -> Self {
-        RecallSettings { bridges: true }
+        RecallSettings { bridges: true, audience: "private".into() }
     }
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { recall: RecallSettings::default(), worker: worker::WorkerSettings::default() }
+        Settings { recall: RecallSettings::default(), remember: RememberSettings::default(), worker: worker::WorkerSettings::default() }
     }
 }
 
@@ -83,8 +104,8 @@ fn main() {
     use cli::{Cli, Cmd};
     use clap::Parser;
     match Cli::parse().command {
-        Cmd::Remember { claim, supersedes, global, refs, body } => {
-            cmd_remember(claim.join(" "), supersedes, global, refs, body)
+        Cmd::Remember { claim, supersedes, global, refs, body, aspects, no_prejudge } => {
+            cmd_remember(claim.join(" "), supersedes, global, refs, body, aspects, no_prejudge)
         }
         Cmd::Recall { query, limit, no_bridges } => cmd_recall(query.join(" "), limit, no_bridges),
         Cmd::Expand { reference } => cmd_expand(reference),
@@ -113,18 +134,66 @@ fn main() {
 
 // --- commands --------------------------------------------------------------------------
 
-fn cmd_remember(claim: String, supersedes: Option<String>, global: bool, refs: Vec<String>, body: String) {
+fn cmd_remember(
+    claim: String,
+    supersedes: Option<String>,
+    global: bool,
+    refs: Vec<String>,
+    body: String,
+    flags: cli::AspectArgs,
+    no_prejudge: bool,
+) {
     if claim.trim().is_empty() {
         eprintln!("remember needs a claim");
         std::process::exit(2);
     }
+    let mut aspects = match author_aspects(&flags) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
 
     let dir = store_dir();
     let scope = write_scope(global);
+
+    // PREJUDGE: one claim per belief, aspects filled before the belief exists (cheap to get right
+    // now, append-only forever after). A bundle is rejected with the split ready to run; an
+    // unreachable judge never blocks a write.
+    let settings = load_settings().remember;
+    if settings.prejudge && !no_prejudge {
+        let model = std::env::var("PREJUDGE_MODEL").unwrap_or(settings.prejudge_model);
+        match prejudge::judge(&model, claim.trim(), &body, &scope, &aspects) {
+            Ok(v) if !v.single_claim => {
+                eprintln!("not stored: this packs {} separate claims. {}", v.claims.len().max(2), v.reason);
+                eprintln!("Store each one on its own (evidence and rationale go in --body):");
+                for c in &v.claims {
+                    eprintln!("  mem remember {}", shell_quote(c));
+                }
+                std::process::exit(3);
+            }
+            Ok(v) => {
+                let by_author = !aspects.is_empty();
+                aspects.fill_from(&v.aspects);
+                aspects.tagged_by = Some(if by_author { format!("author+judge:{model}") } else { format!("judge:{model}") });
+            }
+            Err(e) => {
+                eprintln!("note: prejudge unavailable ({}); stored without the one-claim check", truncate(&e, 120));
+            }
+        }
+    }
+    if aspects.tagged_by.is_none() && !aspects.is_empty() {
+        aspects.tagged_by = Some("author".into());
+    }
+
     let txn = iso_now();
+    if aspects.temporality.as_deref() == Some("snapshot") && aspects.as_of.is_none() {
+        aspects.as_of = Some(txn[..10].to_string()); // a snapshot is "as of now" unless told otherwise
+    }
     let id = content_id(&format!("{}|{txn}", claim.trim()));
     let slug = slugify(claim.trim());
-    let md = belief_md(&id, &slug, &scope, claim.trim(), &refs, &body, &txn);
+    let md = belief_md(&id, &slug, &scope, claim.trim(), &refs, &body, &txn, &aspects);
     if let Err(e) = std::fs::write(dir.join(format!("{id}.md")), md) {
         eprintln!("failed to write: {e}");
         std::process::exit(1);
@@ -136,7 +205,8 @@ fn cmd_remember(claim: String, supersedes: Option<String>, global: bool, refs: V
         .collect();
     let linked = consolidate(&dir, &id, &scope, &hints);
     let note = if linked > 0 { format!(" — Linker drew {linked} edge(s)") } else { String::new() };
-    println!("remembered {id} [{slug}] in scope={scope}{note}");
+    let tags = aspect_tags(&aspects, true);
+    println!("remembered {id} [{slug}] in scope={scope}{note}{}", if tags.is_empty() { String::new() } else { format!("  {tags}") });
     // Lazy background work: writes are the intent signal. Count this one; if the sleep-stage
     // threshold trips, kick a detached `mem __worker` (never blocks or breaks the foreground).
     worker::note_writes_and_kick(&dir, 1);
@@ -268,9 +338,11 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
             Some(n) if *n > 0 => format!("  ⊕{n} dup"),
             _ => String::new(),
         };
+        let aspects = sg.by_id(id).map(|b| aspect_tags(&b.aspects, false)).unwrap_or_default();
+        let aspects = if aspects.is_empty() { String::new() } else { format!("  {aspects}") };
         match score {
-            Some(s) => println!("• ({s:.2}) [{slug}] {claim}{tag}{dup}{warn}"),
-            None => println!("• [{slug}] {claim}{tag}{dup}{warn}"),
+            Some(s) => println!("• ({s:.2}) [{slug}] {claim}{aspects}{tag}{dup}{warn}"),
+            None => println!("• [{slug}] {claim}{aspects}{tag}{dup}{warn}"),
         }
     }
     if any_expandable {
@@ -339,7 +411,9 @@ fn cmd_expand(reference: String) {
         return;
     };
     let target = sg.by_id(&id).unwrap();
-    println!("[{}] {}\n", target.slug, target.claim);
+    println!("[{}] {}", target.slug, target.claim);
+    let tags = aspect_tags(&target.aspects, true);
+    println!("{}\n", if tags.is_empty() { "(no aspects recorded)".to_string() } else { tags });
 
     let defeated = sg.defeated();
     let adj = sg.adjacency(&defeated);
@@ -810,8 +884,8 @@ fn cmd_forget(reference: String, reason: String) {
 
 /// Like `belief_md`, but stamps `derived_from: [<origin>]` so a promoted canon belief points back
 /// at its branch original (provenance / reliving). Format otherwise matches `remember`.
-fn promoted_belief_md(id: &str, slug: &str, scope: &str, claim: &str, body: &str, txn: &str, origin: &str) -> String {
-    let base = belief_md(id, slug, scope, claim, &[], body, txn);
+fn promoted_belief_md(id: &str, slug: &str, scope: &str, claim: &str, body: &str, txn: &str, origin: &str, aspects: &Aspects) -> String {
+    let base = belief_md(id, slug, scope, claim, &[], body, txn, aspects);
     base.replace("  derived_from: []\n", &format!("  derived_from:\n    - {origin}\n"))
 }
 
@@ -1945,6 +2019,8 @@ fn onboard_belief_md(id: &str, scope: &str, d: &memory_onboard::Draft, model: &s
         "confidence:\n  directness: inferred\n  observation_count: 1\n  source_weight: 0.5\n  asserted: {:.2}\n",
         d.asserted
     ));
+    // Mined from this repo's history: repo knowledge, shareable with the team that owns the repo.
+    fm.push_str(&format!("aspects:\n  grounding: mined\n  generality: repo\n  audience: team\n  tagged_by: onboard:{model}\n"));
     // TIER-2 deficiency envelope (§3b): emitted only for debt drafts that yielded a forcing
     // constraint. Orthogonal to confidence — this belief is true AND a known compromise.
     if !d.def_forcing.is_empty() {
@@ -2145,6 +2221,94 @@ fn write_scope(global: bool) -> String {
 
 /// A belief's scope as recall/promote see it: its stored scope, with `scope-aliases.json` applied
 /// (written by `mem scope adopt`). Belief files are never rewritten; aliases re-home old scopes.
+/// The aspects the author gave: `MEM_ASPECTS` session defaults (`key=value,…`, e.g. set once at
+/// the start of a piece of work: `MEM_ASPECTS="context=staging,audience=team"`), then flags,
+/// which win. `--until` implies `temporality: until`, `--as-of` implies `snapshot`.
+fn author_aspects(flags: &cli::AspectArgs) -> Result<Aspects, String> {
+    let mut a = Aspects::default();
+    if let Ok(defaults) = std::env::var("MEM_ASPECTS") {
+        for pair in defaults.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').ok_or_else(|| format!("MEM_ASPECTS: `{pair}` is not key=value"))?;
+            a.set(k, v).map_err(|e| format!("MEM_ASPECTS: {e}"))?;
+        }
+    }
+    let given: [(&str, &Option<String>); 9] = [
+        ("kind", &flags.kind),
+        ("grounding", &flags.grounding),
+        ("force", &flags.force),
+        ("temporality", &flags.temporality),
+        ("generality", &flags.generality),
+        ("audience", &flags.audience),
+        ("context", &flags.context),
+        ("until", &flags.until),
+        ("as_of", &flags.as_of),
+    ];
+    for (k, v) in given {
+        if let Some(v) = v {
+            a.set(k, v).map_err(|e| format!("--{}: {e}", k.replace('_', "-")))?;
+        }
+    }
+    if flags.negative {
+        a.negative = true;
+    }
+    if a.until.is_some() && a.temporality.is_none() {
+        a.temporality = Some("until".into());
+    }
+    if a.as_of.is_some() && a.temporality.is_none() {
+        a.temporality = Some("snapshot".into());
+    }
+    Ok(a)
+}
+
+/// Compact aspect tags for display. `all` = every recorded aspect (remember/expand); otherwise
+/// only the ones that change how to read a hit (recall): non-finding kinds, shaky grounding,
+/// imperative force, time-bound validity, context, negative results, non-default audience.
+fn aspect_tags(a: &Aspects, all: bool) -> String {
+    let mut t: Vec<String> = Vec::new();
+    if let Some(k) = &a.kind {
+        if all || k != "finding" {
+            t.push(k.clone());
+        }
+    }
+    if let Some(g) = &a.grounding {
+        if all || matches!(g.as_str(), "inferred" | "hypothesis" | "mined") {
+            t.push(g.replace('_', " "));
+        }
+    }
+    if let Some(f) = &a.force {
+        if all || matches!(f.as_str(), "must" | "should") {
+            t.push(f.clone());
+        }
+    }
+    match a.temporality.as_deref() {
+        Some("snapshot") => t.push(format!("as of {}", a.as_of.as_deref().unwrap_or("?"))),
+        Some("until") => t.push(format!("until {}", a.until.as_deref().unwrap_or("?"))),
+        Some(other) if all => t.push(other.into()),
+        _ => {}
+    }
+    if all {
+        if let Some(g) = &a.generality {
+            t.push(g.replace('_', "-"));
+        }
+    }
+    if let Some(c) = &a.context {
+        t.push(format!("@{c}"));
+    }
+    if a.negative {
+        t.push("ruled out".into());
+    }
+    match a.audience.as_deref() {
+        Some(au) if all || au != "team" => t.push(au.into()),
+        _ => {}
+    }
+    if t.is_empty() { String::new() } else { format!("‹{}›", t.join(" · ")) }
+}
+
+/// Single-quote for a copy-pasteable shell line.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 fn belief_scope(b: &Belief) -> std::borrow::Cow<'_, str> {
     if b.scope.is_empty() {
         return "global".into();
@@ -2209,6 +2373,27 @@ fn normalize_scope<'a>(raw: &'a str, aliases: &HashMap<String, String>) -> std::
 /// Clone the in-scope beliefs (content + edge-beliefs) into a sub-graph, so frontier
 /// resolution is scope-relative — branch-scoped supersedes only bite when that branch is active.
 fn scoped_graph(g: &Graph, scopes: &[String]) -> Graph {
+    let clearance = Aspects::audience_rank(&load_settings().recall.audience);
+    let in_scope = scoped_graph_unfiltered(g, scopes);
+    if clearance >= Aspects::audience_rank("private") {
+        return in_scope;
+    }
+    // A less trusted context: drop content above the clearance, then any edge touching it.
+    let hidden: std::collections::HashSet<String> = in_scope
+        .iter()
+        .filter(|b| b.relation.is_none() && Aspects::audience_rank(b.aspects.audience()) > clearance)
+        .map(|b| b.id.clone())
+        .collect();
+    let kept: Vec<Belief> = in_scope
+        .iter()
+        .filter(|b| !hidden.contains(&b.id))
+        .filter(|b| b.relation.as_ref().is_none_or(|r| !hidden.contains(&r.subject) && !hidden.contains(&r.object)))
+        .cloned()
+        .collect();
+    Graph::from_beliefs(kept)
+}
+
+fn scoped_graph_unfiltered(g: &Graph, scopes: &[String]) -> Graph {
     let sub: Vec<Belief> = g
         .iter()
         .filter(|b| { let sc = belief_scope(b); scopes.iter().any(|s| *s == sc) })
@@ -2249,7 +2434,8 @@ fn slugify(claim: &str) -> String {
     if words.is_empty() { "belief".into() } else { words.join("-") }
 }
 
-fn belief_md(id: &str, slug: &str, scope: &str, claim: &str, refs: &[String], body: &str, txn: &str) -> String {
+#[allow(clippy::too_many_arguments)]
+fn belief_md(id: &str, slug: &str, scope: &str, claim: &str, refs: &[String], body: &str, txn: &str, aspects: &Aspects) -> String {
     let one_line = claim.replace('\n', " ");
     let mut fm = String::new();
     fm.push_str("---\n");
@@ -2271,6 +2457,7 @@ fn belief_md(id: &str, slug: &str, scope: &str, claim: &str, refs: &[String], bo
     }
     fm.push_str("  derived_from: []\n");
     fm.push_str("confidence:\n  directness: stated\n  observation_count: 1\n  source_weight: 0.8\n  asserted: null\n");
+    fm.push_str(&aspects.to_frontmatter());
     fm.push_str("edges: []\ncoord: null\n---\n\n");
     fm.push_str(if body.is_empty() { "(remembered via mem CLI)" } else { body });
     fm.push('\n');
@@ -2383,6 +2570,7 @@ mod tests {
     fn promoted_md_stamps_derived_from_provenance() {
         let md = promoted_belief_md(
             "b_new", "branch-fact", "repo:proj", "the fact", "body", "2026-01-01T00:00:00.000Z", "b_orig",
+            &Aspects::default(),
         );
         assert!(md.contains("derived_from:\n    - b_orig"), "promoted belief must point back at its origin");
         assert!(!md.contains("derived_from: []"), "the empty derived_from must be replaced");

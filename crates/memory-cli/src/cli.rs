@@ -7,7 +7,7 @@
 //! flag must not become a belief. To store a claim that starts with a hyphen, use
 //! `mem remember -- "--foo is a flag"`.
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -32,9 +32,14 @@ pub enum Cmd {
         /// A reference to attach (repeatable)
         #[arg(long = "ref", value_name = "R", allow_hyphen_values = true)]
         refs: Vec<String>,
-        /// Longer detail behind the claim
+        /// Longer detail behind the claim: evidence, numbers, rationale
         #[arg(long, value_name = "B", default_value = "", allow_hyphen_values = true)]
         body: String,
+        #[command(flatten)]
+        aspects: AspectArgs,
+        /// Skip the prejudge (one-claim check + aspect fill)
+        #[arg(long, hide = true)]
+        no_prejudge: bool,
     },
     /// Recall current beliefs: frontier-resolved, scope-filtered, semantic
     Recall {
@@ -193,6 +198,42 @@ pub enum ScopeCmd {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+/// How a belief is held (docs/design/aspects.md). Any you leave out, the prejudge fills in.
+/// Session defaults: MEM_ASPECTS="context=staging,audience=team".
+#[derive(Args, Debug, Default)]
+pub struct AspectArgs {
+    /// finding|decision|rule|preference|procedure|warning|pointer|plan|lead|hypothesis|event|status
+    #[arg(long, value_name = "KIND")]
+    pub kind: Option<String>,
+    /// measured|observed|root_caused|read_in_code|inferred|hypothesis|told_by_user|mined
+    #[arg(long, value_name = "HOW")]
+    pub grounding: Option<String>,
+    /// descriptive|must|should|may
+    #[arg(long, value_name = "FORCE")]
+    pub force: Option<String>,
+    /// durable|until|snapshot|historical
+    #[arg(long, value_name = "T")]
+    pub temporality: Option<String>,
+    /// branch|repo|cross_project|personal
+    #[arg(long, value_name = "G")]
+    pub generality: Option<String>,
+    /// Who may see it: public|team|private
+    #[arg(long, value_name = "WHO")]
+    pub audience: Option<String>,
+    /// Where it holds, e.g. staging, "this machine", "Next 16"
+    #[arg(long, value_name = "WHERE", allow_hyphen_values = true)]
+    pub context: Option<String>,
+    /// True until this condition (implies --temporality until)
+    #[arg(long, value_name = "CONDITION", allow_hyphen_values = true)]
+    pub until: Option<String>,
+    /// True as of this time (implies --temporality snapshot)
+    #[arg(long, value_name = "WHEN")]
+    pub as_of: Option<String>,
+    /// It records something that failed, was ruled out, or a corrected misconception
+    #[arg(long)]
+    pub negative: bool,
 }
 
 #[derive(Subcommand, Debug)]
