@@ -81,6 +81,20 @@ impl Ollama {
         self.embed_within(inputs, 180)
     }
 
+    /// Load the embedding model in the background, with no deadline, and return at once: a
+    /// detached `curl` that outlives this process. For session start, so the first hook lookup
+    /// finds the model warm.
+    pub fn warm(&self) {
+        let keep = std::env::var("MEM_EMBED_KEEP_ALIVE").unwrap_or_else(|_| "30m".into());
+        let body = json!({ "model": self.model, "input": ["warm"], "keep_alive": keep }).to_string();
+        let _ = Command::new("curl")
+            .args(["-s", "--max-time", "120", "-X", "POST", &format!("{}/api/embed", self.url), "-H", "Content-Type: application/json", "-d", &body])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+
     /// `embed` with a deadline in seconds, for callers on a latency budget (Claude Code hooks).
     pub fn embed_within(&self, inputs: &[String], secs: u32) -> Result<Vec<Vec<f32>>, String> {
         if inputs.is_empty() {
@@ -95,7 +109,11 @@ impl Ollama {
     }
 
     fn embed_uncounted(&self, inputs: &[String], secs: u32) -> Result<Vec<Vec<f32>>, String> {
-        let body = json!({ "model": self.model, "input": inputs }).to_string();
+        // Keep the model loaded between calls: hook lookups run on a 2 s deadline, and a cold load
+        // (~14 s after an ollama restart) cancelled by that deadline never finishes, so every lookup
+        // would fall back to lexical. OLLAMA_KEEP_ALIVE-style values; default 30m.
+        let keep = std::env::var("MEM_EMBED_KEEP_ALIVE").unwrap_or_else(|_| "30m".into());
+        let body = json!({ "model": self.model, "input": inputs, "keep_alive": keep }).to_string();
         let max_time = secs.to_string();
         let mut child = Command::new("curl")
             .args([
