@@ -202,6 +202,7 @@ pub type Hit = (String, String, String, String, f32);
 
 /// Fast recall for hooks: the active scope's current beliefs, only those already embedded (no
 /// document embedding on the hook path), the query embedded within 2 s, else lexical word overlap.
+/// Lexical score = shared words (4+ letters) over the shorter side's word count.
 /// `kinds`, when non-empty, keeps only beliefs of those kinds plus negative findings.
 pub fn quick_recall(query: &str, kinds: &[&str], limit: usize) -> (Vec<Hit>, bool) {
     let dir = store_dir();
@@ -242,7 +243,10 @@ pub fn quick_recall(query: &str, kinds: &[&str], limit: usize) -> (Vec<Hit>, boo
                 .map(|b| {
                     let text = format!("{} {}", b.claim, b.slug).to_lowercase();
                     let n = words.iter().filter(|w| text.contains(w.as_str())).count();
-                    (b.id.clone(), b.slug.clone(), b.claim.clone(), kind_of(b), n as f32 / words.len() as f32)
+                    // Overlap over the shorter side: a short claim inside a long error still scores.
+                    let claim_words = text.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 4).count().max(1);
+                    let denom = words.len().min(claim_words).max(1);
+                    (b.id.clone(), b.slug.clone(), b.claim.clone(), kind_of(b), (n as f32 / denom as f32).min(1.0))
                 })
                 .filter(|h| h.4 > 0.0)
                 .collect()
