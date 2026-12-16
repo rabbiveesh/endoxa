@@ -42,3 +42,21 @@ compaction.
   spends one nudge asking Claude to remember the workaround it finds.
 - Every belief is shown at most once per session, and interrupts are ignored. Calibrate the bars
   and the noise-word list on real failures.
+## A/B and logging
+
+Every hook call that does something writes a `hook` line to the local event log (`.events.jsonl`,
+see the analytics section of `CLAUDE.md`). The line holds the event name, the features that
+`fired`, whether they were `held`, the context size and the session's arm. SessionStart is always
+logged, since it is the denominator.
+
+SessionStart appends `export MEM_SESSION=<id>` to `CLAUDE_ENV_FILE`. From then on, every `mem`
+call in that session logs under the same session id and arm.
+
+To run the A/B, set `[analytics] experiment = "hooks"` (or `MEM_ANALYTICS_EXPERIMENT=hooks`). Each
+session is hashed into arm `on` or `off`:
+- In the `off` arm every feature still runs, so state and budgets match across arms, but what it
+  would have said is held back and logged as `held`. That gives the counterfactual for free.
+- Plan leads and the plan conventions run in both arms, because they are a write, not a nudge.
+
+Compare the arms with `mem stats --by arm`. Look at re-query, zero-hit, rated precision and
+verdicts, drill-downs, and how often a remember follows a nudge.
