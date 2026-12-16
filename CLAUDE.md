@@ -155,6 +155,9 @@ Rules when you change `mem`:
   counts), what it skipped and why, and which arm it ran in. If you can't measure it, you can't
   calibrate it.
 - **New outcome worth tracking:** add it to `mem stats`, and add it to `tests/analytics.rs`.
+- **Cost:** a command never reads `.events.jsonl`. Anything it needs from earlier calls, such as the
+  rating default or drill-down chaining, goes in the bounded `.analytics-state.json`. Only
+  `mem stats` reads the log.
 - **Privacy:** log ids, numbers and enums only. Query and belief text go in only through
   `ev.text()`, which keeps them only when `[analytics] text = true`. The store can hold private
   memory, and so can the log.

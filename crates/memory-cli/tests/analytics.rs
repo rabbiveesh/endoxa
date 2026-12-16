@@ -116,6 +116,7 @@ fn rating_is_asked_one_in_n_and_labels_by_rank() {
     // defaults to the session's last recall
     sb.mem(&s, &["rate", "2:stale"]);
     let rates: Vec<_> = sb.events().into_iter().filter(|e| e["cmd"] == "rate").collect();
+    assert_eq!(rates.len(), 2);
     assert_eq!(rates[0]["recall"], id.as_str());
     assert_eq!(rates[1]["recall"], id.as_str());
     assert_eq!(rates[0]["labels"][1]["label"], "irrelevant");
@@ -125,14 +126,24 @@ fn rating_is_asked_one_in_n_and_labels_by_rank() {
     let (ok, _, err) = sb.run(&s, &["rate", "1:great"]);
     assert!(!ok && err.contains("a label is one of"), "{err}");
 
+    // rating never reads the log: with the log gone, a recent recall still rates
+    std::fs::remove_file(sb.root.join("store/.events.jsonl")).unwrap();
+    sb.mem(&s, &["rate", &id, "--verdict", "partial"]);
+    let (ok, _, err) = sb.run(&s, &["rate", "r000000", "1:used"]);
+    assert!(!ok && err.contains("last 20 recalls"), "{err}");
+    std::fs::write(sb.root.join("store/.events.jsonl"), "").unwrap();
+
     // no session and not inside Claude Code: no prompt
     let plain = sb.mem(&[], &["recall", "pool"]);
     assert!(!plain.contains("rate this recall"), "{plain}");
 
+    sb.mem(&s, &["recall", "pool"]);
+    sb.mem(&s, &["recall", "pool"]);
+    sb.mem(&s, &["rate", "1:used", "2:relevant", "--verdict", "answered"]);
     let stats = sb.mem(&[], &["stats"]);
-    assert!(stats.contains("precision 0.33"), "{stats}");
+    assert!(stats.contains("precision 1.00"), "{stats}");
     assert!(stats.contains("answered 1 partial 0 missed 0"), "{stats}");
-    assert!(stats.contains("re-query 50%"), "s1's first two recalls were back to back:\n{stats}");
+    assert!(stats.contains("re-query 33%"), "two of s1's three recalls were back to back:\n{stats}");
 }
 
 #[test]
