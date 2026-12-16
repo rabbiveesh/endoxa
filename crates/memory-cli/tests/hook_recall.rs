@@ -22,6 +22,6 @@ fn opt_in_attaches_strong_matches_once() {
     assert_eq!(sb.hook(&r, prompt("s1", "and do user sessions expire on logout?")), "", "once per session");
     assert_eq!(sb.hook(&r, prompt("s1", "<task-notification>user sessions expire</task-notification>")), "");
 
-    let metrics = std::fs::read_to_string(sb.store().join(".hook-metrics.jsonl")).unwrap();
-    assert!(metrics.contains("\"ids\":[\"b_sessions\"]") && !metrics.contains("inactivity"), "{metrics}");
+    let log = std::fs::read_to_string(sb.store().join(".events.jsonl")).unwrap();
+    assert!(log.contains("\"surfaced\":[\"b_sessions\"]") && !log.contains("inactivity"), "{log}");
 }
