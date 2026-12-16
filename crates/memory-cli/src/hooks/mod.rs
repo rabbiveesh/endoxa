@@ -400,6 +400,18 @@ fn record(ev: &Value, sess: &mut Session, st_pairs: &mut BTreeMap<String, u32>) 
     }
 }
 
+thread_local! {
+    static NOTES: std::cell::RefCell<serde_json::Map<String, Value>> = std::cell::RefCell::new(serde_json::Map::new());
+}
+
+/// A feature's detail for this call's analytics line (`hook` event): what it surfaced (ids,
+/// scores), what it skipped and why. Ids and numbers only, never text.
+pub fn note(key: &str, v: impl Into<Value>) {
+    NOTES.with(|n| {
+        n.borrow_mut().insert(key.to_string(), v.into());
+    });
+}
+
 /// Run one event through the plan hooks and every feature; the Claude Code reply, if any.
 pub fn handle(ev: &Value) -> Option<String> {
     let event = s(ev, "hook_event_name").to_string();
@@ -458,6 +470,11 @@ pub fn handle(ev: &Value) -> Option<String> {
         if !held {
             contexts.push(c);
         }
+    }
+    let notes = NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()));
+    let noted = !notes.is_empty();
+    for (k, v) in notes {
+        aev.set(&k, v);
     }
     aev.set("fired", fired.clone());
     aev.set("held", held && fired.iter().any(|f| !f.starts_with("plan")));
