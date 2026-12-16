@@ -12,8 +12,9 @@
 //! ids and scores attached, never prompt text. Compare arms with `mem stats --by arm`.
 //!
 //! Calibrated 2026-12-16 on 613 real prompts: at 0.70+ about 8 in 9 hits were relevant, 0.65–0.70
-//! about 40%, below 0.65 almost all noise. The bar is 0.70. "[Request interrupted…]" lines are not
-//! typed prompts.
+//! about 40%, below 0.65 almost all noise. The bar is 0.70. Round 2 (1,514 prompts, 80 sessions):
+//! shown on 4–5%, 67–78% relevant; the remaining noise was app-written messages and trailing
+//! `<widget_context_hint>`-style blocks, which are now skipped and cut.
 
 use super::{quick_recall, HookSettings, Session};
 use crate::plan::s;
@@ -50,10 +51,34 @@ pub fn handle(ev: &Value, sess: &mut Session, _cfg: &HookSettings) -> Option<Str
     Some(out)
 }
 
+/// Openings of messages the app writes into the conversation, not the person (round 2).
+const APP_MESSAGES: &[&str] = &[
+    "[request interrupted",
+    "this session is being continued",
+    "the app was quit",
+    "background (from the session",
+    "caveat: the messages below",
+];
+
+/// Cut trailing `<tag>…</tag>` blocks (context hints the app appends after what was typed).
+fn strip_trailing_tags(p: &str) -> &str {
+    let mut p = p.trim_end();
+    while let Some(close) = p.rfind("</").filter(|_| p.ends_with('>')) {
+        let name: String = p[close + 2..].chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-').collect();
+        let Some(open) = p[..close].rfind(&format!("<{name}")) else { break };
+        if name.is_empty() {
+            break;
+        }
+        p = p[..open].trim_end();
+    }
+    p
+}
+
 /// The prompt as a query, or None when it isn't something a person typed worth recalling on.
 pub fn typed_prompt(prompt: &str) -> Option<String> {
-    let p = prompt.trim();
-    if p.starts_with('<') || p.starts_with('/') || p.starts_with("[Request interrupted") {
+    let p = strip_trailing_tags(prompt.trim());
+    let lower = p.to_lowercase();
+    if p.starts_with('<') || p.starts_with('/') || APP_MESSAGES.iter().any(|m| lower.starts_with(m)) {
         return None;
     }
     let mut out = String::new();
@@ -88,6 +113,11 @@ mod tests {
         assert_eq!(typed_prompt("/deploy staging now"), None);
         assert_eq!(typed_prompt("ok go"), None);
         assert_eq!(typed_prompt("[Request interrupted by user for tool use]"), None);
+        assert_eq!(typed_prompt("This session is being continued from a previous conversation that ran out of context."), None);
+        assert_eq!(
+            typed_prompt("why is the monitor flapping again?\n<widget_context_hint>\ndatadog dashboards\n</widget_context_hint>").as_deref(),
+            Some("why is the monitor flapping again?")
+        );
         let pasted = "explain this error please\n<pasted_content id=\"1\">\nsecret stack trace\n</pasted_content id=\"1\">";
         assert_eq!(typed_prompt(pasted).as_deref(), Some("explain this error please"));
     }
