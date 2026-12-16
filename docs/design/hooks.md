@@ -31,3 +31,18 @@ counts, nudges spent, and beliefs already shown. It also counts repo pairs seen 
 
 Decided against for now: rules before risky commands (PreToolUse), and re-injecting context after
 compaction.
+
+## Session end (`hooks/end.rs`)
+
+SessionEnd has about 1.5 s and can't talk to Claude, so it hands a `__BranchStatus` event to a
+detached `mem hook` and returns. That job writes `.branch-status.json` per `repo@branch`, derived
+and never part of the log:
+
+- **Loose ends (mechanical):** leads still open on the branch, leads closed without an outcome,
+  failures that never passed, and commits made during the session with nothing remembered.
+- **Summary (judge, optional):** what the branch was trying and what's done, from commit subjects,
+  the session's beliefs and the open leads. It uses `BRANCH_STATUS_MODEL`, defaulting to the
+  prejudge model; `off` skips it.
+
+`recall`, `plan` and `scope` print one `⚐ loose ends` line per new status, and the next session
+start on that branch includes the list.

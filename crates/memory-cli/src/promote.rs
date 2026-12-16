@@ -375,6 +375,7 @@ pub fn branch_weights<'a>(dir: &Path, branches: impl Iterator<Item = &'a String>
 
 /// `mem scope` — the active scopes, plus what's waiting to be promoted in this repo.
 pub fn cmd_scope() {
+    crate::hooks::end::surface_loose_ends();
     let ctx = crate::context::Context::detect();
     println!("active scopes: {}", ctx.tags().join(", "));
     println!("  machine    {}", ctx.machine.as_deref().unwrap_or("(unknown; set MEM_MACHINE)"));

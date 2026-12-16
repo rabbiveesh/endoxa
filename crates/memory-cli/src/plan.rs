@@ -397,6 +397,7 @@ fn open_leads(dir: &Path) -> Vec<(String, String, String)> {
 
 /// `mem plan` — the open leads here.
 pub fn cmd_list() {
+    crate::hooks::end::surface_loose_ends();
     let open = open_leads(&store_dir());
     if open.is_empty() {
         println!("No open leads here. Plan items marked \"Lead:\" or \"Hypothesis:\" are tracked by the Claude Code plugin (plugins/endoxa).");

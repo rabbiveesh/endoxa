@@ -279,6 +279,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
 
     let dir = store_dir();
     worker::surface_last_run(&dir); // one-line "what the background did", at most once per run
+    hooks::end::surface_loose_ends(); // what the last session on this branch left open
     worker::maybe_kick_promote(&dir); // merged branches → canon, in the background
     let scopes = active_scopes();
     let g = match Graph::load_dir(&dir) {
@@ -570,6 +571,7 @@ fn cmd_ask(question: String, limit: usize, world_name: Option<String>) {
 
     let dir = store_dir();
     worker::surface_last_run(&dir); // one-line "what the background did", at most once per run
+    hooks::end::surface_loose_ends(); // what the last session on this branch left open
     worker::maybe_kick_promote(&dir); // merged branches → canon, in the background
     let scopes = active_scopes();
     let g = match Graph::load_dir(&dir) {
