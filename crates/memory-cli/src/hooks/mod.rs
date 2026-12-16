@@ -342,11 +342,27 @@ pub fn handle(ev: &Value) -> Option<String> {
     let cfg = settings();
     let dir = store_dir();
 
+    // A/B: under an experiment, the "off" arm runs every feature (so its state and budgets match)
+    // but holds back what it would have said. Both arms log what fired, so `mem stats --by arm`
+    // compares like with like. Plan leads are a write, not a nudge: they run in both arms.
+    // `mem hook replay` runs past transcripts: no arm, and nothing goes in the real event log.
+    let replaying = std::env::var("MEM_HOOK_REPLAY").is_ok();
+    let arm = if replaying { String::new() } else { crate::analytics::arm() };
+    let mut aev = crate::analytics::Event::start("hook");
+    aev.set("event", event.clone());
+
     let mut contexts: Vec<String> = Vec::new();
     let mut block: Option<String> = None;
+    let mut fired: Vec<&'static str> = Vec::new();
     match plan::handle(ev) {
-        Some(Reply::Context(c)) => contexts.push(c),
-        Some(Reply::Block(r)) => block = Some(r),
+        Some(Reply::Context(c)) => {
+            fired.push("plan");
+            contexts.push(c);
+        }
+        Some(Reply::Block(r)) => {
+            fired.push("plan-block");
+            block = Some(r);
+        }
         None => {}
     }
 
@@ -354,26 +370,47 @@ pub fn handle(ev: &Value) -> Option<String> {
     let mut pairs = std::mem::take(&mut st.repo_pairs);
     let sess = st.sessions.entry(session_id.clone()).or_insert_with(|| Session { id: session_id.clone(), ..Session::default() });
     record(ev, sess, &mut pairs);
+    let mut nudges: Vec<(&'static str, String)> = Vec::new();
     if cfg.failures {
-        contexts.extend(failure::handle(ev, sess, &cfg));
+        nudges.extend(failure::handle(ev, sess, &cfg).map(|c| ("failure", c)));
     }
-    if cfg.stop || std::env::var("MEM_HOOK_REPLAY").is_ok() {
-        contexts.extend(stop::handle(ev, sess, &cfg));
+    if cfg.stop || replaying {
+        nudges.extend(stop::handle(ev, sess, &cfg).map(|c| ("stop", c)));
     }
     if event == "Stop" {
         sess.last_stop = sess.tool_calls;
     }
     if cfg.cwd {
-        contexts.extend(cwd::handle(ev, sess, &cfg, &pairs));
+        nudges.extend(cwd::handle(ev, sess, &cfg, &pairs).map(|c| ("cwd", c)));
     }
     if cfg.end {
-        contexts.extend(end::handle(ev, sess, &cfg));
+        nudges.extend(end::handle(ev, sess, &cfg).map(|c| ("end", c)));
     }
     if cfg.recall {
-        contexts.extend(recall::handle(ev, sess, &cfg));
+        nudges.extend(recall::handle(ev, sess, &cfg).map(|c| ("recall", c)));
     }
     st.repo_pairs = pairs;
     save_state(&dir, &mut st);
+
+    let held = arm == "off";
+    for (name, c) in nudges {
+        fired.push(name);
+        if !held {
+            contexts.push(c);
+        }
+    }
+    aev.set("fired", fired.clone());
+    aev.set("held", held && fired.iter().any(|f| !f.starts_with("plan")));
+    aev.set("chars", contexts.iter().map(|c| c.len()).sum::<usize>());
+    if event == "SessionStart" && !replaying {
+        export_session(&session_id);
+    }
+    // Only log hook calls that did something, plus session starts (the denominator).
+    if replaying || (fired.is_empty() && event != "SessionStart") {
+        aev.discard();
+    } else {
+        aev.finish();
+    }
 
     if let Some(reason) = block {
         return Some(json!({"decision": "block", "reason": reason}).to_string());
@@ -390,6 +427,20 @@ pub fn handle(ev: &Value) -> Option<String> {
     }
 }
 
+/// SessionStart: hand the session id to every later `mem` call in this session, through the env
+/// file Claude Code sources before each Bash command. Analytics groups and arms by it.
+fn export_session(id: &str) {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return;
+    }
+    if let Ok(path) = std::env::var("CLAUDE_ENV_FILE") {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            use std::io::Write;
+            let _ = writeln!(f, "export MEM_SESSION={id}");
+        }
+    }
+}
+
 /// `mem hook` (and its older name `mem plan hook`): one event on stdin, the reply on stdout.
 /// Never fails: bad input, a missing store or any error here exits 0 with nothing printed.
 pub fn cmd_hook() {
@@ -398,6 +449,10 @@ pub fn cmd_hook() {
         return;
     }
     let Ok(ev) = serde_json::from_str::<Value>(&raw) else { return };
+    // The hook runs outside the session's shell: its session id is the event's.
+    if let Some(id) = ev.get("session_id").and_then(Value::as_str).filter(|v| !v.is_empty()) {
+        std::env::set_var("MEM_SESSION", id);
+    }
     if let Some(cwd) = ev.get("cwd").and_then(Value::as_str) {
         let _ = std::env::set_current_dir(cwd);
     }
