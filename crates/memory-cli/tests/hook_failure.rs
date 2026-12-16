@@ -27,6 +27,14 @@ fn a_failure_surfaces_the_known_trap_once() {
     ev["is_interrupt"] = json!(true);
     assert_eq!(sb.hook(&r, ev), "");
 
+    // too few words to mean anything, and a nothing-found grep, stay silent too
+    assert_eq!(sb.hook(&r, bash_fail("s5", "redis-cli", "Exit code 1\nredis")), "");
+    assert_eq!(sb.hook(&r, bash_fail("s5", "grep -r redis .", "Exit code 1")), "");
+
+    // what it surfaced is on the local analytics line, by id
+    let log = std::fs::read_to_string(sb.store().join(".events.jsonl")).unwrap();
+    assert!(log.contains("\"surfaced\":[\"b_redis\"]") && log.contains("\"failure_skip\":\"benign\""), "{log}");
+
     // the switch turns it off
     let mut off = Sandbox::new("hook-failure-off");
     off.env.push(("MEM_HOOKS_FAILURES".into(), "false".into()));

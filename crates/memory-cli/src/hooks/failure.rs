@@ -5,19 +5,25 @@
 //!   line, with paths, numbers and hashes stripped. Recall in the active scope; a strong hit (two at
 //!   most) comes back as context. Warnings, rules, procedures and negative findings ("tried X, failed
 //!   because…") clear a slightly lower bar than other beliefs.
-//! - **PermissionDenied.** Query = the tool, what it touched, and the classifier's reason. A hit is
+//! - **PermissionDenied.** Query = what it touched plus the classifier's specific reason, with its
+//!   boilerplate stripped (bracketed categories, safety-check preamble), which otherwise made every
+//!   denial match the same belief. A hit is
 //!   shown the same way. No hit means the workaround Claude finds next is new knowledge, so it gets
 //!   one nudge to remember it (budgeted like every nudge).
 //!
-//! Every belief is shown at most once per session; interrupts are ignored; a miss is silent.
-//! Thresholds are provisional, to be calibrated on real sessions.
+//! Every belief is shown at most once per session; interrupts and benign failures (harness errors,
+//! rejections, nothing-found exits) are ignored; a miss is silent.
+//!
+//! Calibrated 2026-12-16 on 40 real sessions (256 failures): with nomic, unrelated text scores
+//! 0.60–0.70 and only 0.75+ was reliably relevant, so the bar is 0.75. `quick_recall` adds the
+//! rest: 3+ content words in the query, a margin over the next hits, 3+ shared words lexically.
 
 use super::{first_error_line, quick_recall, HookSettings, Hit, Session};
 use crate::plan::s;
 use serde_json::Value;
 
 /// Similarity a hit needs (cosine when embeddings answered, word overlap otherwise).
-const SEMANTIC_BAR: f32 = 0.62;
+const SEMANTIC_BAR: f32 = 0.75;
 const LEXICAL_BAR: f32 = 0.5;
 /// How much lower the bar is for beliefs written to be acted on.
 const TRAP_BONUS: f32 = 0.04;
@@ -31,6 +37,10 @@ pub fn handle(ev: &Value, sess: &mut Session, cfg: &HookSettings) -> Option<Stri
             }
             let tool = s(ev, "tool_name");
             let input = ev.get("tool_input").cloned().unwrap_or(Value::Null);
+            if super::benign_failure(if tool == "Bash" { s(&input, "command") } else { tool }, s(ev, "error")) {
+                super::note("failure_skip", "benign");
+                return None;
+            }
             let what = if tool == "Bash" { super::command_key(s(&input, "command")) } else { tool.to_string() };
             let query = format!("{what} {}", scrub(&first_error_line(s(ev, "error"))));
             let hits = strong(&query, sess);
@@ -39,7 +49,7 @@ pub fn handle(ev: &Value, sess: &mut Session, cfg: &HookSettings) -> Option<Stri
         "PermissionDenied" => {
             let input = ev.get("tool_input").cloned().unwrap_or(Value::Null);
             let what = ["command", "file_path", "url"].iter().map(|k| s(&input, k)).find(|v| !v.is_empty()).unwrap_or("");
-            let query = format!("{} {}", scrub(what), scrub(s(ev, "reason")));
+            let query = format!("{} {}", scrub(what), scrub(&strip_boilerplate(s(ev, "reason"))));
             let hits = strong(&query, sess);
             if !hits.is_empty() {
                 return Some(render("Auto mode blocked this. endoxa remembers:", &hits));
@@ -58,12 +68,18 @@ pub fn handle(ev: &Value, sess: &mut Session, cfg: &HookSettings) -> Option<Stri
 fn strong(query: &str, sess: &mut Session) -> Vec<Hit> {
     let (hits, semantic) = quick_recall(query, &[], 6);
     let bar = if semantic { SEMANTIC_BAR } else { LEXICAL_BAR };
+    super::note("mode", if semantic { "semantic" } else { "lexical" });
+    if let Some(top) = hits.first() {
+        super::note("top", (top.4 * 1000.0).round() / 1000.0);
+    }
     let passing: Vec<Hit> = hits
         .into_iter()
         .filter(|h| h.4 >= bar - if TRAP_KINDS.contains(&h.3.as_str()) { TRAP_BONUS } else { 0.0 })
         .collect();
     let fresh = sess.fresh(passing.iter().map(|h| h.0.clone()));
-    passing.into_iter().filter(|h| fresh.contains(&h.0)).take(2).collect()
+    let shown: Vec<Hit> = passing.into_iter().filter(|h| fresh.contains(&h.0)).take(2).collect();
+    super::note("surfaced", shown.iter().map(|h| h.0.clone()).collect::<Vec<_>>());
+    shown
 }
 
 fn render(head: &str, hits: &[Hit]) -> String {
@@ -74,6 +90,29 @@ fn render(head: &str, hits: &[Hit]) -> String {
     }
     out.push_str("\n(mem expand <slug> for its context)");
     out
+}
+
+/// The classifier's reason without its shared framing: `[Category]` tags and the stock sentences
+/// every denial carries. What's left is the part about this action.
+pub fn strip_boilerplate(reason: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0;
+    for c in reason.chars() {
+        match c {
+            '[' => depth += 1,
+            ']' if depth > 0 => depth -= 1,
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out.split(['.', '\n'])
+        .map(str::trim)
+        .filter(|sentence| {
+            let l = sentence.to_lowercase();
+            !(l.contains("auto mode") || l.contains("safety") || l.contains("classifier") || l.contains("permission") || l.contains("not allowed"))
+        })
+        .collect::<Vec<_>>()
+        .join(". ")
 }
 
 /// Words every error has, which would make any two errors look alike.
@@ -102,5 +141,11 @@ mod tests {
     fn scrub_keeps_the_words() {
         assert_eq!(scrub("Error: Cannot find module 'express' at /app/x.js:12"), "find module express at");
         assert_eq!(scrub("thread 'main' panicked at 0x7ffe: 42"), "at");
+    }
+
+    #[test]
+    fn denial_boilerplate_is_stripped() {
+        assert_eq!(strip_boilerplate("[Irreversible Local Destruction] delete build directory"), "delete build directory");
+        assert_eq!(strip_boilerplate("Auto mode blocked this action. Deletes the production bucket"), "Deletes the production bucket");
     }
 }
