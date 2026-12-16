@@ -185,30 +185,76 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { yoe + era * 400 + 1 } else { yoe + era * 400 }, m, d)
 }
 
-/// Segments of a shell line that set things up rather than do the work.
-const SETUP: &[&str] = &["cd", "pushd", "popd", "export", "set", "source", ".", "sleep", "true", "echo", "printf", "unset"];
+/// Segments of a shell line that set things up rather than do the work, and shell keywords.
+const SETUP: &[&str] = &[
+    "cd", "pushd", "popd", "export", "set", "source", ".", "sleep", "true", "false", "echo", "printf", "unset",
+    "do", "done", "then", "fi", "else", "elif", "esac", "for", "while", "until", "if", "case", "{", "}", "(", ")",
+];
 
-/// The command segments of a shell line: split on `;`, `|`, `&&`, `||` and newlines, without
-/// the setup segments (`cd`, `export`, `sleep`…).
+/// Commands that only read: they fail when what they look for isn't there, and passing later
+/// teaches nothing. Not used as a command's key.
+const READ_ONLY: &[&str] = &[
+    "ls", "cat", "head", "tail", "grep", "rg", "find", "fd", "cut", "awk", "sed", "wc", "sort", "uniq", "tee", "less",
+    "file", "stat", "du", "df", "which", "type", "pwd", "tr", "jq", "xargs", "column", "tree", "diff", "readlink",
+];
+
+/// Drop heredoc bodies: everything from a `<<WORD` line through the line that is just WORD.
+fn strip_heredocs(cmd: &str) -> String {
+    let mut out = String::new();
+    let mut end: Option<String> = None;
+    for line in cmd.lines() {
+        if let Some(e) = &end {
+            if line.trim() == e {
+                end = None;
+            }
+            continue;
+        }
+        if let Some(at) = line.find("<<") {
+            let word: String = line[at + 2..]
+                .trim_start_matches(['-', '~'])
+                .trim_start()
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != ';' && *c != ')')
+                .collect();
+            let word = word.trim_matches(['\'', '"']).to_string();
+            if !word.is_empty() && word.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                out.push_str(&line[..at]);
+                out.push('\n');
+                end = Some(word);
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn program(seg: &str) -> &str {
+    seg.split_whitespace().find(|t| !t.contains('=') || t.starts_with('-')).unwrap_or("")
+}
+
+/// The command segments of a shell line: heredoc bodies removed, split on `;`, `|`, `&&`, `||`
+/// and newlines, without setup segments and shell keywords.
 pub fn segments(cmd: &str) -> Vec<String> {
     // Redirects (`2>&1`, `&>`) aren't separators.
-    let cmd = cmd.replace(">&", ">").replace("&>", ">");
+    let cmd = strip_heredocs(cmd).replace(">&", ">").replace("&>", ">");
     cmd.split(['\n', ';', '|', '&'])
         .map(str::trim)
         .filter(|seg| {
-            let first = seg.split_whitespace().find(|t| !t.contains('=') || t.starts_with('-')).unwrap_or("");
-            !first.is_empty() && !SETUP.contains(&first)
+            let first = program(seg);
+            !first.is_empty() && !SETUP.contains(&first) && !first.starts_with('#')
         })
         .map(str::to_string)
         .collect()
 }
 
 /// `git push origin main --force` → `git push`; `cargo test -p x` → `cargo test`; `./run.sh a` → `./run.sh`.
-/// Keyed on the last working segment: `cd x; cargo test | tail` → `cargo test`. Env assignments
-/// are skipped. A line of setup only keys as "".
+/// Keyed on the last segment that does work: `cd x; cargo test | tail` → `cargo test`. A line of
+/// setup and read-only commands (`ls`, `grep`, `sed`…) keys as "", which never matches.
 pub fn command_key(cmd: &str) -> String {
     let segs = segments(cmd);
-    let Some(last) = segs.iter().rev().find(|seg| !matches!(seg.split_whitespace().next(), Some("head" | "tail" | "grep" | "wc" | "sort" | "tee" | "cat" | "less"))).or(segs.last()) else {
+    let Some(last) = segs.iter().rev().find(|seg| !READ_ONLY.contains(&program(seg))) else {
         return String::new();
     };
     let toks: Vec<&str> = last.split_whitespace().filter(|t| !t.contains('=') || t.starts_with('-')).collect();
@@ -573,6 +619,10 @@ mod tests {
         assert_eq!(command_key("cd /x\nexport A=1\nmake check"), "make check");
         assert_eq!(command_key("cd /x && sleep 3"), "");
         assert_eq!(command_key("git status || true"), "git status");
+        assert_eq!(command_key("ls -la build"), "");
+        assert_eq!(command_key("cat > x.py <<'EOF'\nimport os\nprint(os)\nEOF\npython3 x.py"), "python3");
+        assert_eq!(command_key("for f in *.md; do\n  wc -l $f\ndone"), "");
+        assert_eq!(command_key("sed -i 's/a/b/' f && make test"), "make test");
     }
 
     #[test]
