@@ -13,7 +13,7 @@
 //! | module | events | switch (default) |
 //! |---|---|---|
 //! | `failure` | PostToolUseFailure, PermissionDenied | `failures` (on) |
-//! | `stop` | Stop | `stop` (off until calibrated) |
+//! | `stop` | Stop | `stop` (on; its fail-pass signal is `failpass`, off) |
 //! | `cwd` | CwdChanged | `cwd` (on) |
 //! | `end` | SessionEnd, SessionStart, and a line on `mem` commands | `end` (on) |
 //! | `recall` | UserPromptSubmit | `recall` (off: opt-in experiment) |
@@ -56,7 +56,7 @@ pub struct HookSettings {
 
 impl Default for HookSettings {
     fn default() -> Self {
-        HookSettings { failures: true, stop: false, cwd: true, end: true, recall: false, failpass: false, cap: 2 }
+        HookSettings { failures: true, stop: true, cwd: true, end: true, recall: false, failpass: false, cap: 2 }
     }
 }
 
