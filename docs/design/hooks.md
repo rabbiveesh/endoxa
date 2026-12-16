@@ -31,3 +31,13 @@ counts, nudges spent, and beliefs already shown. It also counts repo pairs seen 
 
 Decided against for now: rules before risky commands (PreToolUse), and re-injecting context after
 compaction.
+
+## Per-prompt recall (`hooks/recall.rs`), opt-in experiment
+
+Off unless `hooks.recall = true` (or `MEM_HOOKS_RECALL=true`). On UserPromptSubmit it recalls over
+the typed prompt and attaches up to 3 beliefs that clear the bar, each once per session. The bar is
+cosine 0.6, or 0.5 word overlap when ollama is slow; rules get 0.04 off. It skips prompts that start
+with `<` (task notifications, subagent reports, cross-session messages), slash commands, and
+prompts under three words, and pasted blocks are cut from the query. Each attachment is logged to
+`.hook-metrics.jsonl` as ids and scores only, never prompt text, for comparing sessions with and
+without it.
