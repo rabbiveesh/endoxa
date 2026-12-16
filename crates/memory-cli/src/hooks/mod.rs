@@ -218,16 +218,62 @@ fn strip_heredocs(cmd: &str) -> String {
 }
 
 fn program(seg: &str) -> &str {
-    seg.split_whitespace().find(|t| !t.contains('=') || t.starts_with('-')).unwrap_or("")
+    seg.split_whitespace()
+        .find(|t| !t.contains('=') || t.starts_with('-'))
+        .unwrap_or("")
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | '$'))
+}
+
+/// Blank out quoted strings ('…' and "…"), which can hold newlines, `;` and `|` (commit messages,
+/// `-c` scripts) that would otherwise split into fake commands.
+fn blank_quotes(cmd: &str) -> String {
+    let mut out = String::with_capacity(cmd.len());
+    let mut quote: Option<char> = None;
+    let mut prev = ' ';
+    for c in cmd.chars() {
+        match quote {
+            Some(q) if c == q && (q == '\'' || prev != '\\') => {
+                quote = None;
+                out.push(c);
+            }
+            Some(_) => {}
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                out.push(c);
+            }
+            None => out.push(c),
+        }
+        prev = c;
+    }
+    out
+}
+
+/// Interpreters whose key needs the script: `python3 a.py` and `python3 b.py` are different work.
+const INTERPRETERS: &[&str] = &["python", "python3", "node", "bash", "sh", "zsh", "ruby", "perl", "deno", "bun", "uv"];
+
+fn short_hash(s: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:06x}", h & 0xff_ffff)
 }
 
 /// The command segments of a shell line: heredoc bodies removed, split on `;`, `|`, `&&`, `||`
 /// and newlines, without setup segments and shell keywords.
 pub fn segments(cmd: &str) -> Vec<String> {
     // Redirects (`2>&1`, `&>`) aren't separators.
-    let cmd = strip_heredocs(cmd).replace(">&", ">").replace("&>", ">");
+    let cmd = blank_quotes(&strip_heredocs(cmd)).replace(">&", ">").replace("&>", ">");
     cmd.split(['\n', ';', '|', '&'])
-        .map(str::trim)
+        .map(|seg| {
+            // `do make x`, `then cargo test`: the keyword opens a body that is a command itself
+            let mut seg = seg.trim();
+            while let Some(rest) = ["do ", "then ", "else ", "{ ", "( "].iter().find_map(|k| seg.strip_prefix(k)) {
+                seg = rest.trim_start();
+            }
+            seg
+        })
         .filter(|seg| {
             let first = program(seg);
             !first.is_empty() && !SETUP.contains(&first) && !first.starts_with('#')
@@ -245,13 +291,22 @@ pub fn command_key(cmd: &str) -> String {
         return String::new();
     };
     let toks: Vec<&str> = last.split_whitespace().filter(|t| !t.contains('=') || t.starts_with('-')).collect();
+    let prog = program(last);
+    if INTERPRETERS.contains(&prog) {
+        // the script file, else (heredoc, -c, stdin) a hash of the whole line
+        if let Some(script) = toks.iter().skip(1).find(|t| !t.starts_with('-') && (t.contains('.') || t.contains('/'))) {
+            let name = script.rsplit('/').next().unwrap_or(script);
+            return format!("{prog} {name}");
+        }
+        return format!("{prog} #{}", short_hash(cmd));
+    }
     let mut key: Vec<&str> = Vec::new();
     for t in toks {
         if key.is_empty() {
             key.push(t);
             continue;
         }
-        if t.starts_with('-') || t.contains('/') || t.contains('.') || key.len() >= 2 || key[0].contains('/') {
+        if t.starts_with(['-', '"', '\'', '$']) || t.contains('/') || t.contains('.') || key.len() >= 2 || key[0].contains('/') {
             break;
         }
         key.push(t);
@@ -335,6 +390,7 @@ pub const MIN_SHARED: usize = 3;
 pub fn quick_recall(query: &str, kinds: &[&str], limit: usize) -> (Vec<Hit>, bool) {
     let words = content_words(query);
     if words.len() < MIN_QUERY_WORDS {
+        note("mode", "skipped");
         return (Vec::new(), false);
     }
     let dir = store_dir();
@@ -374,6 +430,7 @@ pub fn quick_recall(query: &str, kinds: &[&str], limit: usize) -> (Vec<Hit>, boo
         hits.retain(|h| h.4 >= floor);
     }
     hits.truncate(limit);
+    note("mode", if semantic.is_some() { "semantic" } else { "lexical" });
     (hits, semantic.is_some())
 }
 
@@ -527,6 +584,7 @@ pub fn handle(ev: &Value) -> Option<String> {
     aev.set("chars", contexts.iter().map(|c| c.len()).sum::<usize>());
     if event == "SessionStart" {
         export_session(&session_id);
+        memory_embed::Ollama::from_env().warm();
     }
     // Log hook calls that did or considered something, plus session starts (the denominator).
     if fired.is_empty() && !noted && event != "SessionStart" {
@@ -600,7 +658,10 @@ mod tests {
         assert_eq!(command_key("cd /x && sleep 3"), "");
         assert_eq!(command_key("git status || true"), "git status");
         assert_eq!(command_key("ls -la build"), "");
-        assert_eq!(command_key("cat > x.py <<'EOF'\nimport os\nprint(os)\nEOF\npython3 x.py"), "python3");
+        assert_eq!(command_key("cat > x.py <<'EOF'\nimport os\nprint(os)\nEOF\npython3 x.py"), "python3 x.py");
+        assert_ne!(command_key("python3 - <<'EOF'\nprint(1)\nEOF"), command_key("python3 - <<'EOF'\nprint(2)\nEOF"));
+        assert_eq!(command_key("for f in a b; do make \"$f\"; done\""), "make");
+        assert_eq!(command_key("git commit -m \"fix: x\n\n_🤖 Addressed review\" && git push"), "git push");
         assert_eq!(command_key("for f in *.md; do\n  wc -l $f\ndone"), "");
         assert_eq!(command_key("sed -i 's/a/b/' f && make test"), "make test");
     }
