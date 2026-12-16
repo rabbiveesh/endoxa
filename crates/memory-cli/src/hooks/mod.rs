@@ -196,6 +196,63 @@ pub fn first_error_line(err: &str) -> String {
         .unwrap_or_default()
 }
 
+/// A recall hit for a hook: (id, slug, claim, kind, score). Score is cosine similarity when
+/// embeddings answered in time, else the share of the query's words found in the claim.
+pub type Hit = (String, String, String, String, f32);
+
+/// Fast recall for hooks: the active scope's current beliefs, only those already embedded (no
+/// document embedding on the hook path), the query embedded within 2 s, else lexical word overlap.
+/// `kinds`, when non-empty, keeps only beliefs of those kinds plus negative findings.
+pub fn quick_recall(query: &str, kinds: &[&str], limit: usize) -> (Vec<Hit>, bool) {
+    let dir = store_dir();
+    let Ok(g) = crate::Graph::load_dir(&dir) else { return (Vec::new(), false) };
+    let sg = crate::scoped_graph(&g, &crate::active_scopes());
+    let defeated = sg.defeated();
+    let current: Vec<&crate::Belief> = sg
+        .current_content(&defeated)
+        .into_iter()
+        .filter(|b| kinds.is_empty() || b.aspects.negative || b.aspects.kind.as_deref().is_some_and(|k| kinds.contains(&k)))
+        .collect();
+    if current.is_empty() || query.trim().is_empty() {
+        return (Vec::new(), false);
+    }
+    let kind_of = |b: &crate::Belief| b.aspects.kind.clone().unwrap_or_default();
+    let oll = memory_embed::Ollama::from_env();
+    let cache = memory_embed::load_cache(&dir, &oll.model);
+    let semantic = oll.embed_within(&[format!("search_query: {query}")], 2).ok().and_then(|v| v.into_iter().next());
+    let mut hits: Vec<Hit> = match &semantic {
+        Some(qv) => current
+            .iter()
+            .filter_map(|b| cache.get(&b.id).map(|v| (b.id.clone(), b.slug.clone(), b.claim.clone(), kind_of(b), crate::cosine(qv, v))))
+            .collect(),
+        None => {
+            let words: Vec<String> = query
+                .to_lowercase()
+                .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+                .filter(|w| w.len() >= 4)
+                .map(str::to_string)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if words.is_empty() {
+                return (Vec::new(), false);
+            }
+            current
+                .iter()
+                .map(|b| {
+                    let text = format!("{} {}", b.claim, b.slug).to_lowercase();
+                    let n = words.iter().filter(|w| text.contains(w.as_str())).count();
+                    (b.id.clone(), b.slug.clone(), b.claim.clone(), kind_of(b), n as f32 / words.len() as f32)
+                })
+                .filter(|h| h.4 > 0.0)
+                .collect()
+        }
+    };
+    hits.sort_by(|a, b| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal));
+    hits.truncate(limit);
+    (hits, semantic.is_some())
+}
+
 /// Bookkeeping every event gets, before any feature looks at it.
 fn record(ev: &Value, sess: &mut Session, st_pairs: &mut BTreeMap<String, u32>) {
     let now = iso_now();
