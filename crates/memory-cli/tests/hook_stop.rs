@@ -27,7 +27,7 @@ fn off_by_default_and_mechanical_when_on() {
     assert!(!Sandbox::context(&sb.hook(&r, stop("s1", "Passes on retry."))).contains("failed earlier"), "no edit, no lesson");
     sb.hook(&r, json!({"session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": "Edit", "tool_input": {}}));
     sb.hook(&r, bash_ok("s1", "cd crates/x; cargo test 2>&1 | tail"));
-    assert!(Sandbox::context(&sb.hook(&r, stop("s1", "Fixed. Turns out it was a typo."))).contains("`cargo test` failed earlier"));
+    assert!(Sandbox::context(&sb.hook(&r, stop("s1", "Fixed, tests pass."))).contains("`cargo test` failed earlier"));
     assert_eq!(sb.hook(&r, stop("s1", "The root cause was DNS.")), "", "cap of 2 spent");
 
     // remembering during the turn silences the discovery signal; an active stop hook never fires
