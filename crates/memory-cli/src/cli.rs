@@ -185,11 +185,41 @@ pub enum Cmd {
         #[arg(long, conflicts_with_all = ["limit", "cli"])]
         promote: bool,
     },
+    /// Open leads from plans; `resolve` records what came of one (dead end, finding, dropped)
+    Plan {
+        #[command(subcommand)]
+        action: Option<PlanCmd>,
+    },
     /// Show the active scopes here (`adopt` re-homes beliefs filed under a worktree's name)
     Scope {
         #[command(subcommand)]
         action: Option<ScopeCmd>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PlanCmd {
+    /// Record what came of a lead; the outcome supersedes it
+    #[command(group(clap::ArgGroup::new("outcome").required(true).args(["dead_end", "confirmed", "dropped"])))]
+    Resolve {
+        #[arg(value_name = "LEAD")]
+        reference: String,
+        /// It isn't this: the evidence that ruled it out
+        #[arg(long, value_name = "WHY", allow_hyphen_values = true)]
+        dead_end: Option<String>,
+        /// It is this: the finding, as a standalone fact
+        #[arg(long, value_name = "FINDING", allow_hyphen_values = true)]
+        confirmed: Option<String>,
+        /// Not pursued, and why
+        #[arg(long, value_name = "WHY", allow_hyphen_values = true)]
+        dropped: Option<String>,
+        /// More detail: commands run, numbers, links
+        #[arg(long, value_name = "B", default_value = "", allow_hyphen_values = true)]
+        body: String,
+    },
+    /// The Claude Code hook entry point: one hook event as JSON on stdin
+    #[command(hide = true)]
+    Hook,
 }
 
 #[derive(Subcommand, Debug)]

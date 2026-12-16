@@ -167,6 +167,16 @@ default. Replaying 12 real memories (6 the experiment had flagged as bundles, 6 
 accepted all 6 singles and rejected 3 of the 6 flagged bundles. It errs toward accepting, which is
 the right direction for a gate.
 
+- **Leads from plans** (`src/plan.rs`, the Claude Code plugin in `plugins/endoxa`). Finding 4 says
+  leads won't show up unless the write path invites them, and in practice they live only in the
+  agent's plan, so a dead end vanishes when the item is ticked off. The plugin's hooks file each
+  investigative plan item (marked `Lead:` / `Hypothesis:`, or worded like "check whether…") as a
+  `lead` / `hypothesis` belief with `temporality: until investigated`, once per item. Closing one is
+  held once to ask for the outcome, and `mem plan resolve <lead> --dead-end "why" | --confirmed
+  "finding" | --dropped "why"` writes it as a belief that supersedes the lead (dead ends and drops
+  are `negative`). Plain steps stay in `.plan-state.json` and never reach the log. Open leads are
+  shown to the next session in the same scope.
+
 Still to do on the write path: back-fill aspects for the existing untagged beliefs. Files are
 immutable, so this belongs in a derived sidecar (`.aspects.json`, regenerable like the embedding
 cache) written by the worker, with frontmatter aspects always winning.
