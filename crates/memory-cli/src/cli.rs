@@ -185,9 +185,13 @@ pub enum Cmd {
         #[arg(long, conflicts_with_all = ["limit", "cli"])]
         promote: bool,
     },
-    /// The Claude Code hook entry point: one hook event as JSON on stdin (plugins/endoxa)
+    /// The Claude Code hook entry point (plugins/endoxa): one event as JSON on stdin.
+    /// `replay` runs the end-of-turn signals over past session transcripts, offline
     #[command(hide = true)]
-    Hook,
+    Hook {
+        #[command(subcommand)]
+        action: Option<HookCmd>,
+    },
     /// Open leads from plans; `resolve` records what came of one (dead end, finding, dropped)
     Plan {
         #[command(subcommand)]
@@ -197,6 +201,21 @@ pub enum Cmd {
     Scope {
         #[command(subcommand)]
         action: Option<ScopeCmd>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HookCmd {
+    /// Show where the end-of-turn nudge would have fired in past sessions (nothing is written)
+    Replay {
+        #[arg(required = true, value_name = "TRANSCRIPT.jsonl")]
+        transcripts: Vec<PathBuf>,
+        /// Nudges per session (default: hooks.cap)
+        #[arg(long, value_name = "N")]
+        cap: Option<u32>,
+        /// Only the per-signal counts
+        #[arg(long)]
+        quiet: bool,
     },
 }
 
