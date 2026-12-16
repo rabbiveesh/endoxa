@@ -9,12 +9,14 @@ fn stop(session: &str, msg: &str) -> serde_json::Value {
 }
 
 #[test]
-fn off_by_default_and_mechanical_when_on() {
+fn on_by_default_and_mechanical() {
+    let mut off = Sandbox::new("hook-stop-off");
+    off.env.push(("MEM_HOOKS_STOP".into(), "false".into()));
+    let r0 = off.repo("svc");
+    assert_eq!(off.hook(&r0, stop("s0", "Turns out the cache key ignored the locale.")), "", "the switch turns it off");
+
     let mut sb = Sandbox::new("hook-stop");
     let r = sb.repo("svc");
-    assert_eq!(sb.hook(&r, stop("s0", "Turns out the cache key ignored the locale.")), "");
-
-    sb.env.push(("MEM_HOOKS_STOP".into(), "true".into()));
     sb.env.push(("MEM_HOOKS_FAILPASS".into(), "true".into()));
     // a lead closed without an outcome comes first
     sb.hook(&r, json!({"session_id": "s1", "hook_event_name": "TaskCreated", "task_id": "1", "task_subject": "Lead: the CDN strips the header"}));
