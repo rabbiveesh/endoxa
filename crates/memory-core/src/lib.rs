@@ -319,10 +319,15 @@ pub struct Belief {
     /// Set iff this belief IS a reified relation (an edge-belief). When present, the belief
     /// asserts *about* two other beliefs and is hidden from recall's surfaced set.
     pub relation: Option<Relation>,
-    /// Relevance scope: "" / "global" (everywhere), "repo:<id>" (repo canon), or
-    /// "repo:<id>@<branch>" (provisional, branch-local). Recall filters by active scopes;
-    /// filtering the subgraph BEFORE resolving the frontier gives branch divergence for free.
+    /// Home scope tag: "" / "global" (everywhere), "repo:<id>" (repo canon),
+    /// "repo:<id>@<branch>" (written on a branch), "product:<p>", "machine:<host>" or
+    /// "toolchain:<t>". Recall filters by the active tags (see `also_in`); filtering the subgraph
+    /// BEFORE resolving the frontier gives branch divergence for free.
     pub scope: String,
+    /// More scope tags the belief also holds in (`also_in: [product:swimply, toolchain:rust]`),
+    /// beside its home `scope`. Visible wherever ANY of them is active. Kept out of `scope` so a
+    /// binary that predates scope sets still files the belief under its home.
+    pub also_in: Vec<String>,
     /// ISO-8601 transaction time (when recorded). Lexically ordered. Lets the judge only
     /// propose supersedes from the genuinely-newer belief.
     pub txn_time: String,
@@ -417,6 +422,16 @@ impl Belief {
                     "id" => b.id = val.to_string(),
                     "slug" => b.slug = val.to_string(),
                     "scope" => b.scope = val.to_string(),
+                    "also_in" => {
+                        b.also_in = val
+                            .trim_start_matches('[')
+                            .trim_end_matches(']')
+                            .split(',')
+                            .map(|t| t.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+                            .filter(|t| !t.is_empty())
+                            .collect();
+                        section = "also_in".into();
+                    }
                     "kind" => {
                         if val == "project-scope" {
                             b.project_scope = true;
@@ -459,6 +474,14 @@ impl Belief {
                                 if !target.is_empty() {
                                     b.edges.push(Edge { kind: k, target });
                                 }
+                            }
+                        }
+                    }
+                    "also_in" => {
+                        if let Some(t) = trimmed.strip_prefix("- ") {
+                            let t = t.trim().trim_matches(|c| c == '"' || c == '\'');
+                            if !t.is_empty() {
+                                b.also_in.push(t.to_string());
                             }
                         }
                     }
@@ -996,6 +1019,17 @@ mod tests {
         assert_eq!(b.aspects, a);
         assert_eq!(b.aspects.grounding.as_deref(), Some("read_in_code"));
         assert_eq!(Belief::parse(&md.replace("aspects:\n", "aspects_x:\n")).unwrap().aspects.audience(), "private");
+    }
+
+    #[test]
+    fn also_in_parses_flow_and_block_lists() {
+        let base = "---\nid: b_x\nslug: x\nscope: repo:app@feat/x\n{}claim:\n  kind: text\n  text: >-\n    c\n---\n\nbody\n";
+        let flow = Belief::parse(&base.replace("{}", "also_in: [product:swim, toolchain:rust]\n")).unwrap();
+        assert_eq!(flow.scope, "repo:app@feat/x");
+        assert_eq!(flow.also_in, ["product:swim", "toolchain:rust"]);
+        let block = Belief::parse(&base.replace("{}", "also_in:\n  - machine:xps\n")).unwrap();
+        assert_eq!(block.also_in, ["machine:xps"]);
+        assert!(Belief::parse(&base.replace("{}", "")).unwrap().also_in.is_empty());
     }
 
     #[test]
