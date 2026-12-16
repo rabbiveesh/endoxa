@@ -15,6 +15,7 @@ fn off_by_default_and_mechanical_when_on() {
     assert_eq!(sb.hook(&r, stop("s0", "Turns out the cache key ignored the locale.")), "");
 
     sb.env.push(("MEM_HOOKS_STOP".into(), "true".into()));
+    sb.env.push(("MEM_HOOKS_FAILPASS".into(), "true".into()));
     // a lead closed without an outcome comes first
     sb.hook(&r, json!({"session_id": "s1", "hook_event_name": "TaskCreated", "task_id": "1", "task_subject": "Lead: the CDN strips the header"}));
     sb.hook(&r, json!({"session_id": "s1", "hook_event_name": "TaskCompleted", "task_id": "1", "task_subject": "Lead: the CDN strips the header"}));

@@ -6,7 +6,7 @@
 //! all of them under the session cap):
 //!
 //! 1. `lead-hanging`: a lead's completion was held for its outcome and it was never resolved.
-//! 2. `fail-pass`: a command failed earlier and the same command has since passed after an edit,
+//! 2. `fail-pass` (own switch `hooks.failpass`, off): a command failed earlier and the same command has since passed after an edit,
 //!    with no `mem` write after the pass. Fixing something usually means learning something.
 //!    Benign failures (nothing-found exits, harness errors, denials) never count.
 //! 3. `denial-workaround`: auto mode blocked an action, work carried on (more Bash calls), and
@@ -15,7 +15,9 @@
 //!    nothing was remembered during the turn, and the message isn't a wait, progress note or guess.
 //!
 //! Calibrated 2026-12-16 with `mem hook replay` on 40 real sessions: cap 2 (cap 1 let fail-pass
-//! starve discovery), "the fix is/was" dropped (mostly "fix pushed, CI running").
+//! starve discovery), "the fix is/was" dropped (mostly "fix pushed, CI running"). Rounds 2–4
+//! moved discovery first, checked hedges per sentence, and tied denials to their own turn. After
+//! round 4: discovery ~35–50% useful, denial-workaround ~30–45%, fail-pass ~20–30% (so it's off).
 //!
 //! Never fires while `stop_hook_active` (Claude is already continuing because of a Stop hook). It
 //! returns `additionalContext`, never a block, so a turn continues at most once.
@@ -86,7 +88,7 @@ pub fn evaluate(ev: &Value, sess: &mut Session, cfg: &HookSettings) -> Option<(&
         }
     }
 
-    if let Some(f) = sess.failures.iter().rev().find(|f| f.passed && f.passed_at > sess.last_mem_write).cloned() {
+    if let Some(f) = sess.failures.iter().rev().find(|f| cfg.failpass && f.passed && f.passed_at > sess.last_mem_write).cloned() {
         if sess.try_nudge("fail-pass", cfg.cap) {
             return Some((
                 "fail-pass",
@@ -169,7 +171,7 @@ mod tests {
 
     #[test]
     fn fail_then_pass_and_the_cap() {
-        let cfg = HookSettings { cap: 1, ..HookSettings::default() };
+        let cfg = HookSettings { cap: 1, failpass: true, ..HookSettings::default() };
         let mut s = Session { id: "nosuch".into(), ..Session::default() };
         s.failures.push(super::super::Failure { key: "cargo test".into(), first_line: "E0425".into(), passed: true, passed_at: 4, ..Default::default() });
         s.tool_calls = 4;

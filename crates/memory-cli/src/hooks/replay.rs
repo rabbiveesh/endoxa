@@ -17,6 +17,10 @@ pub fn cmd_replay(files: Vec<PathBuf>, cap: Option<u32>, quiet: bool) {
     let _ = std::fs::remove_file(&scratch);
     std::env::set_var("MEM_HOOK_STATE", &scratch);
     std::env::set_var("MEM_HOOK_REPLAY", "1");
+    // Replay is for calibrating: every signal is evaluated, including the ones off by default.
+    if std::env::var("MEM_HOOKS_FAILPASS").is_err() {
+        std::env::set_var("MEM_HOOKS_FAILPASS", "true");
+    }
     if let Some(c) = cap {
         std::env::set_var("MEM_HOOKS_CAP", c.to_string());
     }
