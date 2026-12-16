@@ -1,0 +1,699 @@
+//! Local usage analytics: an append-only event log in the store, a recall rating step, and the
+//! numbers that say whether endoxa is getting better. Nothing leaves the machine.
+//!
+//! - `.events.jsonl` (in the store): one line per command. Every line carries the session id
+//!   and the A/B arm, so any metric can be split by either. Ids and numbers only; query text is
+//!   kept only with `[analytics] text = true`.
+//! - `.analytics-state.json`: per-session counters (which recall to ask a rating for), the last
+//!   20 recalls' hits (what `mem rate` can label) and the last expand (drill-down chaining).
+//!   Bounded: 20 recalls a session, sessions idle 30 days are dropped. Commands read only this,
+//!   never the log; only `mem stats` reads the log.
+//! - `mem rate`: Claude (or you) labels a recall's hits and gives a verdict.
+//! - `mem stats`: the report, grouped by arm, session, week or repo.
+//!
+//! Settings `[analytics]`: `enabled` (true), `every` (ask for a rating on 1 recall in N; 1 =
+//! every recall, 0 = never; default 3), `experiment` (a name; when set, each session is put in
+//! arm "on" or "off" by a hash of the session id), `text` (keep query text; false).
+//! Env: `MEM_ANALYTICS_ENABLED`, `MEM_ANALYTICS_EVERY`, `MEM_ANALYTICS_EXPERIMENT`,
+//! `MEM_ANALYTICS_TEXT`; `MEM_ARM` forces the arm; `MEM_SESSION` names the session.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+pub const LABELS: &[&str] = &["used", "relevant", "irrelevant", "stale", "wrong"];
+pub const VERDICTS: &[&str] = &["answered", "partial", "missed"];
+/// A second recall this soon after the first, with nothing else in between, counts as a re-query.
+const REQUERY_SECS: u64 = 120;
+/// Recalls per session that `mem rate` can still name. Every per-command lookup reads only the
+/// small state file, never the log, so the hot path doesn't grow as the log does.
+const RATEABLE: usize = 20;
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct AnalyticsSettings {
+    pub enabled: bool,
+    pub every: u32,
+    pub experiment: String,
+    pub text: bool,
+}
+
+impl Default for AnalyticsSettings {
+    fn default() -> Self {
+        AnalyticsSettings { enabled: true, every: 3, experiment: String::new(), text: false }
+    }
+}
+
+fn settings() -> AnalyticsSettings {
+    crate::load_settings().analytics
+}
+
+fn log_path(dir: &Path) -> PathBuf {
+    dir.join(".events.jsonl")
+}
+
+fn state_path(dir: &Path) -> PathBuf {
+    dir.join(".analytics-state.json")
+}
+
+/// The session this invocation belongs to: `MEM_SESSION` (the plugin exports it), else a
+/// session id Claude Code puts in the environment, else none.
+pub fn session() -> String {
+    ["MEM_SESSION", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_default()
+}
+
+/// The A/B arm for this session: `MEM_ARM` if set; else, when an experiment is named, "on" or
+/// "off" from a stable hash of experiment + session; else "" (no experiment running).
+/// Features under test (the hooks) read this to decide whether to act.
+#[allow(dead_code)] // the hooks branches are its first callers
+pub fn arm() -> String {
+    arm_for(&session(), &settings().experiment)
+}
+
+pub fn arm_for(session: &str, experiment: &str) -> String {
+    if let Ok(a) = std::env::var("MEM_ARM") {
+        if !a.trim().is_empty() {
+            return a.trim().to_string();
+        }
+    }
+    if experiment.is_empty() || session.is_empty() {
+        return String::new();
+    }
+    if fnv(&format!("{experiment}|{session}")).is_multiple_of(2) { "on".into() } else { "off".into() }
+}
+
+fn fnv(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn epoch_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// --- event -------------------------------------------------------------------------------
+
+/// One command's event. Fields are set along the way; the line is written when it is dropped
+/// (or on `finish()`, which a path ending in `process::exit` must call, since exit skips drops).
+pub struct Event {
+    cmd: &'static str,
+    start: Instant,
+    fields: Map<String, Value>,
+    done: bool,
+}
+
+impl Event {
+    pub fn start(cmd: &'static str) -> Self {
+        Event { cmd, start: Instant::now(), fields: Map::new(), done: false }
+    }
+
+    pub fn set(&mut self, key: &str, v: impl Into<Value>) {
+        self.fields.insert(key.to_string(), v.into());
+    }
+
+    /// Query text, only when the settings allow keeping it.
+    pub fn text(&mut self, key: &str, text: &str) {
+        if settings().text {
+            self.set(key, text);
+        }
+    }
+
+    /// Drop this event without writing it (a call that turned out to do nothing worth a line).
+    #[allow(dead_code)] // the hook dispatcher is the first caller
+    pub fn discard(mut self) {
+        self.done = true;
+    }
+
+    pub fn finish(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        let s = settings();
+        if !s.enabled {
+            return;
+        }
+        let dir = crate::store_dir();
+        let session = session();
+        let mut line = Map::new();
+        line.insert("at".into(), crate::iso_now().into());
+        line.insert("t".into(), epoch_now().into());
+        line.insert("cmd".into(), self.cmd.into());
+        line.insert("session".into(), session.clone().into());
+        line.insert("arm".into(), arm_for(&session, &s.experiment).into());
+        line.insert("repo".into(), crate::repo_id().unwrap_or_default().into());
+        line.insert("branch".into(), crate::current_branch().unwrap_or_default().into());
+        line.insert("ms".into(), (self.start.elapsed().as_millis() as u64).into());
+        for (k, v) in std::mem::take(&mut self.fields) {
+            line.insert(k, v);
+        }
+        append(&dir, &Value::Object(line));
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn append(dir: &Path, v: &Value) {
+    // One write of one line with O_APPEND: concurrent `mem` calls don't interleave lines.
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path(dir)) {
+        let _ = f.write_all(format!("{v}\n").as_bytes());
+    }
+}
+
+// --- per-session state -------------------------------------------------------------------
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct State {
+    #[serde(default)]
+    sessions: HashMap<String, SessionState>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SessionState {
+    #[serde(default)]
+    recalls: u64,
+    #[serde(default)]
+    last_recall: Option<String>,
+    #[serde(default)]
+    recall_hits: Vec<String>,
+    /// The last RATEABLE recalls, oldest first: (recall id, hit ids).
+    #[serde(default)]
+    recent: Vec<(String, Vec<String>)>,
+    #[serde(default)]
+    last_expand: Option<String>,
+    #[serde(default)]
+    expand_neighbors: Vec<String>,
+    #[serde(default)]
+    depth: u32,
+    #[serde(default)]
+    t: u64,
+}
+
+fn load_state(dir: &Path) -> State {
+    std::fs::read_to_string(state_path(dir))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_state(dir: &Path, s: &mut State) {
+    let cutoff = epoch_now().saturating_sub(30 * 86_400);
+    s.sessions.retain(|_, v| v.t >= cutoff);
+    if let Ok(txt) = serde_json::to_string(s) {
+        let tmp = state_path(dir).with_extension("json.tmp");
+        if std::fs::write(&tmp, txt).is_ok() {
+            let _ = std::fs::rename(tmp, state_path(dir));
+        }
+    }
+}
+
+/// A recall just printed these hits (in rank order). Records them on the event and in the
+/// session state, and returns the rating line to print when this recall is one to be rated.
+pub fn note_recall(ev: &mut Event, query: &str, hits: &[String]) -> Option<String> {
+    let s = settings();
+    let session = session();
+    let id = format!("r{:06x}", fnv(&format!("{session}|{query}|{}", crate::iso_now())) & 0xff_ffff);
+    ev.set("recall", id.clone());
+    ev.set("hits", hits.to_vec());
+    if !s.enabled {
+        return None;
+    }
+    let dir = crate::store_dir();
+    let mut st = load_state(&dir);
+    let ss = st.sessions.entry(session.clone()).or_default();
+    ss.recalls += 1;
+    ss.last_recall = Some(id.clone());
+    ss.recall_hits = hits.to_vec();
+    ss.recent.push((id.clone(), hits.to_vec()));
+    if ss.recent.len() > RATEABLE {
+        let extra = ss.recent.len() - RATEABLE;
+        ss.recent.drain(..extra);
+    }
+    ss.last_expand = None;
+    ss.expand_neighbors.clear();
+    ss.depth = 0;
+    ss.t = epoch_now();
+    let n = ss.recalls;
+    save_state(&dir, &mut st);
+
+    // Ask only where an agent is reading (a session, or inside Claude Code), on 1 recall in N.
+    let agent = !session.is_empty() || std::env::var("CLAUDECODE").is_ok();
+    let ask = agent && !hits.is_empty() && s.every > 0 && (n - 1).is_multiple_of(s.every as u64);
+    ev.set("asked", ask);
+    ask.then(|| {
+        format!(
+            "\nrate this recall ({id}), after you've used it:  mem rate {id} 1:used 2:irrelevant … --verdict answered|partial|missed\n  \
+             labels: {}  (`*:label` covers the hits you don't name)",
+            LABELS.join(" · ")
+        )
+    })
+}
+
+/// An expand of `id`, showing `neighbors`. Ties it to the drill-down it belongs to: straight
+/// from a recall hit (depth 1, with its rank), from the previous expand's neighbors (depth + 1),
+/// or cold (not reached from anything this session showed).
+pub fn note_expand(ev: &mut Event, id: &str, neighbors: &[String]) {
+    ev.set("id", id);
+    ev.set("neighbors", neighbors.len());
+    let s = settings();
+    if !s.enabled {
+        return;
+    }
+    let dir = crate::store_dir();
+    let mut st = load_state(&dir);
+    let ss = st.sessions.entry(session()).or_default();
+    let (from, depth) = if ss.expand_neighbors.iter().any(|n| n == id) {
+        ("neighbor", ss.depth + 1)
+    } else if let Some(rank) = ss.recall_hits.iter().position(|h| h == id) {
+        ev.set("rank", rank + 1);
+        ("hit", 1)
+    } else {
+        ("cold", 1)
+    };
+    ev.set("from", from);
+    ev.set("depth", depth);
+    if let Some(r) = &ss.last_recall {
+        if from != "cold" {
+            ev.set("recall", r.clone());
+        }
+    }
+    ss.last_expand = Some(id.to_string());
+    ss.expand_neighbors = neighbors.to_vec();
+    ss.depth = depth;
+    ss.t = epoch_now();
+    save_state(&dir, &mut st);
+}
+
+// --- mem rate ----------------------------------------------------------------------------
+
+fn is_recall_id(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('r') && s[1..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn read_events(dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(log_path(dir))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+/// `mem rate [rXXXXXX] N:label… [--verdict v] [--note text]`. Defaults to this session's last
+/// recall. Labels go on the hits by their printed rank; `*:label` covers the rest.
+pub fn cmd_rate(items: Vec<String>, verdict: Option<String>, note: String) {
+    let dir = crate::store_dir();
+    let st = load_state(&dir);
+    let mut items = items;
+    let id = if items.first().map(|s| is_recall_id(s)).unwrap_or(false) {
+        items.remove(0)
+    } else {
+        match st.sessions.get(&session()).and_then(|s| s.last_recall.clone()) {
+            Some(r) => r,
+            None => {
+                eprintln!("no recall to rate in this session; name one:  mem rate rXXXXXX 1:used …");
+                std::process::exit(2);
+            }
+        }
+    };
+    let Some(hits) = st
+        .sessions
+        .values()
+        .find_map(|s| s.recent.iter().rev().find(|(r, _)| *r == id).map(|(_, h)| h.clone()))
+    else {
+        eprintln!("can't rate {id}: only a session's last {RATEABLE} recalls (within 30 days) can be rated");
+        std::process::exit(2);
+    };
+    if let Some(v) = &verdict {
+        if !VERDICTS.contains(&v.as_str()) {
+            eprintln!("verdict is one of: {}", VERDICTS.join(", "));
+            std::process::exit(2);
+        }
+    }
+    if items.is_empty() && verdict.is_none() {
+        eprintln!("give labels (1:used 2:irrelevant …) and/or --verdict {}", VERDICTS.join("|"));
+        std::process::exit(2);
+    }
+
+    let mut labels: BTreeMap<usize, String> = BTreeMap::new();
+    let mut rest: Option<String> = None;
+    for it in &items {
+        let Some((k, label)) = it.split_once(':') else {
+            eprintln!("'{it}': write labels as N:label, e.g. 1:used");
+            std::process::exit(2);
+        };
+        let label = label.trim().to_lowercase();
+        if !LABELS.contains(&label.as_str()) {
+            eprintln!("'{label}': a label is one of {}", LABELS.join(", "));
+            std::process::exit(2);
+        }
+        if k == "*" {
+            rest = Some(label);
+            continue;
+        }
+        match k.parse::<usize>() {
+            Ok(n) if n >= 1 && n <= hits.len() => {
+                labels.insert(n, label);
+            }
+            _ => {
+                eprintln!("'{k}': that recall showed {} hit(s), ranked 1–{}", hits.len(), hits.len());
+                std::process::exit(2);
+            }
+        }
+    }
+    if let Some(r) = rest {
+        for n in 1..=hits.len() {
+            labels.entry(n).or_insert_with(|| r.clone());
+        }
+    }
+
+    let mut ev = Event::start("rate");
+    ev.set("recall", id.clone());
+    ev.set("labels", labels.iter().map(|(n, l)| json!({"rank": n, "id": hits[n - 1], "label": l})).collect::<Vec<_>>());
+    if let Some(v) = &verdict {
+        ev.set("verdict", v.clone());
+    }
+    if !note.trim().is_empty() {
+        ev.set("note", note.trim());
+    }
+    ev.finish();
+    println!(
+        "rated {id}: {} label(s){}",
+        labels.len(),
+        verdict.map(|v| format!(", verdict {v}")).unwrap_or_default()
+    );
+}
+
+// --- mem stats ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Group {
+    sessions: HashSet<String>,
+    first: Option<String>,
+    last: Option<String>,
+    recall_ms: Vec<u64>,
+    recalls: usize,
+    zero: usize,
+    lexical: usize,
+    requery: usize,
+    asked: usize,
+    expanded_recalls: HashSet<String>,
+    expands: usize,
+    from_hit: usize,
+    from_neighbor: usize,
+    cold: usize,
+    rank_sum: usize,
+    max_depth: u64,
+    rated: HashSet<String>,
+    labels: HashMap<String, usize>,
+    verdicts: HashMap<String, usize>,
+    remembers: usize,
+    rejected: usize,
+    unavailable: usize,
+    asks: usize,
+    forgets: usize,
+    starts: usize,
+    fired: BTreeMap<String, usize>,
+    held: usize,
+}
+
+fn week_of(t: u64) -> String {
+    let days = (t / 86_400) as i64;
+    let monday = days - (days + 3).rem_euclid(7); // 1970-01-01 was a Thursday
+    let (y, m, d) = civil_from_days(monday);
+    format!("week of {y:04}-{m:02}-{d:02}")
+}
+
+/// Hinnant's `civil_from_days`.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+fn pct(n: usize, d: usize) -> String {
+    match (n * 100 + d / 2).checked_div(d) {
+        Some(p) => format!("{p}%"),
+        None => "–".into(),
+    }
+}
+
+fn quantile(v: &mut [u64], q: f64) -> u64 {
+    if v.is_empty() {
+        return 0;
+    }
+    v.sort_unstable();
+    v[((v.len() - 1) as f64 * q).round() as usize]
+}
+
+/// `mem stats [--by arm|session|week|repo] [--since DAYS] [--repo ID]`.
+pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
+    let dir = crate::store_dir();
+    let mut events = read_events(&dir);
+    if let Some(days) = since {
+        let cutoff = epoch_now().saturating_sub(days * 86_400);
+        events.retain(|e| e["t"].as_u64().unwrap_or(0) >= cutoff);
+    }
+    if let Some(r) = &repo {
+        events.retain(|e| e["repo"] == r.as_str());
+    }
+    if events.is_empty() {
+        println!("No events logged yet{}. They collect in {} as you use mem.", if since.is_some() || repo.is_some() { " for that filter" } else { "" }, log_path(&dir).display());
+        return;
+    }
+    let by = by.unwrap_or_default();
+    let key = |e: &Value| -> String {
+        let s = |k: &str| e[k].as_str().unwrap_or("").to_string();
+        match by.as_str() {
+            "arm" => format!("arm={}", if s("arm").is_empty() { "(none)".into() } else { s("arm") }),
+            "session" => format!("session={}", if s("session").is_empty() { "(none)".into() } else { s("session") }),
+            "repo" => format!("repo={}", if s("repo").is_empty() { "(none)".into() } else { s("repo") }),
+            "week" => week_of(e["t"].as_u64().unwrap_or(0)),
+            _ => "all".into(),
+        }
+    };
+    if !["", "arm", "session", "repo", "week"].contains(&by.as_str()) {
+        eprintln!("--by is one of: arm, session, week, repo");
+        std::process::exit(2);
+    }
+
+    // Re-queries need each session's events in order.
+    let mut by_session: HashMap<String, Vec<&Value>> = HashMap::new();
+    for e in &events {
+        by_session.entry(e["session"].as_str().unwrap_or("").to_string()).or_default().push(e);
+    }
+    let mut requeried: HashSet<String> = HashSet::new();
+    for evs in by_session.values_mut() {
+        evs.sort_by_key(|e| e["t"].as_u64().unwrap_or(0));
+        for w in evs.windows(2) {
+            if w[0]["cmd"] == "recall"
+                && w[1]["cmd"] == "recall"
+                && w[1]["t"].as_u64().unwrap_or(0).saturating_sub(w[0]["t"].as_u64().unwrap_or(0)) <= REQUERY_SECS
+            {
+                if let Some(r) = w[0]["recall"].as_str() {
+                    requeried.insert(r.to_string());
+                }
+            }
+        }
+    }
+
+    let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+    for e in &events {
+        let g = groups.entry(key(e)).or_default();
+        let sess = e["session"].as_str().unwrap_or("");
+        if !sess.is_empty() {
+            g.sessions.insert(sess.to_string());
+        }
+        let at = e["at"].as_str().map(|s| s[..10.min(s.len())].to_string());
+        if g.first.is_none() {
+            g.first = at.clone();
+        }
+        g.last = at;
+        let recall = e["recall"].as_str().unwrap_or("").to_string();
+        match e["cmd"].as_str().unwrap_or("") {
+            "recall" => {
+                g.recalls += 1;
+                g.recall_ms.push(e["ms"].as_u64().unwrap_or(0));
+                if e["hits"].as_array().map(|a| a.is_empty()).unwrap_or(true) {
+                    g.zero += 1;
+                }
+                if e["mode"] == "lexical" {
+                    g.lexical += 1;
+                }
+                if requeried.contains(&recall) {
+                    g.requery += 1;
+                }
+                if e["asked"] == true {
+                    g.asked += 1;
+                }
+            }
+            "expand" => {
+                g.expands += 1;
+                match e["from"].as_str().unwrap_or("cold") {
+                    "hit" => {
+                        g.from_hit += 1;
+                        g.rank_sum += e["rank"].as_u64().unwrap_or(0) as usize;
+                    }
+                    "neighbor" => g.from_neighbor += 1,
+                    _ => g.cold += 1,
+                }
+                g.max_depth = g.max_depth.max(e["depth"].as_u64().unwrap_or(1));
+                if !recall.is_empty() {
+                    g.expanded_recalls.insert(recall);
+                }
+            }
+            "rate" => {
+                g.rated.insert(recall);
+                for l in e["labels"].as_array().into_iter().flatten() {
+                    *g.labels.entry(l["label"].as_str().unwrap_or("").to_string()).or_default() += 1;
+                }
+                if let Some(v) = e["verdict"].as_str() {
+                    *g.verdicts.entry(v.to_string()).or_default() += 1;
+                }
+            }
+            "remember" => {
+                g.remembers += 1;
+                match e["prejudge"].as_str().unwrap_or("") {
+                    "rejected" => g.rejected += 1,
+                    "unavailable" => g.unavailable += 1,
+                    _ => {}
+                }
+            }
+            "ask" => g.asks += 1,
+            "forget" => g.forgets += 1,
+            "hook" => {
+                if e["event"] == "SessionStart" {
+                    g.starts += 1;
+                }
+                for f in e["fired"].as_array().into_iter().flatten() {
+                    *g.fired.entry(f.as_str().unwrap_or("").to_string()).or_default() += 1;
+                }
+                if e["held"] == true {
+                    g.held += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (name, mut g) in groups {
+        println!(
+            "{name}  ({} session(s), {} → {})",
+            g.sessions.len(),
+            g.first.as_deref().unwrap_or("?"),
+            g.last.as_deref().unwrap_or("?")
+        );
+        let (p50, p90) = (quantile(&mut g.recall_ms, 0.5), quantile(&mut g.recall_ms, 0.9));
+        println!(
+            "  recall    {} · p50 {p50}ms p90 {p90}ms · zero-hit {} · lexical {} · re-query {}",
+            g.recalls,
+            pct(g.zero, g.recalls),
+            pct(g.lexical, g.recalls),
+            pct(g.requery, g.recalls)
+        );
+        let mean_rank = if g.from_hit == 0 { "–".into() } else { format!("{:.1}", g.rank_sum as f64 / g.from_hit as f64) };
+        println!(
+            "  drill     expanded after recall {} · {} expand(s): {} from a hit, {} deeper, {} cold · mean hit rank {mean_rank} · max depth {}",
+            pct(g.expanded_recalls.len(), g.recalls),
+            g.expands,
+            g.from_hit,
+            g.from_neighbor,
+            g.cold,
+            g.max_depth
+        );
+        let labeled: usize = g.labels.values().sum();
+        let good = g.labels.get("used").copied().unwrap_or(0) + g.labels.get("relevant").copied().unwrap_or(0);
+        let bad = g.labels.get("stale").copied().unwrap_or(0) + g.labels.get("wrong").copied().unwrap_or(0);
+        let v = |k: &str| g.verdicts.get(k).copied().unwrap_or(0);
+        println!(
+            "  rated     {} of {} asked · precision {} (used {}) · stale/wrong {bad} · answered {} partial {} missed {}",
+            g.rated.len(),
+            g.asked,
+            if labeled == 0 { "–".into() } else { format!("{:.2}", good as f64 / labeled as f64) },
+            pct(g.labels.get("used").copied().unwrap_or(0), labeled),
+            v("answered"),
+            v("partial"),
+            v("missed")
+        );
+        println!(
+            "  remember  {} · prejudge rejected {} · unavailable {}",
+            g.remembers,
+            pct(g.rejected, g.remembers),
+            pct(g.unavailable, g.remembers)
+        );
+        if g.starts + g.fired.len() > 0 {
+            let fired: Vec<String> = g.fired.iter().map(|(k, n)| format!("{k} {n}")).collect();
+            println!(
+                "  hooks     {} session start(s) · fired: {} · held back (off arm) {}",
+                g.starts,
+                if fired.is_empty() { "none".into() } else { fired.join(", ") },
+                g.held
+            );
+        }
+        println!("  other     ask {} · forget {}\n", g.asks, g.forgets);
+    }
+    println!("log: {}  (local only)", log_path(&dir).display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arm_is_stable_and_splits_sessions() {
+        std::env::remove_var("MEM_ARM");
+        assert_eq!(arm_for("s1", ""), "");
+        assert_eq!(arm_for("", "hooks"), "");
+        let a = arm_for("s1", "hooks");
+        assert_eq!(a, arm_for("s1", "hooks"));
+        let arms: HashSet<String> = (0..40).map(|i| arm_for(&format!("s{i}"), "hooks")).collect();
+        assert_eq!(arms, ["on", "off"].iter().map(|s| s.to_string()).collect());
+    }
+
+    #[test]
+    fn weeks_start_on_monday() {
+        // 2026-12-16 is a Wednesday
+        let wed = days_from_civil(2026, 12, 16) as u64 * 86_400 + 3600;
+        assert_eq!(week_of(wed), "week of 2026-12-14");
+        let mon = days_from_civil(2026, 12, 14) as u64 * 86_400;
+        assert_eq!(week_of(mon), "week of 2026-12-14");
+    }
+
+    fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    }
+
+    #[test]
+    fn recall_ids_are_recognized() {
+        assert!(is_recall_id("r1a2b3c"));
+        assert!(!is_recall_id("1:used"));
+        assert!(!is_recall_id("rabbits"));
+    }
+}
