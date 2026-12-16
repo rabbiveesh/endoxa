@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 
+mod promote;
 mod worker;
 mod worlds;
 
@@ -89,7 +90,7 @@ fn main() {
         Cmd::Expand { reference } => cmd_expand(reference),
         Cmd::Ask { question, limit, world } => cmd_ask(question.join(" "), limit, world),
         Cmd::Forget { reference, reason } => cmd_forget(reference, reason),
-        Cmd::Promote { branch, dry_run } => cmd_promote(branch, dry_run),
+        Cmd::Promote { branch, dry_run } => promote::cmd_promote(branch, dry_run),
         Cmd::Consolidate { limit, fg } => cmd_consolidate(limit, fg),
         Cmd::Sweep { limit, threshold, dry_run } => cmd_sweep(limit, threshold, dry_run),
         Cmd::Reduce { dry_run } => cmd_reduce(dry_run),
@@ -103,9 +104,10 @@ fn main() {
         Cmd::World { action } => cmd_world(action),
         Cmd::Relive { time, all } => cmd_relive(time, all),
         Cmd::Worker { now } => worker::cmd_worker(now),
-        Cmd::InternalWorker { limit, cli } => worker::run_worker(limit, cli),
-        Cmd::Scope { action: None } => println!("active scopes: {}", active_scopes().join(", ")),
-        Cmd::Scope { action: Some(cli::ScopeCmd::Adopt { ids, dry_run }) } => cmd_scope_adopt(ids, dry_run),
+        Cmd::InternalWorker { limit, cli, promote: false } => worker::run_worker(limit, cli),
+        Cmd::InternalWorker { promote: true, .. } => worker::run_promote_only(),
+        Cmd::Scope { action: None } => promote::cmd_scope(),
+        Cmd::Scope { action: Some(cli::ScopeCmd::Adopt { ids, dry_run }) } => promote::cmd_scope_adopt(ids, dry_run),
     }
 }
 
@@ -138,6 +140,7 @@ fn cmd_remember(claim: String, supersedes: Option<String>, global: bool, refs: V
     // Lazy background work: writes are the intent signal. Count this one; if the sleep-stage
     // threshold trips, kick a detached `mem __worker` (never blocks or breaks the foreground).
     worker::note_writes_and_kick(&dir, 1);
+    worker::maybe_kick_promote(&dir);
 }
 
 fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
@@ -149,6 +152,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
 
     let dir = store_dir();
     worker::surface_last_run(&dir); // one-line "what the background did", at most once per run
+    worker::maybe_kick_promote(&dir); // merged branches → canon, in the background
     let scopes = active_scopes();
     let g = match Graph::load_dir(&dir) {
         Ok(g) => g,
@@ -390,6 +394,7 @@ fn cmd_ask(question: String, limit: usize, world_name: Option<String>) {
 
     let dir = store_dir();
     worker::surface_last_run(&dir); // one-line "what the background did", at most once per run
+    worker::maybe_kick_promote(&dir); // merged branches → canon, in the background
     let scopes = active_scopes();
     let g = match Graph::load_dir(&dir) {
         Ok(g) => g,
@@ -801,256 +806,6 @@ fn cmd_forget(reference: String, reason: String) {
         0 => println!("[{slug}] was already forgotten (retraction exists)."),
         _ => println!("forgot [{slug}] in scope={scope} — recall will no longer surface it (file kept for reliving)"),
     }
-}
-
-/// `mem promote [<branch>] [--dry-run]` — lift a feature branch's beliefs into repo canon.
-///
-/// Run client-side AFTER the branch merges (it reads LOCAL git state — the reason `mem` is a CLI,
-/// not a server). Policy (decided earlier, recalled from the store):
-///  - NON-DESTRUCTIVE: the original `@branch` beliefs are left on disk untouched, so the branch
-///    world stays relivable. Promotion writes a COPY into canon, it does not move/relabel.
-///  - Each branch content-belief gets a canon copy with a fresh, DETERMINISTIC id
-///    (`content_id("promote|<orig>|<canon-scope>")`) so re-running is idempotent, and a
-///    `derived_from` pointer back to the branch original (provenance / reliving).
-///  - EDGES COME ALONG: each branch edge-belief is re-emitted into canon through the Consolidator
-///    (the sole edge writer) with its endpoints REMAPPED to the promoted copies; an endpoint
-///    already in canon is kept; an unresolvable endpoint drops that edge (a canon edge must point
-///    at canon beliefs).
-///  - CONFLICTS: naive-merge-now, reconcile-later. No conflict gating here — copies land in canon
-///    and frontier resolution + a later `mem consolidate`/adjudication settle any clash.
-///  - The duplicate claim (branch original + canon copy) is expected to be collapsed by the
-///    reduction/caching layer; on `main` only the canon copy is in scope anyway.
-fn cmd_promote(branch_arg: Option<String>, dry_run: bool) {
-
-    let Some(id) = repo_id() else {
-        eprintln!("not in a git repo — nothing to promote");
-        std::process::exit(2);
-    };
-    let branch = match branch_arg.or_else(current_branch) {
-        Some(b) => b,
-        None => { eprintln!("could not determine a branch to promote"); std::process::exit(2); }
-    };
-    if is_default_branch(&branch) {
-        eprintln!("'{branch}' is the default branch — it IS repo canon; nothing to promote");
-        std::process::exit(2);
-    }
-    let from_scope = format!("repo:{id}@{branch}");
-    let canon_scope = format!("repo:{id}");
-
-    let dir = store_dir();
-    let g = match Graph::load_dir(&dir) {
-        Ok(g) => g,
-        Err(_) => { println!("No memories yet."); return; }
-    };
-
-    let branch_beliefs: Vec<&Belief> =
-        g.iter().filter(|b| belief_scope(b) == from_scope).collect();
-    if branch_beliefs.is_empty() {
-        println!("No branch-local beliefs in scope ({from_scope}) — nothing to promote.");
-        return;
-    }
-
-    // Deterministic id remap: branch-original id → promoted-canon id (idempotent on re-run).
-    let content: Vec<&Belief> =
-        branch_beliefs.iter().copied().filter(|b| b.relation.is_none()).collect();
-    let mut remap: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for b in &content {
-        remap.insert(b.id.clone(), content_id(&format!("promote|{}|{canon_scope}", b.id)));
-    }
-    let existing: std::collections::HashSet<&str> =
-        g.iter().map(|b| b.id.as_str()).collect();
-
-    let mut promoted_content = 0usize;
-    for b in &content {
-        let new_id = remap[&b.id].clone();
-        if existing.contains(new_id.as_str()) {
-            continue; // already promoted — idempotent
-        }
-        if dry_run {
-            println!("would promote [{}] {} → {canon_scope}", b.slug, truncate(&b.claim, 70));
-            promoted_content += 1;
-            continue;
-        }
-        let txn = iso_now();
-        let body = format!("(promoted from {from_scope} — original belief {})", b.id);
-        let md = promoted_belief_md(&new_id, &b.slug, &canon_scope, &b.claim, &body, &txn, &b.id);
-        if let Err(e) = std::fs::write(dir.join(format!("{new_id}.md")), md) {
-            eprintln!("failed to write promoted belief: {e}");
-            std::process::exit(1);
-        }
-        promoted_content += 1;
-    }
-
-    // Carry the edges: remap endpoints into canon, re-emit through the Consolidator.
-    let resolve = |endpoint: &str| -> Option<String> {
-        if let Some(p) = remap.get(endpoint) {
-            Some(p.clone())
-        } else if g.by_id(endpoint).map(|x| belief_scope(x) == canon_scope).unwrap_or(false) {
-            Some(endpoint.to_string()) // already canon — point straight at it
-        } else {
-            None
-        }
-    };
-    let mut proposals: Vec<LinkProposal> = Vec::new();
-    let mut dropped_edges = 0usize;
-    for e in branch_beliefs.iter().copied().filter(|b| b.relation.is_some()) {
-        let r = e.relation.as_ref().unwrap();
-        let (Some(subject), Some(object)) = (resolve(&r.subject), resolve(&r.object)) else {
-            dropped_edges += 1;
-            continue;
-        };
-        proposals.push(LinkProposal {
-            kind: r.kind.clone(),
-            subject,
-            object,
-            confidence: Confidence::Strong,
-            rationale: format!("mem promote: carried from {from_scope}"),
-            linker: "mem-promote@1".into(),
-        });
-    }
-
-    if dry_run {
-        println!(
-            "dry-run: {promoted_content} belief(s) + {} edge(s) would promote into {canon_scope} ({dropped_edges} unresolvable edge(s) dropped)",
-            proposals.len()
-        );
-        return;
-    }
-    let edges_drawn = Consolidator::commit(&dir, &proposals, &canon_scope);
-    println!(
-        "promoted {promoted_content} belief(s) and {edges_drawn} edge(s) from {from_scope} into {canon_scope} \
-         (originals kept; {dropped_edges} edge(s) dropped as unresolvable). Conflicts settle at recall — run `mem consolidate` to adjudicate."
-    );
-    worker::note_writes_and_kick(&dir, promoted_content);
-}
-
-/// `mem scope adopt [<old-id>...] [--dry-run]` — re-home beliefs stranded under an old repo id.
-///
-/// Before repo ids were derived from the git common dir, each worktree got its OWN id (its folder
-/// name), so beliefs written there sit in `repo:<worktree>[@branch]`, a scope the main checkout
-/// never recalls and `mem promote` can't reach. Adopt maps such ids onto this repo via aliases:
-///  - auto (no ids): store ids that are a current worktree's folder name, or whose branches exist
-///    as refs here (common default names like main/dev don't count as evidence);
-///  - explicit ids are adopted as given (for worktrees that are long gone).
-/// It also folds `repo:<id>@<default-branch>` into `repo:<id>`, for beliefs written on a default
-/// branch that isn't main/master before that was recognised. Non-destructive and re-runnable.
-fn cmd_scope_adopt(ids: Vec<String>, dry_run: bool) {
-    let here = std::path::Path::new(".");
-    let Some(id) = repo_id() else {
-        eprintln!("not in a git repo — run `mem scope adopt` inside the repo that should own the beliefs");
-        std::process::exit(2);
-    };
-    let canon = format!("repo:{id}");
-    let dir = store_dir();
-    let g = match Graph::load_dir(&dir) {
-        Ok(g) => g,
-        Err(_) => { println!("No memories yet."); return; }
-    };
-    let mut aliases = load_scope_aliases(&dir);
-
-    // raw stored repo id → (belief count, branch names)
-    let mut by_id: std::collections::BTreeMap<String, (usize, std::collections::BTreeSet<String>)> =
-        Default::default();
-    for b in g.iter() {
-        let Some(rest) = b.scope.strip_prefix("repo:") else { continue };
-        let (rid, branch) = match rest.split_once('@') {
-            Some((r, br)) => (r, Some(br)),
-            None => (rest, None),
-        };
-        let e = by_id.entry(rid.to_string()).or_default();
-        e.0 += 1;
-        if let Some(br) = branch {
-            e.1.insert(br.to_string());
-        }
-    }
-
-    const NOT_EVIDENCE: &[&str] = &["main", "master", "dev", "develop", "trunk"];
-    let worktrees: std::collections::HashSet<String> =
-        memory_onboard::worktree_names(here).into_iter().collect();
-    let refs = memory_onboard::branch_names(here);
-    let explicit: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
-    for want in &explicit {
-        if !by_id.contains_key(*want) {
-            eprintln!("note: no beliefs are filed under repo:{want}");
-        }
-    }
-
-    let mut adopted: Vec<(String, usize, String)> = Vec::new();
-    let mut skipped: Vec<(String, String)> = Vec::new();
-    for (rid, (n, branches)) in &by_id {
-        if *rid == id {
-            continue;
-        }
-        let key = format!("repo:{rid}");
-        let reason = if explicit.contains(rid.as_str()) {
-            Some("named on the command line".to_string())
-        } else if worktrees.contains(rid) {
-            Some("a worktree of this repo".to_string())
-        } else {
-            let hits = branches
-                .iter()
-                .filter(|b| !NOT_EVIDENCE.contains(&b.as_str()) && refs.contains(*b))
-                .count();
-            (hits > 0).then(|| format!("{hits}/{} of its branches exist here", branches.len()))
-        };
-        let Some(reason) = reason else { continue };
-        match aliases.get(&key) {
-            Some(to) if *to == canon => continue, // already adopted
-            Some(to) if !explicit.contains(rid.as_str()) => {
-                skipped.push((rid.clone(), format!("already adopted by {to}; name it explicitly to move it")));
-                continue;
-            }
-            _ => {}
-        }
-        aliases.insert(key, canon.clone());
-        adopted.push((rid.clone(), *n, reason));
-    }
-
-    // Fold `@<default-branch>` into canon once ids are re-homed (covers e.g. `repo:<wt>@dev`).
-    let mut folded = 0usize;
-    if let Some(def) = memory_onboard::default_branch(here) {
-        let at_default = format!("{canon}@{def}");
-        folded = g.iter().filter(|b| normalize_scope(&b.scope, &aliases) == at_default).count();
-        if folded > 0 {
-            aliases.insert(at_default, canon.clone());
-        }
-    }
-
-    for (rid, n, reason) in &adopted {
-        println!("{} repo:{rid} → {canon}  ({n} belief(s); {reason})", if dry_run { "would adopt" } else { "adopted" });
-    }
-    for (rid, why) in &skipped {
-        println!("skipped repo:{rid}: {why}");
-    }
-    if folded > 0 {
-        println!("{} {folded} belief(s) on the default branch into {canon}", if dry_run { "would fold" } else { "folded" });
-    }
-    if adopted.is_empty() && folded == 0 {
-        println!("Nothing to adopt for {canon}. Name a gone worktree's id explicitly: mem scope adopt <old-id>");
-        return;
-    }
-    if dry_run {
-        println!("dry-run: nothing written.");
-        return;
-    }
-    let mut sorted: Vec<(&String, &String)> = aliases.iter().collect();
-    sorted.sort();
-    let map: serde_json::Map<String, serde_json::Value> =
-        sorted.into_iter().map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone()))).collect();
-    let json = serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap();
-    if let Err(e) = std::fs::write(dir.join(SCOPE_ALIASES_FILE), json + "\n") {
-        eprintln!("failed to write {SCOPE_ALIASES_FILE}: {e}");
-        std::process::exit(1);
-    }
-    let branch_scopes: std::collections::BTreeSet<String> = g
-        .iter()
-        .map(|b| normalize_scope(&b.scope, &aliases).into_owned())
-        .filter(|s| s.starts_with(&format!("{canon}@")))
-        .collect();
-    println!(
-        "{} branch scope(s) now belong to {canon}. After a branch merges, lift it with: mem promote <branch>",
-        branch_scopes.len()
-    );
 }
 
 /// Like `belief_md`, but stamps `derived_from: [<origin>]` so a promoted canon belief points back
@@ -2394,16 +2149,34 @@ fn belief_scope(b: &Belief) -> std::borrow::Cow<'_, str> {
     if b.scope.is_empty() {
         return "global".into();
     }
-    normalize_scope(&b.scope, scope_aliases())
+    let aliases = scope_aliases().read().unwrap_or_else(|e| e.into_inner());
+    normalize_scope(&b.scope, &aliases)
 }
 
 const SCOPE_ALIASES_FILE: &str = "scope-aliases.json";
 
 /// `{ "repo:<old-id>": "repo:<id>", "repo:<id>@<default-branch>": "repo:<id>" }`. A bare
 /// `repo:<id>` key re-homes that id and all its branches; a key with `@branch` maps one scope.
-fn scope_aliases() -> &'static HashMap<String, String> {
-    static ALIASES: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
-    ALIASES.get_or_init(|| load_scope_aliases(&store_dir()))
+fn scope_aliases() -> &'static std::sync::RwLock<HashMap<String, String>> {
+    static ALIASES: std::sync::OnceLock<std::sync::RwLock<HashMap<String, String>>> = std::sync::OnceLock::new();
+    ALIASES.get_or_init(|| std::sync::RwLock::new(load_scope_aliases(&store_dir())))
+}
+
+/// Write the alias map and make this process see it (the worker adopts, then promotes and
+/// consolidates in the same run).
+fn save_scope_aliases(dir: &std::path::Path, aliases: &HashMap<String, String>) -> Result<(), String> {
+    let mut sorted: Vec<(&String, &String)> = aliases.iter().collect();
+    sorted.sort();
+    let map: serde_json::Map<String, serde_json::Value> =
+        sorted.into_iter().map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone()))).collect();
+    let json = serde_json::to_string_pretty(&serde_json::Value::Object(map)).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!("{SCOPE_ALIASES_FILE}.tmp"));
+    std::fs::write(&tmp, json + "\n").map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, dir.join(SCOPE_ALIASES_FILE)).map_err(|e| e.to_string())?;
+    if dir == store_dir() {
+        *scope_aliases().write().unwrap_or_else(|e| e.into_inner()) = aliases.clone();
+    }
+    Ok(())
 }
 
 fn load_scope_aliases(dir: &std::path::Path) -> HashMap<String, String> {

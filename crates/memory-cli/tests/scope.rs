@@ -55,6 +55,7 @@ impl Sandbox {
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("MEM_NO_BG", "1")
+            .env("MEM_NO_GH", "1")
             .env("OLLAMA_URL", "http://127.0.0.1:9")
             .output()
             .unwrap();
@@ -167,4 +168,65 @@ fn adopt_rehomes_stranded_worktree_scopes_and_promote_reaches_them() {
     let scopes = sb.scopes();
     assert_eq!(scopes.iter().filter(|s| *s == "repo:admin").count(), 2, "{scopes:?}");
     assert!(scopes.contains(&"repo:gone-wt-111111@feat/pay".to_string()));
+}
+
+#[test]
+fn the_worker_promotes_merged_branches_and_mentions_abandoned_ones_once() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("svc");
+    // merged with a merge commit
+    sb.git(&repo, &["checkout", "-q", "-b", "feat/done"]);
+    sb.git(&repo, &["commit", "-q", "--allow-empty", "-m", "work"]);
+    sb.git(&repo, &["checkout", "-q", "master"]);
+    sb.git(&repo, &["merge", "-q", "--no-ff", "-m", "Merge branch 'feat/done'", "feat/done"]);
+    sb.git(&repo, &["branch", "-q", "-D", "feat/done"]);
+    // merged, branch kept (no telltale subject)
+    sb.git(&repo, &["checkout", "-q", "-b", "feat/kept"]);
+    sb.git(&repo, &["commit", "-q", "--allow-empty", "-m", "more"]);
+    sb.git(&repo, &["checkout", "-q", "master"]);
+    sb.git(&repo, &["merge", "-q", "--no-ff", "-m", "land it", "feat/kept"]);
+    // open: has its own commit; fresh: never moved past its fork point (must NOT count as merged)
+    sb.git(&repo, &["checkout", "-q", "-b", "feat/open"]);
+    sb.git(&repo, &["commit", "-q", "--allow-empty", "-m", "wip"]);
+    sb.git(&repo, &["checkout", "-q", "master"]);
+    sb.git(&repo, &["branch", "feat/fresh"]);
+
+    sb.plant("b_done", "repo:svc@feat/done", "done fact");
+    sb.plant("b_kept", "repo:svc@feat/kept", "kept fact");
+    sb.plant("b_open", "repo:svc@feat/open", "open fact");
+    sb.plant("b_fresh", "repo:svc@feat/fresh", "fresh fact");
+    sb.plant("b_gone", "repo:svc@feat/gone", "abandoned fact");
+
+    let status = sb.mem(&repo, &["scope"]);
+    assert!(status.contains("5 memories on 5 branch(es) — 2 merged, 2 open, 1 closed/gone"), "{status}");
+
+    sb.mem(&repo, &["__worker", "--promote"]);
+    let scopes = sb.scopes();
+    assert_eq!(scopes.iter().filter(|s| *s == "repo:svc").count(), 2, "{scopes:?}");
+
+    // the summary surfaces once on the next recall, naming the promotion and the abandoned branch
+    let first = sb.mem(&repo, &["recall", "fact"]);
+    assert!(first.contains("promoted 2 memories from 2 merged branch(es)"), "{first}");
+    assert!(first.contains("1 memory on feat/gone has no merge I can find"), "{first}");
+    assert!(!sb.mem(&repo, &["recall", "fact"]).contains("promoted"));
+
+    // a second pass promotes nothing new and doesn't repeat the abandoned mention
+    sb.mem(&repo, &["__worker", "--promote"]);
+    assert!(!sb.mem(&repo, &["recall", "fact"]).contains("feat/gone"));
+    let status = sb.mem(&repo, &["scope"]);
+    assert!(status.contains("3 memories on 3 branch(es) — 0 merged, 2 open, 1 closed/gone"), "{status}");
+}
+
+#[test]
+fn the_worker_adopts_live_worktree_ids_silently() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("web");
+    let wt = sb.root.join("calm-hopper-9f9f9f");
+    sb.git(&repo, &["worktree", "add", "-q", "-b", "feat/w", wt.to_str().unwrap()]);
+    sb.plant("b_wt", "repo:calm-hopper-9f9f9f@feat/w", "worktree fact");
+    assert!(sb.mem(&repo, &["scope"]).contains("look like this repo's"));
+    sb.mem(&repo, &["__worker", "--promote"]);
+    let aliases = std::fs::read_to_string(sb.store().join("scope-aliases.json")).unwrap();
+    assert!(aliases.contains("\"repo:calm-hopper-9f9f9f\": \"repo:web\""), "{aliases}");
+    assert!(sb.mem(&repo, &["scope"]).contains("1 memory on 1 branch(es) — 0 merged, 1 open"));
 }

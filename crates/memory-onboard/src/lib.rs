@@ -542,6 +542,164 @@ pub fn worktree_names(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+// --- branch merge status (what auto-promotion keys on) ---------------------------------------
+
+/// Where a branch stands relative to the repo's default branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchStatus {
+    /// Its work is on the default branch. `how` says which evidence showed it.
+    Merged { how: &'static str },
+    /// Still exists (locally or on the remote) and isn't merged.
+    Open,
+    /// The branch was closed without merging (its PR says so).
+    Closed,
+    /// No ref left anywhere and no evidence it merged: deleted, or never pushed.
+    Gone,
+}
+
+/// Merge evidence gathered once per repo, then asked about many branches.
+pub struct MergeIndex {
+    /// `origin/<default>` when it exists, else the local default branch.
+    target: Option<String>,
+    /// Commit subjects on the default branch (recent window), for "Merge … from <owner>/<branch>".
+    subjects: Vec<String>,
+    /// head branch → best PR state from `gh` (MERGED beats OPEN beats CLOSED). Empty without gh.
+    prs: HashMap<String, String>,
+    pub gh_ok: bool,
+    default: String,
+    dir: std::path::PathBuf,
+}
+
+impl MergeIndex {
+    /// `use_gh`: also ask GitHub (squash merges leave no trace in git). Bounded by a timeout so a
+    /// hung network never wedges the caller.
+    pub fn build(dir: &Path, default: &str, use_gh: bool) -> MergeIndex {
+        let target = [format!("refs/remotes/origin/{default}"), format!("refs/heads/{default}")]
+            .into_iter()
+            .find(|r| git(dir, &["rev-parse", "--quiet", "--verify", r]).is_some());
+        let subjects = match &target {
+            Some(t) => git(dir, &["log", t, "--merges", "--since=180.days", "--format=%s"])
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect(),
+            None => Vec::new(),
+        };
+        let (prs, gh_ok) = if use_gh { gh_pr_states(dir) } else { (HashMap::new(), false) };
+        MergeIndex { target, subjects, prs, gh_ok, default: default.to_string(), dir: dir.to_path_buf() }
+    }
+
+    pub fn default_branch(&self) -> &str {
+        &self.default
+    }
+
+    /// The PR states this index knows (to cache between runs).
+    pub fn pr_states(&self) -> &HashMap<String, String> {
+        &self.prs
+    }
+
+    /// Use PR states cached from an earlier `gh` run (when this run doesn't call gh itself).
+    pub fn with_pr_states(mut self, prs: HashMap<String, String>) -> Self {
+        if self.prs.is_empty() {
+            self.prs = prs;
+        }
+        self
+    }
+
+    pub fn status(&self, branch: &str) -> BranchStatus {
+        let dir = self.dir.as_path();
+        match self.prs.get(branch).map(String::as_str) {
+            Some("MERGED") => return BranchStatus::Merged { how: "PR merged" },
+            Some("CLOSED") => return BranchStatus::Closed,
+            _ => {}
+        }
+        let suffix = format!("/{branch}");
+        if self.subjects.iter().any(|s| s.starts_with("Merge ") && (s.ends_with(&suffix) || s.ends_with(&format!("'{branch}'")))) {
+            return BranchStatus::Merged { how: "merge commit" };
+        }
+        let tip = [format!("refs/heads/{branch}"), format!("refs/remotes/origin/{branch}")]
+            .into_iter()
+            .find_map(|r| git(dir, &["rev-parse", "--quiet", "--verify", &r]).map(|s| s.trim().to_string()));
+        let Some(tip) = tip else { return BranchStatus::Gone };
+        if let Some(target) = &self.target {
+            // Reachable from the default branch, but NOT on its first-parent line: it arrived via
+            // a merge. A tip ON the first-parent line is just a branch that never moved past
+            // where it forked (a fresh worktree), which must not count as merged.
+            let reachable = Command::new("git")
+                .arg("-C").arg(dir)
+                .args(["merge-base", "--is-ancestor", &tip, target])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if reachable {
+                let since = git(dir, &["log", "-1", "--format=%ct", &tip])
+                    .and_then(|t| t.trim().parse::<i64>().ok())
+                    .map(|t| format!("--since={}", t - 86_400))
+                    .unwrap_or_default();
+                let mut args = vec!["rev-list", "--first-parent"];
+                if !since.is_empty() {
+                    args.push(&since);
+                }
+                args.push(target);
+                let on_trunk = git(dir, &args).map(|o| o.lines().any(|l| l == tip)).unwrap_or(false);
+                if !on_trunk {
+                    return BranchStatus::Merged { how: "merged into the default branch" };
+                }
+            }
+        }
+        BranchStatus::Open
+    }
+}
+
+/// `gh pr list` for this repo, head branch → state. `(map, worked)`; any failure (no gh, not
+/// signed in, no GitHub remote, timeout) is just `(empty, false)`.
+fn gh_pr_states(dir: &Path) -> (HashMap<String, String>, bool) {
+    let child = Command::new("gh")
+        .current_dir(dir)
+        .args(["pr", "list", "--state", "all", "--limit", "500", "--json", "headRefName,state",
+               "--jq", ".[] | .headRefName + \"\\t\" + .state"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else { return (HashMap::new(), false) };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) if st.success() => break,
+            Ok(Some(_)) | Err(_) => return (HashMap::new(), false),
+            Ok(None) if std::time::Instant::now() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return (HashMap::new(), false);
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut so) = child.stdout.take() {
+        use std::io::Read;
+        let _ = so.read_to_string(&mut out);
+    }
+    (parse_pr_states(&out), true)
+}
+
+fn parse_pr_states(out: &str) -> HashMap<String, String> {
+    fn rank(s: &str) -> u8 {
+        match s { "MERGED" => 3, "OPEN" => 2, _ => 1 }
+    }
+    let mut m: HashMap<String, String> = HashMap::new();
+    for line in out.lines() {
+        let Some((head, state)) = line.split_once('\t') else { continue };
+        let state: &'static str = match state.trim() { "MERGED" => "MERGED", "OPEN" => "OPEN", _ => "CLOSED" };
+        let e = m.entry(head.to_string()).or_insert_with(|| state.to_string());
+        if rank(state) > rank(e) {
+            *e = state.to_string();
+        }
+    }
+    m
+}
+
 // --- the harvest ----------------------------------------------------------------------------
 
 pub fn harvest(repo: &Path, now_epoch: i64) -> Result<Harvest, String> {
@@ -1118,6 +1276,14 @@ mod repo_identity_tests {
     fn worktrees_share_the_main_checkouts_name() {
         assert_eq!(id("/home/v/swimply/Swimply_Admin/.git").as_deref(), Some("Swimply_Admin"));
         assert_eq!(id("/home/v/swimply/Swimply_Admin/.git/").as_deref(), Some("Swimply_Admin"));
+    }
+
+    #[test]
+    fn pr_states_prefer_merged_then_open() {
+        let m = super::parse_pr_states("a\tCLOSED\na\tMERGED\nb\tCLOSED\nb\tOPEN\nc\tCLOSED\n");
+        assert_eq!(m["a"], "MERGED");
+        assert_eq!(m["b"], "OPEN");
+        assert_eq!(m["c"], "CLOSED");
     }
 
     #[test]

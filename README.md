@@ -25,7 +25,10 @@ by later beliefs. Recall surfaces only the **frontier** — what's still standin
 - **Scopes from git.** Beliefs are tagged `global`, `repo:<id>`, or `repo:<id>@<branch>` —
   derived from where you run `mem`. `<id>` is the main checkout's name, so every worktree of a
   repo shares it, and the default branch is whatever `origin/HEAD` points at. Branch beliefs
-  stay branch-local until `mem promote` lifts them into repo canon after merge.
+  stay branch-local until their branch merges; then the background worker promotes them into
+  repo canon on its own (merge commit, ancestry, or the PR's state via `gh` for squash merges).
+  Branches closed or deleted without merging are mentioned once on recall, never promoted
+  silently. `mem scope` shows what's waiting on which branch.
 - **Surfacing ≠ truth.** Duplicates fold behind one representative (`same-as`), corroborated
   beliefs get a capped boost (entrenchment, not self-rated confidence), and contested ones
   are flagged with what contests them. None of this touches the frontier.
@@ -44,8 +47,8 @@ mem ask "<question>"                  # opt-in LLM synthesis, grounded + cited
 mem forget <slug|id> [--reason R]     # retract (file kept; recall drops it)
 mem consolidate | reduce | dream      # background passes: link, dedup, bridge
 mem onboard [<repo>]                  # harvest git history into draft beliefs
-mem promote [<branch>]                # lift merged-branch beliefs into repo canon
-mem scope                             # the scopes active here
+mem promote [<branch>]                # lift a branch's beliefs into canon now (automatic on merge)
+mem scope                             # active scopes + memories waiting on each branch
 mem scope adopt [<old-id>...]         # re-home beliefs filed under old per-worktree ids
 ```
 

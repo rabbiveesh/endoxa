@@ -63,6 +63,11 @@ pub struct WorkerSettings {
     /// passes (selection is newest-first, no cursor); the run summary surfaces the
     /// `mem consolidate --limit N` that covers it.
     pub max_targets: u64,
+    /// Promote a branch's beliefs into repo canon once the branch merges (checked in the repo
+    /// you're using `mem` in). Off = only manual `mem promote`.
+    pub auto_promote: bool,
+    /// How often (minutes) a repo is checked for newly merged branches.
+    pub promote_interval_mins: u64,
 }
 
 impl Default for WorkerSettings {
@@ -76,6 +81,8 @@ impl Default for WorkerSettings {
             sweep_interval_mins: 24 * 60,
             sweep_limit: 10,
             max_targets: 12,
+            auto_promote: true,
+            promote_interval_mins: 30,
         }
     }
 }
@@ -421,6 +428,52 @@ pub fn note_writes_and_kick(dir: &Path, n: usize) {
     }
 }
 
+/// Called by reads inside a repo: if this repo is due a promotion check, run one detached. Cheap
+/// when not due (one git call + one small file read); never blocks or fails the foreground.
+pub fn maybe_kick_promote(dir: &Path) {
+    let w = crate::load_settings().worker;
+    if worker_allowed(&w) && w.auto_promote && crate::promote::due(dir, w.promote_interval_mins, epoch_now()) {
+        let _ = spawn_detached_args(dir, &["--promote"]);
+    }
+}
+
+/// Fold a new summary into the state's: if the previous one hasn't been shown yet, keep it in
+/// front so nothing is lost when two passes finish between reads.
+fn merge_summary(s: &WorkerState, new: &str) -> String {
+    if unsurfaced(s) && !s.last_summary.is_empty() && !new.is_empty() {
+        format!("{} · {new}", s.last_summary)
+    } else if new.is_empty() {
+        s.last_summary.clone()
+    } else {
+        new.to_string()
+    }
+}
+
+/// `mem __worker --promote`: only the automatic promotion pass, under the same worker lock (a
+/// running full pass does promotion itself, so a held lock just means "covered").
+pub fn run_promote_only() {
+    let dir = crate::store_dir();
+    let Some(_lock) = WorkerLock::try_acquire(&dir) else { return };
+    let now = epoch_now();
+    let meter = Meter::start();
+    let (summary, written) = crate::promote::auto_pass(&dir, now);
+    let mut m = Metric { job: "promote".into(), trigger: "read".into(), targets: written as u64, ok: true, ..Metric::default() };
+    meter.finish(&mut m);
+    append_metric(&dir, &m);
+    println!("[{}] worker[promote]: {}", memory_core::iso_now(), summary.as_deref().unwrap_or("nothing to do"));
+    if summary.is_none() && written == 0 {
+        return;
+    }
+    let _guard = lock_state(&dir);
+    let mut s = load_state_for_update(&dir);
+    s.writes_since += written as u64; // promoted copies are new beliefs: let consolidate link them
+    if let Some(sum) = summary {
+        s.last_summary = sanitize(&merge_summary(&s, &sum));
+        s.summary_at = now;
+    }
+    save_state(&dir, &s);
+}
+
 /// Pending-write backlog right now (what a foreground pass is about to cover).
 pub fn pending_writes(dir: &Path) -> u64 {
     load_state(dir).writes_since
@@ -653,6 +706,16 @@ pub fn run_worker(limit_override: Option<usize>, cli: bool) {
 
     let limit = limit_override.unwrap_or_else(|| pass_limit(claimed, w.max_targets));
     let mut parts: Vec<String> = Vec::new();
+    let mut promoted_writes = 0usize;
+    if !cli && w.auto_promote && crate::promote::due(&dir, w.promote_interval_mins, now) {
+        let pmeter = Meter::start();
+        let (summary, written) = crate::promote::auto_pass(&dir, now);
+        let mut pm = Metric { job: "promote".into(), trigger: trigger.into(), scopes: scopes.join("+"), targets: written as u64, ok: true, ..Metric::default() };
+        pmeter.finish(&mut pm);
+        append_metric(&dir, &pm);
+        promoted_writes = written;
+        parts.extend(summary);
+    }
     let mut healthy = true;
     let mut did_work = false;
     let mut metric = Metric {
@@ -796,7 +859,8 @@ pub fn run_worker(limit_override: Option<usize>, cli: bool) {
         if swept {
             fresh.last_sweep = now;
         }
-        fresh.last_summary = sanitize(&summary);
+        fresh.writes_since += promoted_writes as u64;
+        fresh.last_summary = sanitize(&merge_summary(&fresh, &summary));
         fresh.summary_at = now;
         save_state(&dir, &fresh);
     }

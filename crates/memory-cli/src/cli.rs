@@ -171,6 +171,9 @@ pub enum Cmd {
         limit: Option<usize>,
         #[arg(long)]
         cli: bool,
+        /// Only the automatic promotion pass (kicked by reads in a repo)
+        #[arg(long, conflicts_with_all = ["limit", "cli"])]
+        promote: bool,
     },
     /// Show the active scopes here (`adopt` re-homes beliefs filed under a worktree's name)
     Scope {
@@ -316,11 +319,14 @@ mod tests {
     #[test]
     fn worker_spawn_contract() {
         let worker = |args: &[&str]| match parse(args).unwrap().command {
-            Cmd::InternalWorker { limit, cli } => (limit, cli),
+            Cmd::InternalWorker { limit, cli, .. } => (limit, cli),
             other => panic!("{other:?}"),
         };
         assert_eq!(worker(&["__worker"]), (None, false), "bare = due-check semantics");
         assert_eq!(worker(&["__worker", "--limit", "30", "--cli"]), (Some(30), true));
+        let Cmd::InternalWorker { promote, .. } = parse(&["__worker", "--promote"]).unwrap().command else { panic!() };
+        assert!(promote);
+        assert!(parse(&["__worker", "--promote", "--cli"]).is_err());
     }
 
     #[test]

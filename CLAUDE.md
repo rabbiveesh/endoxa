@@ -37,7 +37,10 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
 - **`crates/memory-cli`** (`mem`) — the user surface. Subcommands: `remember`, `recall`, `expand`,
   `ask` (the one LLM-on-read path), `forget` (reified `retracts` edge, non-destructive), `promote`
   (lift a branch's beliefs into repo canon), `scope [adopt]` (repo id = main checkout name via the git
-  common dir; `adopt` maps old per-worktree ids through `scope-aliases.json` in the store), `consolidate` (LLM judge draws edges; detached by
+  common dir; `adopt` maps old per-worktree ids through `scope-aliases.json` in the store; `src/promote.rs`
+  also holds the worker's auto-promotion pass: reads in a repo kick `mem __worker --promote` every
+  `worker.promote_interval_mins`, merged branches promote, closed/gone ones are mentioned once;
+  merge evidence lives in `memory_onboard::MergeIndex`; `MEM_NO_GH=1` = local git only), `consolidate` (LLM judge draws edges; detached by
   default, `--fg` = inline), **`sweep`** (V8 staleness sweep: double-verified auto-supersession over
   unlinked near-duplicate pairs; verdict ledger makes vetoes durable), `reduce`
   (duplicate `same-as` fold), `dream` (REM/novelty bridge pass), `review` (frontier-adjudication queue
