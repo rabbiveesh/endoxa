@@ -4,8 +4,10 @@
 //! - `.events.jsonl` (in the store): one line per command. Every line carries the session id
 //!   and the A/B arm, so any metric can be split by either. Ids and numbers only; query text is
 //!   kept only with `[analytics] text = true`.
-//! - `.analytics-state.json`: per-session counters (which recall to ask a rating for) and the
-//!   last recall/expand, so `mem rate` has a default and drill-downs can be chained.
+//! - `.analytics-state.json`: per-session counters (which recall to ask a rating for), the last
+//!   20 recalls' hits (what `mem rate` can label) and the last expand (drill-down chaining).
+//!   Bounded: 20 recalls a session, sessions idle 30 days are dropped. Commands read only this,
+//!   never the log; only `mem stats` reads the log.
 //! - `mem rate`: Claude (or you) labels a recall's hits and gives a verdict.
 //! - `mem stats`: the report, grouped by arm, session, week or repo.
 //!
@@ -26,6 +28,9 @@ pub const LABELS: &[&str] = &["used", "relevant", "irrelevant", "stale", "wrong"
 pub const VERDICTS: &[&str] = &["answered", "partial", "missed"];
 /// A second recall this soon after the first, with nothing else in between, counts as a re-query.
 const REQUERY_SECS: u64 = 120;
+/// Recalls per session that `mem rate` can still name. Every per-command lookup reads only the
+/// small state file, never the log, so the hot path doesn't grow as the log does.
+const RATEABLE: usize = 20;
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(default)]
@@ -182,6 +187,9 @@ struct SessionState {
     last_recall: Option<String>,
     #[serde(default)]
     recall_hits: Vec<String>,
+    /// The last RATEABLE recalls, oldest first: (recall id, hit ids).
+    #[serde(default)]
+    recent: Vec<(String, Vec<String>)>,
     #[serde(default)]
     last_expand: Option<String>,
     #[serde(default)]
@@ -227,6 +235,11 @@ pub fn note_recall(ev: &mut Event, query: &str, hits: &[String]) -> Option<Strin
     ss.recalls += 1;
     ss.last_recall = Some(id.clone());
     ss.recall_hits = hits.to_vec();
+    ss.recent.push((id.clone(), hits.to_vec()));
+    if ss.recent.len() > RATEABLE {
+        let extra = ss.recent.len() - RATEABLE;
+        ss.recent.drain(..extra);
+    }
     ss.last_expand = None;
     ss.expand_neighbors.clear();
     ss.depth = 0;
@@ -300,11 +313,12 @@ fn read_events(dir: &Path) -> Vec<Value> {
 /// recall. Labels go on the hits by their printed rank; `*:label` covers the rest.
 pub fn cmd_rate(items: Vec<String>, verdict: Option<String>, note: String) {
     let dir = crate::store_dir();
+    let st = load_state(&dir);
     let mut items = items;
     let id = if items.first().map(|s| is_recall_id(s)).unwrap_or(false) {
         items.remove(0)
     } else {
-        match load_state(&dir).sessions.get(&session()).and_then(|s| s.last_recall.clone()) {
+        match st.sessions.get(&session()).and_then(|s| s.last_recall.clone()) {
             Some(r) => r,
             None => {
                 eprintln!("no recall to rate in this session; name one:  mem rate rXXXXXX 1:used …");
@@ -312,12 +326,12 @@ pub fn cmd_rate(items: Vec<String>, verdict: Option<String>, note: String) {
             }
         }
     };
-    let Some(hits) = read_events(&dir).into_iter().rev().find_map(|e| {
-        (e["cmd"] == "recall" && e["recall"] == id.as_str()).then(|| {
-            e["hits"].as_array().map(|a| a.iter().filter_map(|h| h.as_str().map(String::from)).collect::<Vec<_>>())
-        })?
-    }) else {
-        eprintln!("no recall {id} in the log");
+    let Some(hits) = st
+        .sessions
+        .values()
+        .find_map(|s| s.recent.iter().rev().find(|(r, _)| *r == id).map(|(_, h)| h.clone()))
+    else {
+        eprintln!("can't rate {id}: only a session's last {RATEABLE} recalls (within 30 days) can be rated");
         std::process::exit(2);
     };
     if let Some(v) = &verdict {
