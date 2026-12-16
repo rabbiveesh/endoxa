@@ -25,6 +25,7 @@ pub mod cwd;
 pub mod end;
 pub mod failure;
 pub mod recall;
+pub mod replay;
 pub mod stop;
 
 use crate::plan::{self, s, Reply};
@@ -72,6 +73,8 @@ pub struct Failure {
     pub at: String,
     /// A later run of the same key succeeded, after at least one edit.
     pub passed: bool,
+    /// Bash-call count when it passed.
+    pub passed_at: u32,
     /// The session's edit count when it failed.
     pub edits_at: u32,
 }
@@ -83,6 +86,8 @@ pub struct Denial {
     pub what: String,
     pub reason: String,
     pub at: String,
+    /// Bash-call count when it happened.
+    pub at_call: u32,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug, Clone)]
@@ -102,6 +107,8 @@ pub struct Session {
     pub tool_calls: u32,
     pub last_mem_write: u32,
     pub mem_writes: u32,
+    /// Bash-call count at the previous Stop (the start of this turn, roughly).
+    pub last_stop: u32,
     /// Edit/Write calls seen.
     pub edits: u32,
     /// signal → times fired this session.
@@ -139,17 +146,23 @@ pub struct HookState {
     pub repo_pairs: BTreeMap<String, u32>,
 }
 
+/// `MEM_HOOK_STATE` points the record elsewhere (`mem hook replay` uses a scratch file).
+fn state_path(dir: &Path) -> std::path::PathBuf {
+    std::env::var("MEM_HOOK_STATE").map(std::path::PathBuf::from).unwrap_or_else(|_| dir.join(STATE_FILE))
+}
+
 pub fn load_state(dir: &Path) -> HookState {
-    std::fs::read_to_string(dir.join(STATE_FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    std::fs::read_to_string(state_path(dir)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
 pub fn save_state(dir: &Path, st: &mut HookState) {
     let cutoff = days_ago(KEEP_DAYS);
     st.sessions.retain(|_, v| v.updated.as_str() >= cutoff.as_str());
     if let Ok(json) = serde_json::to_string_pretty(st) {
-        let tmp = dir.join(format!("{STATE_FILE}.tmp"));
+        let path = state_path(dir);
+        let tmp = path.with_extension("tmp");
         if std::fs::write(&tmp, json + "\n").is_ok() {
-            let _ = std::fs::rename(&tmp, dir.join(STATE_FILE));
+            let _ = std::fs::rename(&tmp, &path);
         }
     }
 }
@@ -363,9 +376,11 @@ fn record(ev: &Value, sess: &mut Session, st_pairs: &mut BTreeMap<String, u32>) 
             }
             // A pass counts only after a change: a retry that passes on its own taught nothing.
             let key = command_key(cmd);
+            let at = sess.tool_calls;
             let edits = sess.edits;
-            for f in sess.failures.iter_mut().filter(|f| !key.is_empty() && f.key == key && edits > f.edits_at) {
+            for f in sess.failures.iter_mut().filter(|f| !key.is_empty() && f.key == key && !f.passed && edits > f.edits_at) {
                 f.passed = true;
+                f.passed_at = at;
             }
         }
         ("PostToolUseFailure", tool) => {
@@ -385,6 +400,7 @@ fn record(ev: &Value, sess: &mut Session, st_pairs: &mut BTreeMap<String, u32>) 
                 first_line: first_error_line(s(ev, "error")),
                 at: now,
                 passed: false,
+                passed_at: 0,
             });
             if sess.failures.len() > 50 {
                 sess.failures.remove(0);
@@ -393,7 +409,7 @@ fn record(ev: &Value, sess: &mut Session, st_pairs: &mut BTreeMap<String, u32>) 
         ("PermissionDenied", tool) => {
             let input = ev.get("tool_input").cloned().unwrap_or(Value::Null);
             let what = ["command", "file_path", "url"].iter().map(|k| s(&input, k)).find(|v| !v.is_empty()).unwrap_or("").to_string();
-            sess.denials.push(Denial { tool: tool.into(), what: what.chars().take(300).collect(), reason: s(ev, "reason").into(), at: now });
+            sess.denials.push(Denial { tool: tool.into(), what: what.chars().take(300).collect(), reason: s(ev, "reason").into(), at: now, at_call: sess.tool_calls });
         }
         ("SessionEnd", _) => sess.ended = Some(now),
         _ => {}
@@ -422,7 +438,9 @@ pub fn handle(ev: &Value) -> Option<String> {
     // A/B: under an experiment, the "off" arm runs every feature (so its state and budgets match)
     // but holds back what it would have said. Both arms log what fired, so `mem stats --by arm`
     // compares like with like. Plan leads are a write, not a nudge: they run in both arms.
-    let arm = crate::analytics::arm();
+    // `mem hook replay` runs past transcripts: no arm, and nothing goes in the real event log.
+    let replaying = std::env::var("MEM_HOOK_REPLAY").is_ok();
+    let arm = if replaying { String::new() } else { crate::analytics::arm() };
     let mut aev = crate::analytics::Event::start("hook");
     aev.set("event", event.clone());
 
@@ -449,8 +467,11 @@ pub fn handle(ev: &Value) -> Option<String> {
     if cfg.failures {
         nudges.extend(failure::handle(ev, sess, &cfg).map(|c| ("failure", c)));
     }
-    if cfg.stop {
+    if cfg.stop || replaying {
         nudges.extend(stop::handle(ev, sess, &cfg).map(|c| ("stop", c)));
+    }
+    if event == "Stop" {
+        sess.last_stop = sess.tool_calls;
     }
     if cfg.cwd {
         nudges.extend(cwd::handle(ev, sess, &cfg, &pairs).map(|c| ("cwd", c)));
@@ -479,11 +500,11 @@ pub fn handle(ev: &Value) -> Option<String> {
     aev.set("fired", fired.clone());
     aev.set("held", held && fired.iter().any(|f| !f.starts_with("plan")));
     aev.set("chars", contexts.iter().map(|c| c.len()).sum::<usize>());
-    if event == "SessionStart" {
+    if event == "SessionStart" && !replaying {
         export_session(&session_id);
     }
     // Log hook calls that did or considered something, plus session starts (the denominator).
-    if fired.is_empty() && !noted && event != "SessionStart" {
+    if replaying || (fired.is_empty() && !noted && event != "SessionStart") {
         aev.discard();
     } else {
         aev.finish();
