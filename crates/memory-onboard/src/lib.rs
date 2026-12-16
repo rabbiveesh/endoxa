@@ -475,12 +475,235 @@ fn harvest_docs(repo: &Path) -> Vec<Lead> {
     leads
 }
 
+// --- repo identity (the `repo:<id>` in a scope) ----------------------------------------------
+
+/// The stable id of the repository `dir` is in: the name of its MAIN checkout.
+///
+/// Every linked worktree of a repo shares one git common dir (`<main>/.git`), so they all get the
+/// main checkout's name. Using the worktree's own folder name (`--show-toplevel`) instead gave each
+/// worktree its own repo id, which stranded its beliefs where the main checkout never recalls them.
+/// A bare repo's common dir is the repo itself (`name.git` → `name`); a submodule's lives under
+/// `.git/modules/<name>` → `<name>`.
+pub fn repo_id(dir: &Path) -> Option<String> {
+    let common = git(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    repo_id_from_common_dir(common.trim())
+}
+
+fn repo_id_from_common_dir(common: &str) -> Option<String> {
+    let common = common.trim_end_matches('/');
+    let named = match common.strip_suffix("/.git") {
+        Some(main_checkout) => main_checkout,
+        None => common,
+    };
+    let base = named.rsplit('/').next()?;
+    let base = base.strip_suffix(".git").unwrap_or(base);
+    if base.is_empty() { None } else { Some(base.to_string()) }
+}
+
+/// The branch that IS repo canon here: what `origin/HEAD` points at (so a repo whose default is
+/// `dev` or `trunk` works), else `init.defaultBranch` when a local branch by that name exists,
+/// else `None` and the caller falls back to main/master.
+pub fn default_branch(dir: &Path) -> Option<String> {
+    if let Some(r) = git(dir, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]) {
+        if let Some(b) = r.trim().strip_prefix("origin/") {
+            return Some(b.to_string());
+        }
+    }
+    let init = git(dir, &["config", "--get", "init.defaultBranch"])?;
+    let init = init.trim();
+    git(dir, &["rev-parse", "--quiet", "--verify", &format!("refs/heads/{init}")])?;
+    Some(init.to_string())
+}
+
+/// Every branch name this repo knows: local heads and remote-tracking branches (remote prefix
+/// stripped). Used to recognise which repo an orphaned scope's branches belong to.
+pub fn branch_names(dir: &Path) -> std::collections::HashSet<String> {
+    let out = git(dir, &["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"]).unwrap_or_default();
+    out.lines()
+        .filter_map(|r| {
+            if let Some(b) = r.strip_prefix("refs/heads/") {
+                Some(b.to_string())
+            } else {
+                // refs/remotes/<remote>/<branch>; skip the symbolic <remote>/HEAD
+                let rest = r.strip_prefix("refs/remotes/")?;
+                let (_, b) = rest.split_once('/')?;
+                (b != "HEAD").then(|| b.to_string())
+            }
+        })
+        .collect()
+}
+
+/// Folder names of this repo's linked worktrees (the ids the old scheme gave them).
+pub fn worktree_names(dir: &Path) -> Vec<String> {
+    let out = git(dir, &["worktree", "list", "--porcelain"]).unwrap_or_default();
+    out.lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .filter_map(|p| p.trim_end_matches('/').rsplit('/').next().map(str::to_string))
+        .collect()
+}
+
+// --- branch merge status (what auto-promotion keys on) ---------------------------------------
+
+/// Where a branch stands relative to the repo's default branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchStatus {
+    /// Its work is on the default branch. `how` says which evidence showed it.
+    Merged { how: &'static str },
+    /// Still exists (locally or on the remote) and isn't merged.
+    Open,
+    /// The branch was closed without merging (its PR says so).
+    Closed,
+    /// No ref left anywhere and no evidence it merged: deleted, or never pushed.
+    Gone,
+}
+
+/// Merge evidence gathered once per repo, then asked about many branches.
+pub struct MergeIndex {
+    /// `origin/<default>` when it exists, else the local default branch.
+    target: Option<String>,
+    /// Commit subjects on the default branch (recent window), for "Merge … from <owner>/<branch>".
+    subjects: Vec<String>,
+    /// head branch → best PR state from `gh` (MERGED beats OPEN beats CLOSED). Empty without gh.
+    prs: HashMap<String, String>,
+    pub gh_ok: bool,
+    default: String,
+    dir: std::path::PathBuf,
+}
+
+impl MergeIndex {
+    /// `use_gh`: also ask GitHub (squash merges leave no trace in git). Bounded by a timeout so a
+    /// hung network never wedges the caller.
+    pub fn build(dir: &Path, default: &str, use_gh: bool) -> MergeIndex {
+        let target = [format!("refs/remotes/origin/{default}"), format!("refs/heads/{default}")]
+            .into_iter()
+            .find(|r| git(dir, &["rev-parse", "--quiet", "--verify", r]).is_some());
+        let subjects = match &target {
+            Some(t) => git(dir, &["log", t, "--merges", "--since=180.days", "--format=%s"])
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect(),
+            None => Vec::new(),
+        };
+        let (prs, gh_ok) = if use_gh { gh_pr_states(dir) } else { (HashMap::new(), false) };
+        MergeIndex { target, subjects, prs, gh_ok, default: default.to_string(), dir: dir.to_path_buf() }
+    }
+
+    pub fn default_branch(&self) -> &str {
+        &self.default
+    }
+
+    /// The PR states this index knows (to cache between runs).
+    pub fn pr_states(&self) -> &HashMap<String, String> {
+        &self.prs
+    }
+
+    /// Use PR states cached from an earlier `gh` run (when this run doesn't call gh itself).
+    pub fn with_pr_states(mut self, prs: HashMap<String, String>) -> Self {
+        if self.prs.is_empty() {
+            self.prs = prs;
+        }
+        self
+    }
+
+    pub fn status(&self, branch: &str) -> BranchStatus {
+        let dir = self.dir.as_path();
+        match self.prs.get(branch).map(String::as_str) {
+            Some("MERGED") => return BranchStatus::Merged { how: "PR merged" },
+            Some("CLOSED") => return BranchStatus::Closed,
+            _ => {}
+        }
+        let suffix = format!("/{branch}");
+        if self.subjects.iter().any(|s| s.starts_with("Merge ") && (s.ends_with(&suffix) || s.ends_with(&format!("'{branch}'")))) {
+            return BranchStatus::Merged { how: "merge commit" };
+        }
+        let tip = [format!("refs/heads/{branch}"), format!("refs/remotes/origin/{branch}")]
+            .into_iter()
+            .find_map(|r| git(dir, &["rev-parse", "--quiet", "--verify", &r]).map(|s| s.trim().to_string()));
+        let Some(tip) = tip else { return BranchStatus::Gone };
+        if let Some(target) = &self.target {
+            // Reachable from the default branch, but NOT on its first-parent line: it arrived via
+            // a merge. A tip ON the first-parent line is just a branch that never moved past
+            // where it forked (a fresh worktree), which must not count as merged.
+            let reachable = Command::new("git")
+                .arg("-C").arg(dir)
+                .args(["merge-base", "--is-ancestor", &tip, target])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if reachable {
+                let since = git(dir, &["log", "-1", "--format=%ct", &tip])
+                    .and_then(|t| t.trim().parse::<i64>().ok())
+                    .map(|t| format!("--since={}", t - 86_400))
+                    .unwrap_or_default();
+                let mut args = vec!["rev-list", "--first-parent"];
+                if !since.is_empty() {
+                    args.push(&since);
+                }
+                args.push(target);
+                let on_trunk = git(dir, &args).map(|o| o.lines().any(|l| l == tip)).unwrap_or(false);
+                if !on_trunk {
+                    return BranchStatus::Merged { how: "merged into the default branch" };
+                }
+            }
+        }
+        BranchStatus::Open
+    }
+}
+
+/// `gh pr list` for this repo, head branch → state. `(map, worked)`; any failure (no gh, not
+/// signed in, no GitHub remote, timeout) is just `(empty, false)`.
+fn gh_pr_states(dir: &Path) -> (HashMap<String, String>, bool) {
+    let child = Command::new("gh")
+        .current_dir(dir)
+        .args(["pr", "list", "--state", "all", "--limit", "500", "--json", "headRefName,state",
+               "--jq", ".[] | .headRefName + \"\\t\" + .state"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else { return (HashMap::new(), false) };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) if st.success() => break,
+            Ok(Some(_)) | Err(_) => return (HashMap::new(), false),
+            Ok(None) if std::time::Instant::now() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return (HashMap::new(), false);
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut so) = child.stdout.take() {
+        use std::io::Read;
+        let _ = so.read_to_string(&mut out);
+    }
+    (parse_pr_states(&out), true)
+}
+
+fn parse_pr_states(out: &str) -> HashMap<String, String> {
+    fn rank(s: &str) -> u8 {
+        match s { "MERGED" => 3, "OPEN" => 2, _ => 1 }
+    }
+    let mut m: HashMap<String, String> = HashMap::new();
+    for line in out.lines() {
+        let Some((head, state)) = line.split_once('\t') else { continue };
+        let state: &'static str = match state.trim() { "MERGED" => "MERGED", "OPEN" => "OPEN", _ => "CLOSED" };
+        let e = m.entry(head.to_string()).or_insert_with(|| state.to_string());
+        if rank(state) > rank(e) {
+            *e = state.to_string();
+        }
+    }
+    m
+}
+
 // --- the harvest ----------------------------------------------------------------------------
 
 pub fn harvest(repo: &Path, now_epoch: i64) -> Result<Harvest, String> {
-    let repo_id = git(repo, &["rev-parse", "--show-toplevel"])
-        .map(|r| r.trim().rsplit('/').next().unwrap_or("repo").to_string())
-        .ok_or_else(|| format!("not a git repo: {}", repo.display()))?;
+    let repo_id = repo_id(repo).ok_or_else(|| format!("not a git repo: {}", repo.display()))?;
     let commits = log_all(repo);
     let by_sha: HashMap<&str, &Commit> = commits.iter().map(|c| (c.sha.as_str(), c)).collect();
 
@@ -1042,5 +1265,30 @@ mod tests {
     fn iso_date_civil_conversion() {
         assert_eq!(iso_date(0), "1970-01-01");
         assert_eq!(iso_date(1_700_000_000), "2023-11-14");
+    }
+}
+
+#[cfg(test)]
+mod repo_identity_tests {
+    use super::repo_id_from_common_dir as id;
+
+    #[test]
+    fn worktrees_share_the_main_checkouts_name() {
+        assert_eq!(id("/home/v/swimply/Swimply_Admin/.git").as_deref(), Some("Swimply_Admin"));
+        assert_eq!(id("/home/v/swimply/Swimply_Admin/.git/").as_deref(), Some("Swimply_Admin"));
+    }
+
+    #[test]
+    fn pr_states_prefer_merged_then_open() {
+        let m = super::parse_pr_states("a\tCLOSED\na\tMERGED\nb\tCLOSED\nb\tOPEN\nc\tCLOSED\n");
+        assert_eq!(m["a"], "MERGED");
+        assert_eq!(m["b"], "OPEN");
+        assert_eq!(m["c"], "CLOSED");
+    }
+
+    #[test]
+    fn bare_and_submodule_layouts() {
+        assert_eq!(id("/srv/git/endoxa.git").as_deref(), Some("endoxa"));
+        assert_eq!(id("/home/v/super/.git/modules/vendored").as_deref(), Some("vendored"));
     }
 }
