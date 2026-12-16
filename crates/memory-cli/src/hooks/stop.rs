@@ -6,12 +6,16 @@
 //! all of them under the session cap):
 //!
 //! 1. `lead-hanging`: a lead's completion was held for its outcome and it was never resolved.
-//! 2. `fail-pass`: a command failed earlier and the same command has since passed, with no `mem`
-//!    write after the pass. Fixing something usually means learning something.
+//! 2. `fail-pass`: a command failed earlier and the same command has since passed after an edit,
+//!    with no `mem` write after the pass. Fixing something usually means learning something.
+//!    Benign failures (nothing-found exits, harness errors, denials) never count.
 //! 3. `denial-workaround`: auto mode blocked an action, work carried on (more Bash calls), and
 //!    nothing was remembered since.
 //! 4. `discovery`: the turn's last message reads like a finding ("turns out", "root cause", …) and
-//!    nothing was remembered during the turn.
+//!    nothing was remembered during the turn, and the message isn't a wait, progress note or guess.
+//!
+//! Calibrated 2026-12-16 with `mem hook replay` on 40 real sessions: cap 2 (cap 1 let fail-pass
+//! starve discovery), "the fix is/was" dropped (mostly "fix pushed, CI running").
 //!
 //! Never fires while `stop_hook_active` (Claude is already continuing because of a Stop hook). It
 //! returns `additionalContext`, never a block, so a turn continues at most once.
@@ -22,8 +26,14 @@ use serde_json::Value;
 
 pub const DISCOVERY: &[&str] = &[
     "turns out", "turned out", "root cause", "the issue was", "the problem was", "the bug was", "it was actually",
-    "i was wrong", "doesn't work because", "does not work because", "the fix is", "the fix was", "the culprit",
+    "i was wrong", "doesn't work because", "does not work because", "the culprit",
     "that explains", "which explains", "the reason is", "the reason was",
+];
+
+/// A last message that's a wait or a progress note, or a guess: nothing was settled.
+pub const UNSETTLED: &[&str] = &[
+    "waiting for", "waiting on", "ci is running", "ci running", "check back", "report back", "once it finishes",
+    "still running", "in progress", "best guess", "my guess", "not sure", "might be", "may be the", "probably",
 ];
 
 /// The signal that fired and the nudge text, if any. Spends the nudge.
@@ -75,7 +85,7 @@ pub fn evaluate(ev: &Value, sess: &mut Session, cfg: &HookSettings) -> Option<(&
     }
 
     let last = s(ev, "last_assistant_message").to_lowercase();
-    if !wrote_this_turn {
+    if !wrote_this_turn && !UNSETTLED.iter().any(|u| last.contains(u)) {
         if let Some(phrase) = DISCOVERY.iter().find(|p| last.contains(*p)) {
             if sess.try_nudge("discovery", cfg.cap) {
                 return Some((
@@ -92,7 +102,11 @@ pub fn evaluate(ev: &Value, sess: &mut Session, cfg: &HookSettings) -> Option<(&
 }
 
 pub fn handle(ev: &Value, sess: &mut Session, cfg: &HookSettings) -> Option<String> {
-    evaluate(ev, sess, cfg).map(|(_, text)| text)
+    let out = evaluate(ev, sess, cfg);
+    if let Some((signal, _)) = &out {
+        super::note("signal", *signal);
+    }
+    out.map(|(_, text)| text)
 }
 
 #[cfg(test)]
@@ -116,6 +130,10 @@ mod tests {
         let mut active = stop("turns out");
         active["stop_hook_active"] = json!(true);
         assert!(evaluate(&active, &mut Session::default(), &cfg).is_none());
+
+        let mut s = Session { id: "nosuch".into(), ..Session::default() };
+        assert!(evaluate(&stop("The fix is pushed; CI is running."), &mut s, &cfg).is_none());
+        assert!(evaluate(&stop("Turns out it's probably DNS, my best guess."), &mut s, &cfg).is_none(), "a guess settled nothing");
     }
 
     #[test]

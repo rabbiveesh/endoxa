@@ -53,7 +53,7 @@ pub struct HookSettings {
 
 impl Default for HookSettings {
     fn default() -> Self {
-        HookSettings { failures: true, stop: false, cwd: true, end: true, recall: false, cap: 3 }
+        HookSettings { failures: true, stop: false, cwd: true, end: true, recall: false, cap: 2 }
     }
 }
 
@@ -71,10 +71,12 @@ pub struct Failure {
     pub command: String,
     pub first_line: String,
     pub at: String,
-    /// A later run of the same key succeeded.
+    /// A later run of the same key succeeded, after at least one edit.
     pub passed: bool,
     /// Bash-call count when it passed.
     pub passed_at: u32,
+    /// The session's edit count when it failed.
+    pub edits_at: u32,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug, Clone)]
@@ -107,6 +109,8 @@ pub struct Session {
     pub mem_writes: u32,
     /// Bash-call count at the previous Stop (the start of this turn, roughly).
     pub last_stop: u32,
+    /// Edit/Write calls seen.
+    pub edits: u32,
     /// signal → times fired this session.
     pub nudges: BTreeMap<String, u32>,
     /// Belief ids already put in front of Claude this session (shown once).
@@ -181,10 +185,32 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { yoe + era * 400 + 1 } else { yoe + era * 400 }, m, d)
 }
 
+/// Segments of a shell line that set things up rather than do the work.
+const SETUP: &[&str] = &["cd", "pushd", "popd", "export", "set", "source", ".", "sleep", "true", "echo", "printf", "unset"];
+
+/// The command segments of a shell line: split on `;`, `|`, `&&`, `||` and newlines, without
+/// the setup segments (`cd`, `export`, `sleep`…).
+pub fn segments(cmd: &str) -> Vec<String> {
+    // Redirects (`2>&1`, `&>`) aren't separators.
+    let cmd = cmd.replace(">&", ">").replace("&>", ">");
+    cmd.split(['\n', ';', '|', '&'])
+        .map(str::trim)
+        .filter(|seg| {
+            let first = seg.split_whitespace().find(|t| !t.contains('=') || t.starts_with('-')).unwrap_or("");
+            !first.is_empty() && !SETUP.contains(&first)
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 /// `git push origin main --force` → `git push`; `cargo test -p x` → `cargo test`; `./run.sh a` → `./run.sh`.
-/// Leading `cd … &&` and env assignments are skipped.
+/// Keyed on the last working segment: `cd x; cargo test | tail` → `cargo test`. Env assignments
+/// are skipped. A line of setup only keys as "".
 pub fn command_key(cmd: &str) -> String {
-    let last = cmd.rsplit("&&").next().unwrap_or(cmd);
+    let segs = segments(cmd);
+    let Some(last) = segs.iter().rev().find(|seg| !matches!(seg.split_whitespace().next(), Some("head" | "tail" | "grep" | "wc" | "sort" | "tee" | "cat" | "less"))).or(segs.last()) else {
+        return String::new();
+    };
     let toks: Vec<&str> = last.split_whitespace().filter(|t| !t.contains('=') || t.starts_with('-')).collect();
     let mut key: Vec<&str> = Vec::new();
     for t in toks {
@@ -200,6 +226,52 @@ pub fn command_key(cmd: &str) -> String {
     key.join(" ")
 }
 
+/// Failures that teach nothing: harness errors (`<tool_use_error>`), the user or a classifier
+/// saying no, an interrupt, and the exits that mean "nothing found" (`grep`, `pgrep`, `test`,
+/// `which`, `diff`… exiting 1, or any exit 1 with no output).
+pub fn benign_failure(cmd: &str, err: &str) -> bool {
+    let e = err.trim();
+    let lower = e.to_lowercase();
+    if e.is_empty()
+        || lower.contains("<tool_use_error>")
+        || lower.contains("doesn't want to proceed")
+        || lower.contains("user rejected")
+        || lower.contains("was rejected")
+        || lower.contains("permission") && lower.contains("denied") && (lower.contains("auto") || lower.contains("classifier"))
+        || lower.contains("interrupted by user")
+    {
+        return true;
+    }
+    let body: Vec<&str> = e.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("Exit code")).collect();
+    let exit1 = e.lines().any(|l| l.trim() == "Exit code 1");
+    if exit1 && body.is_empty() {
+        return true;
+    }
+    let probe = segments(cmd).iter().any(|seg| {
+        matches!(
+            seg.split_whitespace().next(),
+            Some("grep" | "rg" | "pgrep" | "test" | "[" | "which" | "diff" | "cmp" | "ls" | "find" | "command" | "type" | "pidof")
+        )
+    });
+    exit1 && probe && body.len() <= 2
+}
+
+/// Words that carry meaning for a lookup: 4+ letters, not shell/log filler.
+pub fn content_words(text: &str) -> Vec<String> {
+    const FILLER: &[&str] = &[
+        "exit", "code", "error", "errors", "failed", "failure", "with", "from", "that", "this", "file", "line", "into",
+        "have", "been", "were", "will", "would", "could", "should", "there", "their", "your", "when", "what", "which",
+        "command", "status", "found", "unable", "cannot", "could", "does", "make", "sudo", "true", "false", "null",
+    ];
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .filter(|w| w.len() >= 4 && !FILLER.contains(w) && !w.chars().all(|c| c.is_ascii_digit() || c == '-'))
+        .map(str::to_string)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// The first line of a tool error that says something (skips `Exit code N` and blanks).
 pub fn first_error_line(err: &str) -> String {
     err.lines()
@@ -213,11 +285,25 @@ pub fn first_error_line(err: &str) -> String {
 /// embeddings answered in time, else the share of the query's words found in the claim.
 pub type Hit = (String, String, String, String, f32);
 
+/// Below this many content words a query matches everything (calibration, 2026-12-16).
+pub const MIN_QUERY_WORDS: usize = 3;
+/// A semantic hit must beat the mean of the next five by this much: with nomic, unrelated text
+/// sits at 0.60–0.70, and a few "hub" beliefs score high against everything.
+pub const MARGIN: f32 = 0.05;
+/// Lexical hits need this many shared content words.
+pub const MIN_SHARED: usize = 3;
+
 /// Fast recall for hooks: the active scope's current beliefs, only those already embedded (no
 /// document embedding on the hook path), the query embedded within 2 s, else lexical word overlap.
-/// Lexical score = shared words (4+ letters) over the shorter side's word count.
+/// Queries with fewer than MIN_QUERY_WORDS content words return nothing. Semantic hits must clear
+/// the MARGIN over the rest of the top six. Lexical score = shared content words over the query's
+/// content words, and a hit needs MIN_SHARED of them.
 /// `kinds`, when non-empty, keeps only beliefs of those kinds plus negative findings.
 pub fn quick_recall(query: &str, kinds: &[&str], limit: usize) -> (Vec<Hit>, bool) {
+    let words = content_words(query);
+    if words.len() < MIN_QUERY_WORDS {
+        return (Vec::new(), false);
+    }
     let dir = store_dir();
     let Ok(g) = crate::Graph::load_dir(&dir) else { return (Vec::new(), false) };
     let sg = crate::scoped_graph(&g, &crate::active_scopes());
@@ -227,7 +313,7 @@ pub fn quick_recall(query: &str, kinds: &[&str], limit: usize) -> (Vec<Hit>, boo
         .into_iter()
         .filter(|b| kinds.is_empty() || b.aspects.negative || b.aspects.kind.as_deref().is_some_and(|k| kinds.contains(&k)))
         .collect();
-    if current.is_empty() || query.trim().is_empty() {
+    if current.is_empty() {
         return (Vec::new(), false);
     }
     let kind_of = |b: &crate::Belief| b.aspects.kind.clone().unwrap_or_default();
@@ -239,33 +325,21 @@ pub fn quick_recall(query: &str, kinds: &[&str], limit: usize) -> (Vec<Hit>, boo
             .iter()
             .filter_map(|b| cache.get(&b.id).map(|v| (b.id.clone(), b.slug.clone(), b.claim.clone(), kind_of(b), crate::cosine(qv, v))))
             .collect(),
-        None => {
-            let words: Vec<String> = query
-                .to_lowercase()
-                .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-                .filter(|w| w.len() >= 4)
-                .map(str::to_string)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            if words.is_empty() {
-                return (Vec::new(), false);
-            }
-            current
-                .iter()
-                .map(|b| {
-                    let text = format!("{} {}", b.claim, b.slug).to_lowercase();
-                    let n = words.iter().filter(|w| text.contains(w.as_str())).count();
-                    // Overlap over the shorter side: a short claim inside a long error still scores.
-                    let claim_words = text.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 4).count().max(1);
-                    let denom = words.len().min(claim_words).max(1);
-                    (b.id.clone(), b.slug.clone(), b.claim.clone(), kind_of(b), (n as f32 / denom as f32).min(1.0))
-                })
-                .filter(|h| h.4 > 0.0)
-                .collect()
-        }
+        None => current
+            .iter()
+            .filter_map(|b| {
+                let text = format!("{} {}", b.claim, b.slug.replace('-', " ")).to_lowercase();
+                let n = words.iter().filter(|w| text.contains(w.as_str())).count();
+                (n >= MIN_SHARED).then(|| (b.id.clone(), b.slug.clone(), b.claim.clone(), kind_of(b), n as f32 / words.len() as f32))
+            })
+            .collect(),
     };
     hits.sort_by(|a, b| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal));
+    if semantic.is_some() && hits.len() > 1 {
+        let rest: Vec<f32> = hits.iter().skip(1).take(5).map(|h| h.4).collect();
+        let floor = rest.iter().sum::<f32>() / rest.len() as f32 + MARGIN;
+        hits.retain(|h| h.4 >= floor);
+    }
     hits.truncate(limit);
     (hits, semantic.is_some())
 }
@@ -292,6 +366,7 @@ fn record(ev: &Value, sess: &mut Session, st_pairs: &mut BTreeMap<String, u32>) 
     sess.repo = repo;
     sess.branch = crate::current_branch();
     match (s(ev, "hook_event_name"), s(ev, "tool_name")) {
+        ("PostToolUse", "Edit" | "Write" | "MultiEdit" | "NotebookEdit") => sess.edits += 1,
         ("PostToolUse", "Bash") => {
             sess.tool_calls += 1;
             let cmd = ev.get("tool_input").map(|i| s(i, "command")).unwrap_or("");
@@ -299,9 +374,11 @@ fn record(ev: &Value, sess: &mut Session, st_pairs: &mut BTreeMap<String, u32>) 
                 sess.last_mem_write = sess.tool_calls;
                 sess.mem_writes += 1;
             }
+            // A pass counts only after a change: a retry that passes on its own taught nothing.
             let key = command_key(cmd);
             let at = sess.tool_calls;
-            for f in sess.failures.iter_mut().filter(|f| f.key == key && !f.passed) {
+            let edits = sess.edits;
+            for f in sess.failures.iter_mut().filter(|f| !key.is_empty() && f.key == key && !f.passed && edits > f.edits_at) {
                 f.passed = true;
                 f.passed_at = at;
             }
@@ -313,7 +390,11 @@ fn record(ev: &Value, sess: &mut Session, st_pairs: &mut BTreeMap<String, u32>) 
             }
             let cmd = ev.get("tool_input").map(|i| s(i, "command")).unwrap_or("");
             let command = if tool == "Bash" { cmd.to_string() } else { tool.to_string() };
+            if benign_failure(&command, s(ev, "error")) {
+                return;
+            }
             sess.failures.push(Failure {
+                edits_at: sess.edits,
                 key: command_key(&command),
                 command: command.chars().take(300).collect(),
                 first_line: first_error_line(s(ev, "error")),
@@ -333,6 +414,18 @@ fn record(ev: &Value, sess: &mut Session, st_pairs: &mut BTreeMap<String, u32>) 
         ("SessionEnd", _) => sess.ended = Some(now),
         _ => {}
     }
+}
+
+thread_local! {
+    static NOTES: std::cell::RefCell<serde_json::Map<String, Value>> = std::cell::RefCell::new(serde_json::Map::new());
+}
+
+/// A feature's detail for this call's analytics line (`hook` event): what it surfaced (ids,
+/// scores), what it skipped and why. Ids and numbers only, never text.
+pub fn note(key: &str, v: impl Into<Value>) {
+    NOTES.with(|n| {
+        n.borrow_mut().insert(key.to_string(), v.into());
+    });
 }
 
 /// Run one event through the plan hooks and every feature; the Claude Code reply, if any.
@@ -399,14 +492,19 @@ pub fn handle(ev: &Value) -> Option<String> {
             contexts.push(c);
         }
     }
+    let notes = NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()));
+    let noted = !notes.is_empty();
+    for (k, v) in notes {
+        aev.set(&k, v);
+    }
     aev.set("fired", fired.clone());
     aev.set("held", held && fired.iter().any(|f| !f.starts_with("plan")));
     aev.set("chars", contexts.iter().map(|c| c.len()).sum::<usize>());
     if event == "SessionStart" && !replaying {
         export_session(&session_id);
     }
-    // Only log hook calls that did something, plus session starts (the denominator).
-    if replaying || (fired.is_empty() && event != "SessionStart") {
+    // Log hook calls that did or considered something, plus session starts (the denominator).
+    if replaying || (fired.is_empty() && !noted && event != "SessionStart") {
         aev.discard();
     } else {
         aev.finish();
@@ -471,6 +569,27 @@ mod tests {
         assert_eq!(command_key("cd /x && RUST_LOG=1 cargo test -p memory-cli"), "cargo test");
         assert_eq!(command_key("./run.sh a b"), "./run.sh");
         assert_eq!(command_key("npm run build"), "npm run");
+        assert_eq!(command_key("cd dir; cargo test 2>&1 | tail -5"), "cargo test");
+        assert_eq!(command_key("cd /x\nexport A=1\nmake check"), "make check");
+        assert_eq!(command_key("cd /x && sleep 3"), "");
+        assert_eq!(command_key("git status || true"), "git status");
+    }
+
+    #[test]
+    fn benign_failures() {
+        assert!(benign_failure("grep -r foo .", "Exit code 1"));
+        assert!(benign_failure("pgrep ollama", "Exit code 1\n"));
+        assert!(benign_failure("Bash", "<tool_use_error>Blocked: sleep</tool_use_error>"));
+        assert!(benign_failure("rm x", "The user doesn't want to proceed with this tool use."));
+        assert!(!benign_failure("cargo test", "Exit code 101\nerror[E0425]: cannot find value `x`"));
+        assert!(!benign_failure("grep -r foo .", "Exit code 2\ngrep: bad regex"));
+    }
+
+    #[test]
+    fn short_queries_find_nothing() {
+        assert!(content_words("git status").len() < MIN_QUERY_WORDS);
+        assert!(content_words("Exit code 1: sudo cp").len() < MIN_QUERY_WORDS);
+        assert!(content_words("connection refused to postgres pool on port 5432").len() >= MIN_QUERY_WORDS);
     }
 
     #[test]

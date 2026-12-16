@@ -69,10 +69,17 @@ pub fn cmd_replay(files: Vec<PathBuf>, cap: Option<u32>, quiet: bool) {
     println!("Label each firing right or wrong, and note turns that learned something with no nudge (misses).");
 }
 
+/// A tool error that is auto mode (or a permission rule) refusing the call, not the call failing.
+pub fn is_denial(text: &str) -> bool {
+    let l = text.to_lowercase();
+    (l.contains("denied") || l.contains("blocked")) && (l.contains("auto mode") || l.contains("permission") || l.contains("classifier"))
+}
+
 /// Hook events reconstructed from one transcript, and the number of turns.
 pub fn events_of(jsonl: &str, session: &str) -> (Vec<Value>, usize) {
     let mut out = Vec::new();
     let mut cmds: HashMap<String, String> = HashMap::new();
+    let mut edits: HashMap<String, String> = HashMap::new();
     let mut last_text = String::new();
     let mut turns = 0usize;
     let mut in_turn = false;
@@ -91,6 +98,9 @@ pub fn events_of(jsonl: &str, session: &str) -> (Vec<Value>, usize) {
                         Some("tool_use") if b["name"] == "Bash" => {
                             cmds.insert(b["id"].as_str().unwrap_or("").to_string(), b["input"]["command"].as_str().unwrap_or("").to_string());
                         }
+                        Some("tool_use") if matches!(b["name"].as_str(), Some("Edit" | "Write" | "MultiEdit" | "NotebookEdit")) => {
+                            edits.insert(b["id"].as_str().unwrap_or("").to_string(), b["name"].as_str().unwrap_or("").to_string());
+                        }
                         _ => {}
                     }
                 }
@@ -108,13 +118,24 @@ pub fn events_of(jsonl: &str, session: &str) -> (Vec<Value>, usize) {
                     continue;
                 }
                 for r in results {
-                    let Some(cmd) = cmds.get(r["tool_use_id"].as_str().unwrap_or("")) else { continue };
+                    let id = r["tool_use_id"].as_str().unwrap_or("");
+                    let errored = r["is_error"].as_bool() == Some(true);
+                    if let Some(tool) = edits.get(id) {
+                        if !errored {
+                            out.push(json!({"session_id": session, "hook_event_name": "PostToolUse", "tool_name": tool, "tool_input": {}}));
+                        }
+                        continue;
+                    }
+                    let Some(cmd) = cmds.get(id) else { continue };
                     let text = match &r["content"] {
                         Value::String(s) => s.clone(),
                         Value::Array(a) => a.iter().filter_map(|x| x["text"].as_str()).collect::<Vec<_>>().join("\n"),
                         _ => String::new(),
                     };
-                    if r["is_error"].as_bool() == Some(true) {
+                    if errored && is_denial(&text) {
+                        // Live, auto mode sends PermissionDenied; a transcript only has the error.
+                        out.push(json!({"session_id": session, "hook_event_name": "PermissionDenied", "tool_name": "Bash", "tool_input": {"command": cmd}, "reason": text}));
+                    } else if errored {
                         out.push(json!({"session_id": session, "hook_event_name": "PostToolUseFailure", "tool_name": "Bash", "tool_input": {"command": cmd}, "error": text}));
                     } else {
                         out.push(json!({"session_id": session, "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": cmd}}));
@@ -133,4 +154,15 @@ pub fn events_of(jsonl: &str, session: &str) -> (Vec<Value>, usize) {
 
 fn stop(session: &str, last: &str) -> Value {
     json!({"session_id": session, "hook_event_name": "Stop", "stop_hook_active": false, "last_assistant_message": last})
+}
+
+#[cfg(test)]
+mod denial_tests {
+    use super::is_denial;
+
+    #[test]
+    fn auto_mode_refusals_are_denials_not_failures() {
+        assert!(is_denial("Permission for this action was denied by the auto mode classifier."));
+        assert!(!is_denial("Exit code 1\nerror: permission check passed but the build failed"));
+    }
 }
