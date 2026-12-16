@@ -70,7 +70,6 @@ pub fn handle(ev: &Value, sess: &mut Session, cfg: &HookSettings) -> Option<Stri
 fn strong(query: &str, sess: &mut Session) -> Vec<Hit> {
     let (hits, semantic) = quick_recall(query, &[], 6);
     let bar = if semantic { SEMANTIC_BAR } else { LEXICAL_BAR };
-    super::note("mode", if semantic { "semantic" } else { "lexical" });
     if let Some(top) = hits.first() {
         super::note("top", (top.4 * 1000.0).round() / 1000.0);
     }
