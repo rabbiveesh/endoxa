@@ -131,6 +131,12 @@ impl Event {
         }
     }
 
+    /// Drop this event without writing it (a call that turned out to do nothing worth a line).
+    #[allow(dead_code)] // the hook dispatcher is the first caller
+    pub fn discard(mut self) {
+        self.done = true;
+    }
+
     pub fn finish(&mut self) {
         if self.done {
             return;
@@ -422,6 +428,9 @@ struct Group {
     unavailable: usize,
     asks: usize,
     forgets: usize,
+    starts: usize,
+    fired: BTreeMap<String, usize>,
+    held: usize,
 }
 
 fn week_of(t: u64) -> String {
@@ -574,6 +583,17 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
             }
             "ask" => g.asks += 1,
             "forget" => g.forgets += 1,
+            "hook" => {
+                if e["event"] == "SessionStart" {
+                    g.starts += 1;
+                }
+                for f in e["fired"].as_array().into_iter().flatten() {
+                    *g.fired.entry(f.as_str().unwrap_or("").to_string()).or_default() += 1;
+                }
+                if e["held"] == true {
+                    g.held += 1;
+                }
+            }
             _ => {}
         }
     }
@@ -623,6 +643,15 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
             pct(g.rejected, g.remembers),
             pct(g.unavailable, g.remembers)
         );
+        if g.starts + g.fired.len() > 0 {
+            let fired: Vec<String> = g.fired.iter().map(|(k, n)| format!("{k} {n}")).collect();
+            println!(
+                "  hooks     {} session start(s) · fired: {} · held back (off arm) {}",
+                g.starts,
+                if fired.is_empty() { "none".into() } else { fired.join(", ") },
+                g.held
+            );
+        }
         println!("  other     ask {} · forget {}\n", g.asks, g.forgets);
     }
     println!("log: {}  (local only)", log_path(&dir).display());
