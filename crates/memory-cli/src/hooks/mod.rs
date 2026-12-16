@@ -386,7 +386,7 @@ pub fn handle(ev: &Value) -> Option<String> {
     }
     // Only log hook calls that did something, plus session starts (the denominator).
     if fired.is_empty() && event != "SessionStart" {
-        std::mem::forget(aev);
+        aev.discard();
     } else {
         aev.finish();
     }
