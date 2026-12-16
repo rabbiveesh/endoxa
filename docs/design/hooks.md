@@ -31,3 +31,16 @@ counts, nudges spent, and beliefs already shown. It also counts repo pairs seen 
 
 Decided against for now: rules before risky commands (PreToolUse), and re-injecting context after
 compaction.
+
+## Crossing repos (`hooks/cwd.rs`)
+
+A `cd` from one repo into another means they're connected. CwdChanged suggests a product, and
+never joins one itself:
+
+- **One repo is in a product:** suggest joining it.
+- **Neither is:** suggest a name from their common prefix (`Swimply_Admin` + `Swimply_App` →
+  `swimply`) and the two join commands.
+- **They already share a product:** say nothing.
+
+It fires once per pair per session, outside the nudge cap. Repo pairs are counted across sessions,
+and `mem scope` lists repos often worked on together that don't share a product.
