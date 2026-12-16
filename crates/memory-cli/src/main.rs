@@ -7,6 +7,7 @@
 //!
 //! Store: $MEMORY_DIR (default ~/.local/share/agentic-memory/beliefs).
 
+mod analytics;
 mod cli;
 
 use memory_consolidate::{novelty_pair_key, Consolidator, NoveltyDreamer, Orchestrator, ProbeRecord, Reducer, SweepVerdict, Sweeper};
@@ -34,6 +35,7 @@ struct Settings {
     recall: RecallSettings,
     remember: RememberSettings,
     worker: worker::WorkerSettings,
+    analytics: analytics::AnalyticsSettings,
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,7 +75,7 @@ impl Default for RecallSettings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { recall: RecallSettings::default(), remember: RememberSettings::default(), worker: worker::WorkerSettings::default() }
+        Settings { recall: RecallSettings::default(), remember: RememberSettings::default(), worker: worker::WorkerSettings::default(), analytics: analytics::AnalyticsSettings::default() }
     }
 }
 
@@ -147,6 +149,8 @@ fn main() {
         Cmd::Scope { action: Some(cli::ScopeCmd::Adopt { ids, dry_run }) } => promote::cmd_scope_adopt(ids, dry_run),
         Cmd::Scope { action: Some(cli::ScopeCmd::Join { product, repo }) } => context::cmd_join(&product, repo, true),
         Cmd::Scope { action: Some(cli::ScopeCmd::Leave { product, repo }) } => context::cmd_join(&product, repo, false),
+        Cmd::Rate { items, verdict, note } => analytics::cmd_rate(items, verdict, note),
+        Cmd::Stats { by, since, repo } => analytics::cmd_stats(by, since, repo),
     }
 }
 
@@ -175,6 +179,7 @@ fn cmd_remember(
         }
     };
 
+    let mut ev = analytics::Event::start("remember");
     let dir = store_dir();
     // WHERE IT HOLDS: the author's --scope/--global tags, else the prejudge's pick, else here.
     let ctx = context::Context::detect();
@@ -193,6 +198,7 @@ fn cmd_remember(
     }
     let author_scoped = !tags.is_empty();
     let here = ctx.write_home();
+    ev.set("supersedes", supersedes.is_some());
 
     // PREJUDGE: one claim per belief, aspects filled before the belief exists (cheap to get right
     // now, append-only forever after). A bundle is rejected with the split ready to run; an
@@ -208,17 +214,22 @@ fn cmd_remember(
                 for c in &v.claims {
                     eprintln!("  mem remember {}", shell_quote(c));
                 }
+                ev.set("prejudge", "rejected");
+                ev.set("claims", v.claims.len());
+                ev.finish(); // exit skips drops
                 std::process::exit(3);
             }
             Ok(v) => {
                 if !author_scoped {
                     tags = v.scopes.iter().map(|t| if t == "repo" { here.clone() } else { t.clone() }).collect();
                 }
+                ev.set("prejudge", "accepted");
                 let by_author = !aspects.is_empty();
                 aspects.fill_from(&v.aspects);
                 aspects.tagged_by = Some(if by_author { format!("author+judge:{model}") } else { format!("judge:{model}") });
             }
             Err(e) => {
+                ev.set("prejudge", "unavailable");
                 eprintln!("note: prejudge unavailable ({}); stored without the one-claim check", truncate(&e, 120));
             }
         }
@@ -254,8 +265,14 @@ fn cmd_remember(
         .map(|r| Hint { kind: EdgeKind::Supersedes, target_ref: r.clone() })
         .collect();
     let linked = consolidate(&dir, &id, &scope, &hints);
+    ev.set("id", id.clone());
+    ev.set("linked", linked);
+    if let Some(k) = &aspects.kind {
+        ev.set("kind", k.clone());
+    }
     let note = if linked > 0 { format!(" — Linker drew {linked} edge(s)") } else { String::new() };
     let shown = aspect_tags(&aspects, true);
+    ev.set("scope", tags.join("+"));
     println!("remembered {id} [{slug}] in scope={}{note}{}", tags.join("+"), if shown.is_empty() { String::new() } else { format!("  {shown}") });
     // Lazy background work: writes are the intent signal. Count this one; if the sleep-stage
     // threshold trips, kick a detached `mem __worker` (never blocks or breaks the foreground).
@@ -269,6 +286,10 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
         eprintln!("recall needs a query");
         std::process::exit(2);
     }
+    let mut ev = analytics::Event::start("recall");
+    ev.text("query", &query);
+    ev.set("words", query.split_whitespace().count());
+    ev.set("hits", Vec::<String>::new());
 
     let dir = store_dir();
     worker::surface_last_run(&dir); // one-line "what the background did", at most once per run
@@ -296,6 +317,8 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
         Ok(r) => (r, format!("semantic; scopes: {}", scopes.join("+"))),
         Err(reason) => (lexical(&current, &query), format!("lexical fallback ({reason})")),
     };
+    ev.set("mode", if mode.starts_with("lexical") { "lexical" } else { "semantic" });
+    ev.set("dropped", dropped);
     if hits.is_empty() {
         if dropped > 0 {
             println!("Nothing CURRENT for \"{query}\" — but {dropped} matching belief(s) here were superseded/retracted (the answer changed over time).");
@@ -355,6 +378,9 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     }
 
     hits.truncate(limit);
+    if let Some(Some(top)) = hits.first().map(|h| h.3) {
+        ev.set("top", (top * 1000.0).round() / 1000.0);
+    }
     println!(
         "Recalled {} current belief(s) [{mode}; {dropped} superseded/refuted dropped]:\n",
         hits.len()
@@ -475,6 +501,10 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     if n_review > 0 {
         println!("\n⚑ {n_review} edge(s) may be justifications (depends_on) — run `mem review` to adjudicate.");
     }
+    let ids: Vec<String> = hits.iter().map(|h| h.0.clone()).collect();
+    if let Some(line) = analytics::note_recall(&mut ev, &query, &ids) {
+        println!("{line}");
+    }
 }
 
 /// `mem expand <slug|id>` — one hop. Shows a belief and its CURRENT linked neighbors, grouped by
@@ -482,6 +512,8 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
 /// so the whole exploration stays a replayable command trail (human-reproducible).
 fn cmd_expand(reference: String) {
     let reference = &reference;
+    let mut ev = analytics::Event::start("expand");
+    ev.set("found", false);
     let dir = store_dir();
     let scopes = active_scopes();
     let g = match Graph::load_dir(&dir) {
@@ -494,6 +526,7 @@ fn cmd_expand(reference: String) {
         return;
     };
     let target = sg.by_id(&id).unwrap();
+    ev.set("found", true);
     println!("[{}] {}", target.slug, target.claim);
     let tags = aspect_tags(&target.aspects, true);
     println!("{}", if tags.is_empty() { "(no aspects recorded)".to_string() } else { tags });
@@ -515,10 +548,12 @@ fn cmd_expand(reference: String) {
     let raw = adj.get(&id).map(|v| v.as_slice()).unwrap_or(&[]);
     let rels = collapse(&id, raw);
     let mut printed = 0;
+    let mut shown: Vec<String> = Vec::new();
     for r in &rels {
         let outgoing = r.subject == id;
         let other_id = if outgoing { &r.object } else { &r.subject };
         let Some(nb) = sg.by_id(other_id) else { continue };
+        shown.push(nb.id.clone());
         let label = if outgoing {
             format!("{} →", r.kind.as_str())
         } else {
@@ -540,6 +575,7 @@ fn cmd_expand(reference: String) {
     if printed == 0 {
         println!("(no linked context)");
     }
+    analytics::note_expand(&mut ev, &id, &shown);
 }
 
 /// The grounded-synthesis contract for `mem ask`. Faithfulness over fluency — a robot ACTS on
@@ -560,6 +596,9 @@ fn cmd_ask(question: String, limit: usize, world_name: Option<String>) {
         eprintln!("ask needs a question");
         std::process::exit(2);
     }
+    let mut ev = analytics::Event::start("ask");
+    ev.text("query", &question);
+    ev.set("world", world_name.clone().unwrap_or_default());
 
     let dir = store_dir();
     worker::surface_last_run(&dir); // one-line "what the background did", at most once per run
@@ -924,6 +963,8 @@ fn cmd_forget(reference: String, reason: String) {
         eprintln!("forget needs a <slug|id>");
         std::process::exit(2);
     }
+    let mut ev = analytics::Event::start("forget");
+    ev.set("reason", !reason.trim().is_empty());
 
     let dir = store_dir();
     let scopes = active_scopes();
@@ -937,6 +978,8 @@ fn cmd_forget(reference: String, reason: String) {
         return;
     };
     let target = sg.by_id(&id).unwrap();
+    ev.set("id", id.clone());
+    ev.set("edge", target.relation.is_some());
 
     // Forgetting an edge-belief is the clean UNDO path (forget a retraction = un-forget; forget a
     // supersedes = un-supersede). But machine-inferred edges (judge/proximity) are a REGENERABLE
