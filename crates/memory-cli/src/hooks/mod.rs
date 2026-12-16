@@ -47,13 +47,16 @@ pub struct HookSettings {
     pub cwd: bool,
     pub end: bool,
     pub recall: bool,
+    /// The end-of-turn fail→pass signal. Off: after four calibration rounds it was right about
+    /// 1 time in 4 and spent the cap that discovery needed. `MEM_HOOKS_FAILPASS=true`.
+    pub failpass: bool,
     /// Nudges per session, across all signals.
     pub cap: u32,
 }
 
 impl Default for HookSettings {
     fn default() -> Self {
-        HookSettings { failures: true, stop: false, cwd: true, end: true, recall: false, cap: 2 }
+        HookSettings { failures: true, stop: false, cwd: true, end: true, recall: false, failpass: false, cap: 2 }
     }
 }
 
@@ -196,7 +199,14 @@ const SETUP: &[&str] = &[
 const READ_ONLY: &[&str] = &[
     "ls", "cat", "head", "tail", "grep", "rg", "find", "fd", "cut", "awk", "sed", "wc", "sort", "uniq", "tee", "less",
     "file", "stat", "du", "df", "which", "type", "pwd", "tr", "jq", "xargs", "column", "tree", "diff", "readlink",
+    "nvidia-smi", "pactl", "ps", "pgrep", "lsof", "env", "printenv", "uname", "id", "whoami", "hostname", "date", "ip",
+    "ss", "netstat", "test", "[",
 ];
+
+/// Programs whose key needs a third word (`docker compose up`, `gh pr create`).
+const THREE_WORD: &[&str] = &["docker", "gh", "kubectl", "k", "podman", "aws", "gcloud"];
+/// Programs keyed by where they go: `ssh host`, `curl host`.
+const BY_TARGET: &[&str] = &["ssh", "scp", "rsync", "curl", "wget", "http", "xh"];
 
 /// Drop heredoc bodies: everything from a `<<WORD` line through the line that is just WORD.
 fn strip_heredocs(cmd: &str) -> String {
@@ -300,11 +310,29 @@ pub fn segments(cmd: &str) -> Vec<String> {
 /// setup and read-only commands (`ls`, `grep`, `sed`…) keys as "", which never matches.
 pub fn command_key(cmd: &str) -> String {
     let segs = segments(cmd);
-    let Some(last) = segs.iter().rev().find(|seg| !READ_ONLY.contains(&program(seg))) else {
+    let base = |seg: &str| program(seg).rsplit('/').next().unwrap_or("").to_string();
+    let Some(last) = segs.iter().rev().find(|seg| !READ_ONLY.contains(&base(seg).as_str())) else {
         return String::new();
     };
     let toks: Vec<&str> = last.split_whitespace().filter(|t| !t.contains('=') || t.starts_with('-')).collect();
     let prog = program(last);
+    // A key starts like a command: not a flag, a variable, or a stray paren.
+    let raw = toks.first().copied().unwrap_or("");
+    if !raw.starts_with(|c: char| c.is_alphanumeric() || c == '.' || c == '/' || c == '~' || c == '_') || raw.contains(')') {
+        return String::new();
+    }
+    if BY_TARGET.contains(&prog) {
+        let target = toks.iter().skip(1).find(|t| !t.starts_with('-') && (t.contains('@') || t.contains('.') || t.contains(':')));
+        let host = target.map(|t| {
+            let t = t.trim_matches(|c: char| c == '"' || c == '\'');
+            let t = t.split("://").last().unwrap_or(t);
+            t.split(['/', ':']).next().unwrap_or(t).rsplit('@').next().unwrap_or(t).to_string()
+        });
+        return match host {
+            Some(h) if !h.is_empty() => format!("{prog} {h}"),
+            _ => prog.to_string(),
+        };
+    }
     if INTERPRETERS.contains(&prog) {
         // the script file, else (heredoc, -c, stdin) a hash of the whole line
         if let Some(script) = toks.iter().skip(1).find(|t| !t.starts_with('-') && (t.contains('.') || t.contains('/'))) {
@@ -319,7 +347,8 @@ pub fn command_key(cmd: &str) -> String {
             key.push(t);
             continue;
         }
-        if t.starts_with(['-', '"', '\'', '$']) || t.contains('/') || t.contains('.') || key.len() >= 2 || key[0].contains('/') {
+        let max = if THREE_WORD.contains(&key[0]) { 3 } else { 2 };
+        if t.starts_with(['-', '"', '\'', '$']) || t.contains('/') || t.contains('.') || key.len() >= max || key[0].contains('/') {
             break;
         }
         key.push(t);
@@ -339,6 +368,7 @@ pub fn benign_failure(cmd: &str, err: &str) -> bool {
         || lower.contains("user rejected")
         || lower.contains("was rejected")
         || lower.contains("permission") && lower.contains("denied") && (lower.contains("auto") || lower.contains("classifier"))
+        || lower.contains("auto mode") && lower.contains("classifier")
         || lower.contains("interrupted by user")
     {
         return true;
@@ -682,6 +712,14 @@ mod tests {
         assert_eq!(command_key("cat > x.py <<'EOF'\nimport os\nprint(os)\nEOF\npython3 x.py"), "python3 x.py");
         assert_ne!(command_key("python3 - <<'EOF'\nprint(1)\nEOF"), command_key("python3 - <<'EOF'\nprint(2)\nEOF"));
         assert_eq!(command_key("for f in a b; do make \"$f\"; done\""), "make");
+        assert_eq!(command_key("sed -i '' -n '1p' f"), "");
+        assert_eq!(command_key("/usr/bin/grep -r x ."), "");
+        assert_eq!(command_key("$A shell"), "");
+        assert_eq!(command_key("ls ~/.cargo/registry/src/*/)"), "");
+        assert_eq!(command_key("ssh -p 22 veesh@mac.local 'uptime'"), "ssh mac.local");
+        assert_eq!(command_key("curl -s https://api.example.com/v1/x"), "curl api.example.com");
+        assert_eq!(command_key("docker compose up -d"), "docker compose up");
+        assert_eq!(command_key("nvidia-smi"), "");
         assert_eq!(command_key("git commit -m \"fix: x\n\n_🤖 Addressed review\" && git push"), "git push");
         assert_eq!(command_key("for f in *.md; do\n  wc -l $f\ndone"), "");
         assert_eq!(command_key("sed -i 's/a/b/' f && make test"), "make test");
