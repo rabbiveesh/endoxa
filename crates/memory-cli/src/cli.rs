@@ -51,6 +51,30 @@ pub enum Cmd {
         #[arg(long)]
         no_bridges: bool,
     },
+    /// Rate the last recall's hits (local analytics; see `mem stats`)
+    Rate {
+        /// [rXXXXXX] then N:label for each hit (used, relevant, irrelevant, stale, wrong); `*:label` for the rest
+        #[arg(value_name = "LABELS")]
+        items: Vec<String>,
+        /// How the recall did overall: answered | partial | missed
+        #[arg(long, value_name = "V")]
+        verdict: Option<String>,
+        /// A free-text remark kept with the rating
+        #[arg(long, value_name = "TEXT", default_value = "", allow_hyphen_values = true)]
+        note: String,
+    },
+    /// Usage report from the local event log (nothing leaves the machine)
+    Stats {
+        /// Group rows by arm | session | week | repo
+        #[arg(long, value_name = "KEY")]
+        by: Option<String>,
+        /// Only the last N days
+        #[arg(long, value_name = "DAYS")]
+        since: Option<u64>,
+        /// Only this repo id
+        #[arg(long, value_name = "ID")]
+        repo: Option<String>,
+    },
     /// One hop: show a belief's linked context
     Expand {
         #[arg(value_name = "SLUG|ID")]
