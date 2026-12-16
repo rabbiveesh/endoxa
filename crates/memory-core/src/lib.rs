@@ -162,6 +162,146 @@ pub struct Deficiency {
     pub revisit_when: Option<String>, // the condition under which to rework it
 }
 
+/// Named aspects of HOW a belief is held (docs/design/aspects.md): small closed vocabularies,
+/// never a number. Every field is optional; absent = unknown. Written at `mem remember` time by the
+/// author (flags) and/or the prejudge, in an `aspects:` frontmatter block.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Aspects {
+    /// finding | decision | rule | preference | procedure | warning | pointer | plan | lead |
+    /// hypothesis | event | status
+    pub kind: Option<String>,
+    /// measured | observed | root_caused | read_in_code | inferred | hypothesis | told_by_user | mined
+    pub grounding: Option<String>,
+    /// descriptive | must | should | may
+    pub force: Option<String>,
+    /// durable | until | snapshot | historical
+    pub temporality: Option<String>,
+    /// branch | repo | cross_project | personal
+    pub generality: Option<String>,
+    /// Who may see it: public | team | private. Unknown is treated as private (fail closed).
+    pub audience: Option<String>,
+    /// Where it holds, free text: "staging", "this machine", "Next 16".
+    pub context: Option<String>,
+    /// For `temporality: until` — the condition that ends it.
+    pub until: Option<String>,
+    /// For `temporality: snapshot` — when it was true.
+    pub as_of: Option<String>,
+    /// Records something that failed, was ruled out, or a corrected misconception.
+    pub negative: bool,
+    /// Who set the aspects: `author`, `judge:<model>`, or `author+judge:<model>`.
+    pub tagged_by: Option<String>,
+}
+
+impl Aspects {
+    /// The closed vocabularies. Free-text aspects (context/until/as_of) aren't listed.
+    pub const VOCAB: &'static [(&'static str, &'static [&'static str])] = &[
+        ("kind", &["finding", "decision", "rule", "preference", "procedure", "warning", "pointer", "plan", "lead", "hypothesis", "event", "status"]),
+        ("grounding", &["measured", "observed", "root_caused", "read_in_code", "inferred", "hypothesis", "told_by_user", "mined"]),
+        ("force", &["descriptive", "must", "should", "may"]),
+        ("temporality", &["durable", "until", "snapshot", "historical"]),
+        ("generality", &["branch", "repo", "cross_project", "personal"]),
+        ("audience", &["public", "team", "private"]),
+    ];
+
+    pub fn is_empty(&self) -> bool {
+        *self == Aspects { tagged_by: self.tagged_by.clone(), ..Aspects::default() }
+    }
+
+    /// Set one aspect by name, validating closed vocabularies (`-` and `_` are interchangeable).
+    pub fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let key = key.trim().replace('-', "_");
+        let v = value.trim();
+        if v.is_empty() || v == "null" {
+            return Ok(());
+        }
+        if let Some((_, allowed)) = Self::VOCAB.iter().find(|(k, _)| *k == key) {
+            let norm = v.to_lowercase().replace(['-', ' '], "_");
+            if !allowed.contains(&norm.as_str()) {
+                return Err(format!("{key} must be one of: {}", allowed.join(", ")));
+            }
+            let slot = match key.as_str() {
+                "kind" => &mut self.kind,
+                "grounding" => &mut self.grounding,
+                "force" => &mut self.force,
+                "temporality" => &mut self.temporality,
+                "generality" => &mut self.generality,
+                _ => &mut self.audience,
+            };
+            *slot = Some(norm);
+            return Ok(());
+        }
+        let one_line = v.replace('\n', " ");
+        match key.as_str() {
+            "context" => self.context = Some(one_line),
+            "until" => self.until = Some(one_line),
+            "as_of" => self.as_of = Some(one_line),
+            "negative" => self.negative = matches!(v, "true" | "yes" | "1"),
+            "tagged_by" => self.tagged_by = Some(one_line),
+            _ => return Err(format!("unknown aspect `{key}`")),
+        }
+        Ok(())
+    }
+
+    /// Fill every unset aspect from `other` (author values win over judge values).
+    pub fn fill_from(&mut self, other: &Aspects) {
+        fn f(a: &mut Option<String>, b: &Option<String>) {
+            if a.is_none() {
+                a.clone_from(b);
+            }
+        }
+        f(&mut self.kind, &other.kind);
+        f(&mut self.grounding, &other.grounding);
+        f(&mut self.force, &other.force);
+        f(&mut self.temporality, &other.temporality);
+        f(&mut self.generality, &other.generality);
+        f(&mut self.audience, &other.audience);
+        f(&mut self.context, &other.context);
+        f(&mut self.until, &other.until);
+        f(&mut self.as_of, &other.as_of);
+        self.negative |= other.negative;
+    }
+
+    /// Who may see this belief; unknown is private (fail closed: nothing untagged leaks when a
+    /// store is read in a less trusted context).
+    pub fn audience(&self) -> &str {
+        self.audience.as_deref().unwrap_or("private")
+    }
+
+    /// Rank for audience comparisons: public 0 < team 1 < private 2.
+    pub fn audience_rank(a: &str) -> u8 {
+        match a {
+            "public" => 0,
+            "team" => 1,
+            _ => 2,
+        }
+    }
+
+    /// The `aspects:` frontmatter block (empty string when there's nothing to write).
+    pub fn to_frontmatter(&self) -> String {
+        if self.is_empty() {
+            return String::new();
+        }
+        let mut s = String::from("aspects:\n");
+        let mut put = |k: &str, v: &Option<String>| {
+            if let Some(v) = v {
+                s.push_str(&format!("  {k}: {}\n", v.replace('\n', " ")));
+            }
+        };
+        put("kind", &self.kind);
+        put("grounding", &self.grounding);
+        put("force", &self.force);
+        put("temporality", &self.temporality);
+        put("generality", &self.generality);
+        put("audience", &self.audience);
+        put("context", &self.context);
+        put("until", &self.until);
+        put("as_of", &self.as_of);
+        put("negative", &self.negative.then(|| "true".to_string()));
+        put("tagged_by", &self.tagged_by);
+        s
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Belief {
     pub id: Id,
@@ -196,6 +336,8 @@ pub struct Belief {
     /// Known-debt envelope (§3b), present iff this belief records a compromise. Orthogonal to
     /// confidence: a deficient belief is still true and current — it just should change.
     pub deficiency: Option<Deficiency>,
+    /// How it is held (kind, grounding, force, …); see [`Aspects`].
+    pub aspects: Aspects,
     /// Free-text markdown body (everything after the frontmatter). For a reified edge-belief this
     /// is the Linker's rationale / carry-over note; for a content belief it's the `--body` detail.
     /// Empty when absent. Surfaced by `mem expand` so a defeating edge can carry the displaced point.
@@ -345,6 +487,13 @@ impl Belief {
                             if !v.is_empty() && v != "null" && b.valid_until.is_none() {
                                 b.valid_until = Some(v.to_string());
                             }
+                        }
+                    }
+                    // named aspects: `key: value`, single line each; unknown values are ignored
+                    // on read (a newer vocabulary must not make old binaries drop the belief).
+                    "aspects" => {
+                        if let Some((k, v)) = trimmed.split_once(':') {
+                            let _ = b.aspects.set(k, v);
                         }
                     }
                     // known-debt envelope (§3b): free-text values, single line each.
@@ -826,6 +975,27 @@ mod tests {
         assert!(k.is_collapsing());
         // and it is NOT a defeat — a duplicate isn't false, just redundant
         assert!(!k.is_defeating());
+    }
+
+    #[test]
+    fn aspects_round_trip_and_validate() {
+        let mut a = Aspects::default();
+        a.set("kind", "Hypothesis").unwrap();
+        a.set("grounding", "read-in-code").unwrap();
+        a.set("temporality", "until").unwrap();
+        a.set("until", "the upstream fix ships").unwrap();
+        a.set("negative", "true").unwrap();
+        a.set("audience", "team").unwrap();
+        assert!(a.set("kind", "vibe").is_err());
+        assert!(a.set("colour", "blue").is_err());
+        let md = format!(
+            "---\nid: b_x\nslug: x\nscope: global\nclaim:\n  kind: text\n  text: >-\n    c\n{}---\n\nbody\n",
+            a.to_frontmatter()
+        );
+        let b = Belief::parse(&md).unwrap();
+        assert_eq!(b.aspects, a);
+        assert_eq!(b.aspects.grounding.as_deref(), Some("read_in_code"));
+        assert_eq!(Belief::parse(&md.replace("aspects:\n", "aspects_x:\n")).unwrap().aspects.audience(), "private");
     }
 
     #[test]

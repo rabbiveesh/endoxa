@@ -41,6 +41,8 @@ by later beliefs. Recall surfaces only the **frontier** — what's still standin
 
 ```
 mem remember "<claim>" [--supersedes <slug|id>] [--global] [--ref R] [--body B]
+             [--kind K] [--grounding G] [--until C | --as-of T] [--context E] [--audience A] …
+                                      # one claim per call: a judge rejects bundles, fills aspects
 mem recall "<query>" [--limit N]      # frontier-resolved, scope-filtered, semantic
 mem expand <slug|id>                  # one hop: a belief's linked context
 mem ask "<question>"                  # opt-in LLM synthesis, grounded + cited

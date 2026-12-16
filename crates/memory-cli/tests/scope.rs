@@ -55,6 +55,7 @@ impl Sandbox {
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("MEM_NO_BG", "1")
+            .env("MEM_REMEMBER_PREJUDGE", "false")
             .env("MEM_NO_GH", "1")
             .env("OLLAMA_URL", "http://127.0.0.1:9")
             .output()

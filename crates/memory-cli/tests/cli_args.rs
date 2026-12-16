@@ -33,6 +33,7 @@ impl Sandbox {
             .env("MEMORY_DIR", self.root.join("store"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("MEM_NO_BG", "1")
+            .env("MEM_REMEMBER_PREJUDGE", "false")
             .env("OLLAMA_URL", "http://127.0.0.1:9")
             .output()
             .unwrap()

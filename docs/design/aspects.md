@@ -1,6 +1,8 @@
 # Belief aspects: named ways a belief is held
 
-Status: proposal, grounded in a judge pass over two live stores (2026-12-16). No code yet.
+Status: grounded in a judge pass over two live stores (2026-12-16). The write path (aspects in the
+belief format, author flags, the prejudge, the audience filter) is implemented; aspect-keyed
+surfacing, defeat rules and soft worlds are still proposals.
 
 ## Why
 
@@ -86,7 +88,11 @@ None of them is a number, and all are optional (absent means unknown).
 | `generality` | branch, repo, cross_project, personal | Replaces the scope tag as the visibility rule (see worlds below); `personal` never leaks into repo context |
 | `context` | free text, such as "staging", "this machine" or "Next 16" | Shown inline; filtered when the active context contradicts it |
 | `negative` | true | Kept visible when superseded; surfaced on "why" and "has anyone tried" asks |
-| `sensitive` | true | Excluded from anything that leaves the machine (shared stores, reductions sent to a remote model) |
+| `audience` | public, team, private | Who may see it. Reads run in a security context (`recall.audience`, env `MEM_RECALL_AUDIENCE`, default `private` = everything); anything above it is invisible, along with every edge touching it. **Untagged counts as private**, so nothing leaks when a store is later shared |
+
+`sensitive` from the experiment folds into `audience`: a sensitive belief is a private one. The
+audience axis matters most once stores are shared at team level, but it's cheap to record now and
+it fails closed, so the 1,300 untagged beliefs stay private by default.
 
 Two of the axes from the experiment are better as hygiene than as stored aspects. `derivable`
 (8% fully derivable) is a write-time filter: tell the agent not to store it. `bundled` is a
@@ -120,17 +126,45 @@ branches. The proposal:
 - **Demotion is explicit.** `mem forget` (a `retracts` edge) is how you take something out.
   Promotion stops being a required step.
 
-## Write path
+## Write path (implemented)
 
-Aspects are cheap to get wrong by hand and cheap for a judge to get right. The experiment's
-closed-tagging pass is the prototype.
+Agents are bad at using memory: left alone they dump several claims per call and say nothing about
+how they hold them. Belief files are append-only, so the cheapest place to fix that is before the
+belief exists.
 
-- `mem remember` accepts optional `--kind`, `--force`, `--until`, `--as-of` and similar flags
-  for the author who knows.
-- The background worker tags untagged beliefs with the same judge pass (batched, like consolidate).
-  Tags are an edge-like derived layer: re-taggable, never trusted over a human's explicit flag.
-- The agent-facing instructions ask for one claim per call and name the kinds, so leads and
-  hypotheses have a place to go.
+- **Aspects in the belief format.** An `aspects:` frontmatter block (`memory_core::Aspects`), closed
+  vocabularies validated on write, unknown values ignored on read so old binaries never drop a
+  belief.
+- **Author flags.** `mem remember … --kind --grounding --force --temporality --generality
+  --audience --context --until --as-of --negative`. `--until` implies `temporality: until`,
+  `--as-of` implies `snapshot`. Bad values are usage errors (exit 2), nothing written.
+- **Session defaults.** `MEM_ASPECTS="context=staging,audience=team"` applies to every write until
+  unset, so an agent can declare its working context once. Flags win.
+- **The prejudge** (`src/prejudge.rs`). Every `remember` asks a judge (`remember.prejudge_model`,
+  default `claude:sonnet`; `PREJUDGE_MODEL` overrides) two things:
+  - **Is this one claim?** If not, the write is rejected (exit 3) and the split is printed as ready
+    to run `mem remember` lines. A fact with its cause, consequence or condition counts as one
+    claim; evidence and rationale go in `--body`. When unsure, it's single.
+  - **How is it held?** The judge fills every aspect the author left out. Author values always win;
+    `tagged_by` records `author`, `judge:<model>` or `author+judge:<model>`. A snapshot with no
+    date gets today's.
+
+  An unreachable judge never blocks a write: the belief is stored with a note.
+  `MEM_REMEMBER_PREJUDGE=false` turns it off.
+- **Onboarding** writes `grounding: mined, generality: repo, audience: team`.
+- **Recall and expand** show aspect tags. Recall shows only the ones that change how to read a hit
+  (non-finding kinds, shaky grounding, must/should, time bounds, context, ruled out, non-team
+  audience); expand shows all of them.
+
+Measured on the prejudge: Sonnet and Haiku both take about 5 s per write through `claude -p`, but
+Haiku over-split a fact-with-consequence and mis-tagged context and negatives, so Sonnet is the
+default. Replaying 12 real memories (6 the experiment had flagged as bundles, 6 not), Sonnet
+accepted all 6 singles and rejected 3 of the 6 flagged bundles. It errs toward accepting, which is
+the right direction for a gate.
+
+Still to do on the write path: back-fill aspects for the existing untagged beliefs. Files are
+immutable, so this belongs in a derived sidecar (`.aspects.json`, regenerable like the embedding
+cache) written by the worker, with frontmatter aspects always winning.
 
 ## Open questions
 
