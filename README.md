@@ -23,8 +23,9 @@ by later beliefs. Recall surfaces only the **frontier** — what's still standin
   reified as its own belief, so the *relation* can be argued and defeated without touching
   either endpoint.
 - **Scopes from git.** Beliefs are tagged `global`, `repo:<id>`, or `repo:<id>@<branch>` —
-  derived from where you run `mem`. Branch beliefs stay branch-local until `mem promote`
-  lifts them into repo canon after merge.
+  derived from where you run `mem`. `<id>` is the main checkout's name, so every worktree of a
+  repo shares it, and the default branch is whatever `origin/HEAD` points at. Branch beliefs
+  stay branch-local until `mem promote` lifts them into repo canon after merge.
 - **Surfacing ≠ truth.** Duplicates fold behind one representative (`same-as`), corroborated
   beliefs get a capped boost (entrenchment, not self-rated confidence), and contested ones
   are flagged with what contests them. None of this touches the frontier.
@@ -44,7 +45,8 @@ mem forget <slug|id> [--reason R]     # retract (file kept; recall drops it)
 mem consolidate | reduce | dream      # background passes: link, dedup, bridge
 mem onboard [<repo>]                  # harvest git history into draft beliefs
 mem promote [<branch>]                # lift merged-branch beliefs into repo canon
-mem scope
+mem scope                             # the scopes active here
+mem scope adopt [<old-id>...]         # re-home beliefs filed under old per-worktree ids
 ```
 
 Every command answers `--help`, and unknown flags are errors. To store a claim that starts

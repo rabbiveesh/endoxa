@@ -475,12 +475,77 @@ fn harvest_docs(repo: &Path) -> Vec<Lead> {
     leads
 }
 
+// --- repo identity (the `repo:<id>` in a scope) ----------------------------------------------
+
+/// The stable id of the repository `dir` is in: the name of its MAIN checkout.
+///
+/// Every linked worktree of a repo shares one git common dir (`<main>/.git`), so they all get the
+/// main checkout's name. Using the worktree's own folder name (`--show-toplevel`) instead gave each
+/// worktree its own repo id, which stranded its beliefs where the main checkout never recalls them.
+/// A bare repo's common dir is the repo itself (`name.git` → `name`); a submodule's lives under
+/// `.git/modules/<name>` → `<name>`.
+pub fn repo_id(dir: &Path) -> Option<String> {
+    let common = git(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    repo_id_from_common_dir(common.trim())
+}
+
+fn repo_id_from_common_dir(common: &str) -> Option<String> {
+    let common = common.trim_end_matches('/');
+    let named = match common.strip_suffix("/.git") {
+        Some(main_checkout) => main_checkout,
+        None => common,
+    };
+    let base = named.rsplit('/').next()?;
+    let base = base.strip_suffix(".git").unwrap_or(base);
+    if base.is_empty() { None } else { Some(base.to_string()) }
+}
+
+/// The branch that IS repo canon here: what `origin/HEAD` points at (so a repo whose default is
+/// `dev` or `trunk` works), else `init.defaultBranch` when a local branch by that name exists,
+/// else `None` and the caller falls back to main/master.
+pub fn default_branch(dir: &Path) -> Option<String> {
+    if let Some(r) = git(dir, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]) {
+        if let Some(b) = r.trim().strip_prefix("origin/") {
+            return Some(b.to_string());
+        }
+    }
+    let init = git(dir, &["config", "--get", "init.defaultBranch"])?;
+    let init = init.trim();
+    git(dir, &["rev-parse", "--quiet", "--verify", &format!("refs/heads/{init}")])?;
+    Some(init.to_string())
+}
+
+/// Every branch name this repo knows: local heads and remote-tracking branches (remote prefix
+/// stripped). Used to recognise which repo an orphaned scope's branches belong to.
+pub fn branch_names(dir: &Path) -> std::collections::HashSet<String> {
+    let out = git(dir, &["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"]).unwrap_or_default();
+    out.lines()
+        .filter_map(|r| {
+            if let Some(b) = r.strip_prefix("refs/heads/") {
+                Some(b.to_string())
+            } else {
+                // refs/remotes/<remote>/<branch>; skip the symbolic <remote>/HEAD
+                let rest = r.strip_prefix("refs/remotes/")?;
+                let (_, b) = rest.split_once('/')?;
+                (b != "HEAD").then(|| b.to_string())
+            }
+        })
+        .collect()
+}
+
+/// Folder names of this repo's linked worktrees (the ids the old scheme gave them).
+pub fn worktree_names(dir: &Path) -> Vec<String> {
+    let out = git(dir, &["worktree", "list", "--porcelain"]).unwrap_or_default();
+    out.lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .filter_map(|p| p.trim_end_matches('/').rsplit('/').next().map(str::to_string))
+        .collect()
+}
+
 // --- the harvest ----------------------------------------------------------------------------
 
 pub fn harvest(repo: &Path, now_epoch: i64) -> Result<Harvest, String> {
-    let repo_id = git(repo, &["rev-parse", "--show-toplevel"])
-        .map(|r| r.trim().rsplit('/').next().unwrap_or("repo").to_string())
-        .ok_or_else(|| format!("not a git repo: {}", repo.display()))?;
+    let repo_id = repo_id(repo).ok_or_else(|| format!("not a git repo: {}", repo.display()))?;
     let commits = log_all(repo);
     let by_sha: HashMap<&str, &Commit> = commits.iter().map(|c| (c.sha.as_str(), c)).collect();
 
@@ -1042,5 +1107,22 @@ mod tests {
     fn iso_date_civil_conversion() {
         assert_eq!(iso_date(0), "1970-01-01");
         assert_eq!(iso_date(1_700_000_000), "2023-11-14");
+    }
+}
+
+#[cfg(test)]
+mod repo_identity_tests {
+    use super::repo_id_from_common_dir as id;
+
+    #[test]
+    fn worktrees_share_the_main_checkouts_name() {
+        assert_eq!(id("/home/v/swimply/Swimply_Admin/.git").as_deref(), Some("Swimply_Admin"));
+        assert_eq!(id("/home/v/swimply/Swimply_Admin/.git/").as_deref(), Some("Swimply_Admin"));
+    }
+
+    #[test]
+    fn bare_and_submodule_layouts() {
+        assert_eq!(id("/srv/git/endoxa.git").as_deref(), Some("endoxa"));
+        assert_eq!(id("/home/v/super/.git/modules/vendored").as_deref(), Some("vendored"));
     }
 }

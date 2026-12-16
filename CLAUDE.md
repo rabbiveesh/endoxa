@@ -36,7 +36,8 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   - `src/bin/recall.rs` — recall harness.
 - **`crates/memory-cli`** (`mem`) — the user surface. Subcommands: `remember`, `recall`, `expand`,
   `ask` (the one LLM-on-read path), `forget` (reified `retracts` edge, non-destructive), `promote`
-  (lift a branch's beliefs into repo canon), `consolidate` (LLM judge draws edges; detached by
+  (lift a branch's beliefs into repo canon), `scope [adopt]` (repo id = main checkout name via the git
+  common dir; `adopt` maps old per-worktree ids through `scope-aliases.json` in the store), `consolidate` (LLM judge draws edges; detached by
   default, `--fg` = inline), **`sweep`** (V8 staleness sweep: double-verified auto-supersession over
   unlinked near-duplicate pairs; verdict ledger makes vetoes durable), `reduce`
   (duplicate `same-as` fold), `dream` (REM/novelty bridge pass), `review` (frontier-adjudication queue

@@ -172,8 +172,24 @@ pub enum Cmd {
         #[arg(long)]
         cli: bool,
     },
-    /// Show the active scopes here
-    Scope,
+    /// Show the active scopes here (`adopt` re-homes beliefs filed under a worktree's name)
+    Scope {
+        #[command(subcommand)]
+        action: Option<ScopeCmd>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ScopeCmd {
+    /// Re-home beliefs filed under this repo's worktree names (or the given old repo ids) into
+    /// this repo, and fold `@<default-branch>` scopes into repo canon. Belief files are untouched;
+    /// the mapping goes to scope-aliases.json in the store.
+    Adopt {
+        /// Old repo ids to adopt explicitly (default: auto-detect worktrees and matching branches)
+        ids: Vec<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]

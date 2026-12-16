@@ -104,7 +104,8 @@ fn main() {
         Cmd::Relive { time, all } => cmd_relive(time, all),
         Cmd::Worker { now } => worker::cmd_worker(now),
         Cmd::InternalWorker { limit, cli } => worker::run_worker(limit, cli),
-        Cmd::Scope => println!("active scopes: {}", active_scopes().join(", ")),
+        Cmd::Scope { action: None } => println!("active scopes: {}", active_scopes().join(", ")),
+        Cmd::Scope { action: Some(cli::ScopeCmd::Adopt { ids, dry_run }) } => cmd_scope_adopt(ids, dry_run),
     }
 }
 
@@ -923,6 +924,135 @@ fn cmd_promote(branch_arg: Option<String>, dry_run: bool) {
     worker::note_writes_and_kick(&dir, promoted_content);
 }
 
+/// `mem scope adopt [<old-id>...] [--dry-run]` — re-home beliefs stranded under an old repo id.
+///
+/// Before repo ids were derived from the git common dir, each worktree got its OWN id (its folder
+/// name), so beliefs written there sit in `repo:<worktree>[@branch]`, a scope the main checkout
+/// never recalls and `mem promote` can't reach. Adopt maps such ids onto this repo via aliases:
+///  - auto (no ids): store ids that are a current worktree's folder name, or whose branches exist
+///    as refs here (common default names like main/dev don't count as evidence);
+///  - explicit ids are adopted as given (for worktrees that are long gone).
+/// It also folds `repo:<id>@<default-branch>` into `repo:<id>`, for beliefs written on a default
+/// branch that isn't main/master before that was recognised. Non-destructive and re-runnable.
+fn cmd_scope_adopt(ids: Vec<String>, dry_run: bool) {
+    let here = std::path::Path::new(".");
+    let Some(id) = repo_id() else {
+        eprintln!("not in a git repo — run `mem scope adopt` inside the repo that should own the beliefs");
+        std::process::exit(2);
+    };
+    let canon = format!("repo:{id}");
+    let dir = store_dir();
+    let g = match Graph::load_dir(&dir) {
+        Ok(g) => g,
+        Err(_) => { println!("No memories yet."); return; }
+    };
+    let mut aliases = load_scope_aliases(&dir);
+
+    // raw stored repo id → (belief count, branch names)
+    let mut by_id: std::collections::BTreeMap<String, (usize, std::collections::BTreeSet<String>)> =
+        Default::default();
+    for b in g.iter() {
+        let Some(rest) = b.scope.strip_prefix("repo:") else { continue };
+        let (rid, branch) = match rest.split_once('@') {
+            Some((r, br)) => (r, Some(br)),
+            None => (rest, None),
+        };
+        let e = by_id.entry(rid.to_string()).or_default();
+        e.0 += 1;
+        if let Some(br) = branch {
+            e.1.insert(br.to_string());
+        }
+    }
+
+    const NOT_EVIDENCE: &[&str] = &["main", "master", "dev", "develop", "trunk"];
+    let worktrees: std::collections::HashSet<String> =
+        memory_onboard::worktree_names(here).into_iter().collect();
+    let refs = memory_onboard::branch_names(here);
+    let explicit: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+    for want in &explicit {
+        if !by_id.contains_key(*want) {
+            eprintln!("note: no beliefs are filed under repo:{want}");
+        }
+    }
+
+    let mut adopted: Vec<(String, usize, String)> = Vec::new();
+    let mut skipped: Vec<(String, String)> = Vec::new();
+    for (rid, (n, branches)) in &by_id {
+        if *rid == id {
+            continue;
+        }
+        let key = format!("repo:{rid}");
+        let reason = if explicit.contains(rid.as_str()) {
+            Some("named on the command line".to_string())
+        } else if worktrees.contains(rid) {
+            Some("a worktree of this repo".to_string())
+        } else {
+            let hits = branches
+                .iter()
+                .filter(|b| !NOT_EVIDENCE.contains(&b.as_str()) && refs.contains(*b))
+                .count();
+            (hits > 0).then(|| format!("{hits}/{} of its branches exist here", branches.len()))
+        };
+        let Some(reason) = reason else { continue };
+        match aliases.get(&key) {
+            Some(to) if *to == canon => continue, // already adopted
+            Some(to) if !explicit.contains(rid.as_str()) => {
+                skipped.push((rid.clone(), format!("already adopted by {to}; name it explicitly to move it")));
+                continue;
+            }
+            _ => {}
+        }
+        aliases.insert(key, canon.clone());
+        adopted.push((rid.clone(), *n, reason));
+    }
+
+    // Fold `@<default-branch>` into canon once ids are re-homed (covers e.g. `repo:<wt>@dev`).
+    let mut folded = 0usize;
+    if let Some(def) = memory_onboard::default_branch(here) {
+        let at_default = format!("{canon}@{def}");
+        folded = g.iter().filter(|b| normalize_scope(&b.scope, &aliases) == at_default).count();
+        if folded > 0 {
+            aliases.insert(at_default, canon.clone());
+        }
+    }
+
+    for (rid, n, reason) in &adopted {
+        println!("{} repo:{rid} → {canon}  ({n} belief(s); {reason})", if dry_run { "would adopt" } else { "adopted" });
+    }
+    for (rid, why) in &skipped {
+        println!("skipped repo:{rid}: {why}");
+    }
+    if folded > 0 {
+        println!("{} {folded} belief(s) on the default branch into {canon}", if dry_run { "would fold" } else { "folded" });
+    }
+    if adopted.is_empty() && folded == 0 {
+        println!("Nothing to adopt for {canon}. Name a gone worktree's id explicitly: mem scope adopt <old-id>");
+        return;
+    }
+    if dry_run {
+        println!("dry-run: nothing written.");
+        return;
+    }
+    let mut sorted: Vec<(&String, &String)> = aliases.iter().collect();
+    sorted.sort();
+    let map: serde_json::Map<String, serde_json::Value> =
+        sorted.into_iter().map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone()))).collect();
+    let json = serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap();
+    if let Err(e) = std::fs::write(dir.join(SCOPE_ALIASES_FILE), json + "\n") {
+        eprintln!("failed to write {SCOPE_ALIASES_FILE}: {e}");
+        std::process::exit(1);
+    }
+    let branch_scopes: std::collections::BTreeSet<String> = g
+        .iter()
+        .map(|b| normalize_scope(&b.scope, &aliases).into_owned())
+        .filter(|s| s.starts_with(&format!("{canon}@")))
+        .collect();
+    println!(
+        "{} branch scope(s) now belong to {canon}. After a branch merges, lift it with: mem promote <branch>",
+        branch_scopes.len()
+    );
+}
+
 /// Like `belief_md`, but stamps `derived_from: [<origin>]` so a promoted canon belief points back
 /// at its branch original (provenance / reliving). Format otherwise matches `remember`.
 fn promoted_belief_md(id: &str, slug: &str, scope: &str, claim: &str, body: &str, txn: &str, origin: &str) -> String {
@@ -1188,7 +1318,7 @@ fn consolidate_pass(dir: &PathBuf, scopes: &[String], limit: usize) -> Result<(u
     for t in &targets {
         let ctx = LinkCtx { new: t, graph: &sg, vectors: &vectors, hints: &[] };
         let props = orch.run(&ctx, &[Cadence::Nrem, Cadence::Rem]);
-        total += Consolidator::commit(dir, &props, belief_scope(t));
+        total += Consolidator::commit(dir, &props, &belief_scope(t));
     }
     // Reload to count depends_on candidates (the edges just drawn may have created some).
     let n_review = match Graph::load_dir(dir) {
@@ -2211,17 +2341,23 @@ fn git(args: &[&str]) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+/// Stable across worktrees: every worktree of a repo gets the main checkout's name (see
+/// `memory_onboard::repo_id`).
 fn repo_id() -> Option<String> {
-    let root = git(&["rev-parse", "--show-toplevel"])?;
-    Some(root.rsplit('/').next().unwrap_or(&root).to_string())
+    memory_onboard::repo_id(std::path::Path::new("."))
 }
 
 fn current_branch() -> Option<String> {
     git(&["branch", "--show-current"])
 }
 
+/// The branch that is repo canon here: `origin/HEAD`'s target (e.g. `dev`), else main/master.
 fn is_default_branch(b: &str) -> bool {
-    b == "main" || b == "master"
+    static DEFAULT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    match DEFAULT.get_or_init(|| memory_onboard::default_branch(std::path::Path::new("."))) {
+        Some(d) => b == d,
+        None => b == "main" || b == "master",
+    }
 }
 
 /// Scopes visible for recall here: global, + repo canon, + this feature branch (if any).
@@ -2252,12 +2388,49 @@ fn write_scope(global: bool) -> String {
     }
 }
 
-fn belief_scope(b: &Belief) -> &str {
+/// A belief's scope as recall/promote see it: its stored scope, with `scope-aliases.json` applied
+/// (written by `mem scope adopt`). Belief files are never rewritten; aliases re-home old scopes.
+fn belief_scope(b: &Belief) -> std::borrow::Cow<'_, str> {
     if b.scope.is_empty() {
-        "global"
-    } else {
-        &b.scope
+        return "global".into();
     }
+    normalize_scope(&b.scope, scope_aliases())
+}
+
+const SCOPE_ALIASES_FILE: &str = "scope-aliases.json";
+
+/// `{ "repo:<old-id>": "repo:<id>", "repo:<id>@<default-branch>": "repo:<id>" }`. A bare
+/// `repo:<id>` key re-homes that id and all its branches; a key with `@branch` maps one scope.
+fn scope_aliases() -> &'static HashMap<String, String> {
+    static ALIASES: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+    ALIASES.get_or_init(|| load_scope_aliases(&store_dir()))
+}
+
+fn load_scope_aliases(dir: &std::path::Path) -> HashMap<String, String> {
+    std::fs::read_to_string(dir.join(SCOPE_ALIASES_FILE))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn normalize_scope<'a>(raw: &'a str, aliases: &HashMap<String, String>) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    if aliases.is_empty() || !raw.starts_with("repo:") {
+        return Cow::Borrowed(raw);
+    }
+    let (repo, branch) = match raw.split_once('@') {
+        Some((r, b)) => (r, Some(b)),
+        None => (raw, None),
+    };
+    let mut out: Cow<'a, str> = match (aliases.get(repo), branch) {
+        (Some(to), Some(b)) => Cow::Owned(format!("{to}@{b}")),
+        (Some(to), None) => Cow::Owned(to.clone()),
+        (None, _) => Cow::Borrowed(raw),
+    };
+    if let Some(to) = aliases.get(out.as_ref()) {
+        out = Cow::Owned(to.clone());
+    }
+    out
 }
 
 /// Clone the in-scope beliefs (content + edge-beliefs) into a sub-graph, so frontier
@@ -2265,7 +2438,7 @@ fn belief_scope(b: &Belief) -> &str {
 fn scoped_graph(g: &Graph, scopes: &[String]) -> Graph {
     let sub: Vec<Belief> = g
         .iter()
-        .filter(|b| scopes.iter().any(|s| s == belief_scope(b)))
+        .filter(|b| { let sc = belief_scope(b); scopes.iter().any(|s| *s == sc) })
         .cloned()
         .collect();
     Graph::from_beliefs(sub)
@@ -2334,6 +2507,23 @@ fn belief_md(id: &str, slug: &str, scope: &str, claim: &str, refs: &[String], bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scope_aliases_rehome_ids_and_fold_default_branch() {
+        let a: HashMap<String, String> = [
+            ("repo:wt-1", "repo:app"),
+            ("repo:app@dev", "repo:app"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(normalize_scope("repo:wt-1", &a), "repo:app");
+        assert_eq!(normalize_scope("repo:wt-1@feat/x", &a), "repo:app@feat/x");
+        assert_eq!(normalize_scope("repo:wt-1@dev", &a), "repo:app");
+        assert_eq!(normalize_scope("repo:app@dev", &a), "repo:app");
+        assert_eq!(normalize_scope("repo:other@feat/x", &a), "repo:other@feat/x");
+        assert_eq!(normalize_scope("global", &a), "global");
+    }
 
     fn rel(kind: &str, s: &str, o: &str) -> Relation {
         Relation { kind: EdgeKind::parse(kind), subject: s.into(), object: o.into() }
