@@ -482,8 +482,8 @@ pub fn handle(ev: &Value) -> Option<String> {
     if event == "SessionStart" {
         export_session(&session_id);
     }
-    // Only log hook calls that did something, plus session starts (the denominator).
-    if fired.is_empty() && event != "SessionStart" {
+    // Log hook calls that did or considered something, plus session starts (the denominator).
+    if fired.is_empty() && !noted && event != "SessionStart" {
         aev.discard();
     } else {
         aev.finish();
