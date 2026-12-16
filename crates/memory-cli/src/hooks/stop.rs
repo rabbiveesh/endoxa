@@ -2,7 +2,7 @@
 //! asking Claude to remember it. Off by default (`hooks.stop`) until calibrated with
 //! `mem hook replay` on real transcripts.
 //!
-//! Signals, in the order they're tried (at most one nudge per Stop, each signal once per session,
+//! Signals, in the order they're tried (discovery moved up in round 2) (at most one nudge per Stop, each signal once per session,
 //! all of them under the session cap):
 //!
 //! 1. `lead-hanging`: a lead's completion was held for its outcome and it was never resolved.
@@ -30,11 +30,23 @@ pub const DISCOVERY: &[&str] = &[
     "that explains", "which explains", "the reason is", "the reason was",
 ];
 
-/// A last message that's a wait or a progress note, or a guess: nothing was settled.
-pub const UNSETTLED: &[&str] = &[
+/// A last message that's a wait or a progress note: the turn ended mid-flight, nothing settled.
+pub const WAITING: &[&str] = &[
     "waiting for", "waiting on", "ci is running", "ci running", "check back", "report back", "once it finishes",
-    "still running", "in progress", "best guess", "my guess", "not sure", "might be", "may be the", "probably",
+    "still running",
 ];
+
+/// Hedges that undo a discovery phrase, checked only in the sentence that has it (round 2: a stray
+/// "probably" elsewhere in a long reply dropped 7 real findings).
+pub const HEDGES: &[&str] = &["best guess", "my guess", "not sure", "may be the", "i think", "maybe", "i suspect"];
+
+/// The discovery phrase in `msg` (lowercase), if the sentence it's in isn't hedged.
+pub fn discovery_in(msg: &str) -> Option<&'static str> {
+    msg.split(['.', '!', '?', '\n']).find_map(|sentence| {
+        let phrase = DISCOVERY.iter().find(|p| sentence.contains(*p))?;
+        (!HEDGES.iter().any(|h| sentence.contains(h))).then_some(*phrase)
+    })
+}
 
 /// The signal that fired and the nudge text, if any. Spends the nudge.
 pub fn evaluate(ev: &Value, sess: &mut Session, cfg: &HookSettings) -> Option<(&'static str, String)> {
@@ -57,6 +69,23 @@ pub fn evaluate(ev: &Value, sess: &mut Session, cfg: &HookSettings) -> Option<(&
         }
     }
 
+    // Discovery first: round 2 found fail-pass and denial-workaround spending the cap before it.
+    let last = s(ev, "last_assistant_message").to_lowercase();
+    let waiting = WAITING.iter().any(|w| last.contains(w));
+    if !wrote_this_turn && !waiting {
+        if let Some(phrase) = discovery_in(&last) {
+            if sess.try_nudge("discovery", cfg.cap) {
+                return Some((
+                    "discovery",
+                    format!(
+                        "endoxa: this turn looks like it settled something (\"{phrase}\"). If it's worth keeping, \
+                         `mem remember` it as one claim; if not, carry on."
+                    ),
+                ));
+            }
+        }
+    }
+
     if let Some(f) = sess.failures.iter().rev().find(|f| f.passed && f.passed_at > sess.last_mem_write).cloned() {
         if sess.try_nudge("fail-pass", cfg.cap) {
             return Some((
@@ -71,7 +100,7 @@ pub fn evaluate(ev: &Value, sess: &mut Session, cfg: &HookSettings) -> Option<(&
         }
     }
 
-    if let Some(d) = sess.denials.iter().rev().find(|d| sess.tool_calls > d.at_call && d.at_call >= sess.last_mem_write).cloned() {
+    if let Some(d) = sess.denials.iter().rev().find(|d| !waiting && d.at_call >= sess.last_stop && sess.tool_calls > d.at_call && d.at_call >= sess.last_mem_write).cloned() {
         if sess.try_nudge("denial-workaround", cfg.cap) {
             return Some((
                 "denial-workaround",
@@ -84,20 +113,6 @@ pub fn evaluate(ev: &Value, sess: &mut Session, cfg: &HookSettings) -> Option<(&
         }
     }
 
-    let last = s(ev, "last_assistant_message").to_lowercase();
-    if !wrote_this_turn && !UNSETTLED.iter().any(|u| last.contains(u)) {
-        if let Some(phrase) = DISCOVERY.iter().find(|p| last.contains(*p)) {
-            if sess.try_nudge("discovery", cfg.cap) {
-                return Some((
-                    "discovery",
-                    format!(
-                        "endoxa: this turn looks like it settled something (\"{phrase}\"). If it's worth keeping, \
-                         `mem remember` it as one claim; if not, carry on."
-                    ),
-                ));
-            }
-        }
-    }
     None
 }
 
@@ -133,7 +148,23 @@ mod tests {
 
         let mut s = Session { id: "nosuch".into(), ..Session::default() };
         assert!(evaluate(&stop("The fix is pushed; CI is running."), &mut s, &cfg).is_none());
-        assert!(evaluate(&stop("Turns out it's probably DNS, my best guess."), &mut s, &cfg).is_none(), "a guess settled nothing");
+        assert!(evaluate(&stop("Turns out it's DNS, my best guess."), &mut s, &cfg).is_none(), "a guess settled nothing");
+        assert_eq!(
+            evaluate(&stop("I was wrong to blame the cache. Next I'll probably tidy the tests."), &mut s, &cfg).unwrap().0,
+            "discovery",
+            "a hedge in another sentence doesn't count"
+        );
+    }
+
+    #[test]
+    fn a_denial_nudges_only_in_its_own_turn() {
+        let cfg = HookSettings::default();
+        let denial = super::super::Denial { what: "kubectl delete pod".into(), at_call: 2, ..Default::default() };
+        let mut s = Session { id: "nosuch".into(), tool_calls: 6, last_stop: 5, denials: vec![denial.clone()], ..Session::default() };
+        assert!(evaluate(&stop("CI is green."), &mut s, &cfg).is_none(), "blocked in an earlier turn");
+        let mut s = Session { id: "nosuch".into(), tool_calls: 4, last_stop: 1, denials: vec![denial], ..Session::default() };
+        assert!(evaluate(&stop("Now waiting for CI."), &mut s, &cfg).is_none(), "a wait note");
+        assert_eq!(evaluate(&stop("Used the read-only role instead."), &mut s, &cfg).unwrap().0, "denial-workaround");
     }
 
     #[test]
@@ -142,7 +173,7 @@ mod tests {
         let mut s = Session { id: "nosuch".into(), ..Session::default() };
         s.failures.push(super::super::Failure { key: "cargo test".into(), first_line: "E0425".into(), passed: true, passed_at: 4, ..Default::default() });
         s.tool_calls = 4;
-        assert_eq!(evaluate(&stop("Done, tests pass. Turns out it was a typo."), &mut s, &cfg).unwrap().0, "fail-pass");
+        assert_eq!(evaluate(&stop("Done, tests pass."), &mut s, &cfg).unwrap().0, "fail-pass");
         assert!(evaluate(&stop("turns out"), &mut s, &cfg).is_none(), "cap of 1 spent");
     }
 }
