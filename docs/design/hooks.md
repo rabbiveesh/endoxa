@@ -31,3 +31,14 @@ counts, nudges spent, and beliefs already shown. It also counts repo pairs seen 
 
 Decided against for now: rules before risky commands (PreToolUse), and re-injecting context after
 compaction.
+
+## Failure recall (`hooks/failure.rs`)
+
+- **PostToolUseFailure.** The query is the command's key (e.g. `cargo test`) plus the first
+  meaningful error line, scrubbed of paths, numbers and words every error shares. Up to two beliefs
+  that clear the bar come back as context: cosine 0.62, or 0.5 word overlap when ollama doesn't
+  answer within 2 s. Warnings, rules and procedures clear a bar 0.04 lower.
+- **PermissionDenied.** Same recall, keyed on what was touched and the classifier's reason. A miss
+  spends one nudge asking Claude to remember the workaround it finds.
+- Every belief is shown at most once per session, and interrupts are ignored. Calibrate the bars
+  and the noise-word list on real failures.
