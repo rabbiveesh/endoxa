@@ -125,6 +125,11 @@ impl Event {
     }
 
     /// Query text, only when the settings allow keeping it.
+    /// A string field already set on this event (e.g. the recall id `note_recall` assigned).
+    pub fn get_str(&self, key: &str) -> Option<String> {
+        self.fields.get(key).and_then(|v| v.as_str()).map(String::from)
+    }
+
     pub fn text(&mut self, key: &str, text: &str) {
         if settings().text {
             self.set(key, text);
@@ -257,13 +262,20 @@ pub fn note_recall(ev: &mut Event, query: &str, hits: &[String]) -> Option<Strin
     let agent = !session.is_empty() || std::env::var("CLAUDECODE").is_ok();
     let ask = agent && !hits.is_empty() && s.every > 0 && (n - 1).is_multiple_of(s.every as u64);
     ev.set("asked", ask);
-    ask.then(|| {
-        format!(
-            "\nrate this recall ({id}), after you've used it:  mem rate {id} 1:used 2:irrelevant … --verdict answered|partial|missed\n  \
-             labels: {}  (`*:label` covers the hits you don't name)",
-            LABELS.join(" · ")
-        )
-    })
+    ask.then(|| rate_prompt(&id))
+}
+
+pub fn rate_prompt(id: &str) -> String {
+    format!(
+        "\nrate this recall ({id}), after you've used it:  mem rate {id} 1:used 2:irrelevant … --verdict answered|partial|missed\n  \
+         labels: {}  (`*:label` covers the hits you don't name)",
+        LABELS.join(" · ")
+    )
+}
+
+/// Rate 1 recall in this many (0 = never); the thin client applies it on its side.
+pub fn rate_every() -> u32 {
+    settings().every
 }
 
 /// An expand of `id`, showing `neighbors`. Ties it to the drill-down it belongs to: straight
@@ -432,6 +444,7 @@ struct Group {
     turns: usize,
     fired: BTreeMap<String, usize>,
     held: usize,
+    viewer: [usize; 6], // page loads, recalls, memories written, of those with an edge, ratings, asks
 }
 
 fn week_of(t: u64) -> String {
@@ -533,6 +546,21 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
         }
         g.last = at;
         let recall = e["recall"].as_str().unwrap_or("").to_string();
+        if e["via"] == "viewer" || e["cmd"] == "view" {
+            match e["cmd"].as_str().unwrap_or("") {
+                "view" => g.viewer[0] += 1,
+                "recall" => g.viewer[1] += 1,
+                "remember" => {
+                    g.viewer[2] += 1;
+                    if e["edge"].is_string() {
+                        g.viewer[3] += 1;
+                    }
+                }
+                "rate" => g.viewer[4] += 1,
+                "ask" => g.viewer[5] += 1,
+                _ => {}
+            }
+        }
         match e["cmd"].as_str().unwrap_or("") {
             "recall" => {
                 g.recalls += 1;
@@ -656,6 +684,10 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 if fired.is_empty() { "none".into() } else { fired.join(", ") },
                 g.held
             );
+        }
+        if g.viewer.iter().any(|n| *n > 0) {
+            let v = g.viewer;
+            println!("  viewer    {} page reads · {} recalls · {} asks · {} memories written ({} with an edge) · {} ratings", v[0], v[1], v[5], v[2], v[3], v[4]);
         }
         println!("  other     ask {} · forget {}\n", g.asks, g.forgets);
     }

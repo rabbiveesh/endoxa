@@ -64,6 +64,18 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   docs). `src/bin/eval-qa.rs` is the **template harness** for any corpus+LLM evaluation.
   `src/bin/eval-worlds.rs` is the **worlds keystone**: deterministic V3-reachability re-proof over
   every worlds.json corpus (CI-able, no LLM), plus `--llm` for the N6 fixture-divergence graduation gate.
+- **`mem serve`** (`src/serve.rs`) — the memory viewer: a dependency-free HTTP API over the store
+  (scoped reads like `recall`, `?aud=` view-as, `reach=all` outside a repo) plus the bundled web UI.
+  Viewer writes go through `remember_core` (prejudge included) as `human:<MEM_AUTHOR|git user.name>`,
+  source `viewer`, optionally with a durable edge to the memory being inspected. Loopback by default;
+  any other host needs `MEM_SERVE_TOKEN`. `remember_core`/`recall_core` in main.rs are the shared
+  cores the CLI and the viewer both call (`ask_core` too). Reads take `?world=`/`?as_of=`. With `MEM_URL`
+  (+ `MEM_TOKEN`) set, `mem` is a thin client of a hosted `mem serve` (`src/client.rs`: remember, recall,
+  expand, ask, rate, world; place in `X-Mem-Context`). See `docs/design/viewer.md`.
+- **`crates/endoxa-ui`** — the viewer's Svelte 5 + Vite SPA in `ui/`, embedded by `build.rs`: it runs
+  `npm run build` when `ui/node_modules` exists (`npm ci` once), else embeds a prebuilt `ui/dist` or
+  a "UI not built" placeholder. Never fetches. `ENDOXA_UI_SKIP_BUILD=1` skips npm; `MEM_UI_DIR=<dist>`
+  serves from disk for UI work (`npm run dev` proxies `/api` to port 7316).
 - **`crates/memory-embed`** — ollama-backed embeddings (shells to `curl`, no HTTP crate) + on-disk
   vector cache + **the pluggable chat-provider seam**. `Ollama::from_env()`, `.embed()`,
   `chat_json(url,model,system,user)`, `load_cache(dir,model)` / `save_cache`. Embed model
@@ -177,6 +189,7 @@ Rules when you change `mem`:
   (verdict: flat files win today; binary vector sidecar first, DuckDB+vss past a few thousand beliefs).
 - `docs/design/open-questions-eval.md` — the empirical settlement of the HOLEs (the experiment map +
   verdicts V1–V6). Read this before re-opening any HOLE.
+- `docs/design/viewer.md` — `mem serve`: the API, human provenance, packaging, auth.
 - `docs/design/aspects.md` — named belief aspects (`memory_core::Aspects`, written by `mem remember` flags +
   the write-time prejudge in `src/prejudge.rs`; `recall.audience` filters reads by security context) — kind, grounding, force, temporality, generality…
   from a judge pass over two live stores, plus the soft-worlds proposal (branch = weight, not wall).
