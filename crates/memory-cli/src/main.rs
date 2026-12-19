@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 mod context;
+mod plan;
 mod prejudge;
 mod promote;
 mod worker;
@@ -133,6 +134,17 @@ fn main() {
         Cmd::Worker { now } => worker::cmd_worker(now),
         Cmd::InternalWorker { limit, cli, promote: false } => worker::run_worker(limit, cli),
         Cmd::InternalWorker { promote: true, .. } => worker::run_promote_only(),
+        Cmd::Plan { action: None } => plan::cmd_list(),
+        Cmd::Plan { action: Some(cli::PlanCmd::Hook) } => plan::cmd_hook(),
+        Cmd::Plan { action: Some(cli::PlanCmd::Resolve { reference, dead_end, confirmed, dropped, body }) } => {
+            let outcome = match (dead_end, confirmed, dropped) {
+                (Some(w), _, _) => plan::Outcome::DeadEnd(w),
+                (_, Some(f), _) => plan::Outcome::Confirmed(f),
+                (_, _, Some(w)) => plan::Outcome::Dropped(w),
+                _ => unreachable!("clap requires one outcome"),
+            };
+            plan::cmd_resolve(reference, outcome, body)
+        }
         Cmd::Scope { action: None } => promote::cmd_scope(),
         Cmd::Scope { action: Some(cli::ScopeCmd::Adopt { ids, dry_run }) } => promote::cmd_scope_adopt(ids, dry_run),
         Cmd::Scope { action: Some(cli::ScopeCmd::Join { product, repo }) } => context::cmd_join(&product, repo, true),

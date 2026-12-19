@@ -1,0 +1,14 @@
+{
+  "name": "endoxa",
+  "owner": {
+    "name": "rabbiveesh"
+  },
+  "description": "endoxa, a belief-based memory for agents: Claude Code integrations",
+  "plugins": [
+    {
+      "name": "endoxa",
+      "source": "./plugins/endoxa",
+      "description": "Claude Code plans \u2192 endoxa leads, and what came of them"
+    }
+  ]
+}

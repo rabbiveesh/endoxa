@@ -40,7 +40,10 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   `docs/design/scopes.md`: a belief has a home `scope` + `also_in` tags — `product:`/`machine:`/`toolchain:`/
   `repo:`/`repo:@branch`/`global` — and shows where ANY tag is active; `remember --scope`, the prejudge
   picks otherwise; other branches are soft (discounted, their defeats shown as `⚑` contests) in reads,
-  strict in edge-writing passes; repo id = main checkout name via the git
+  strict in edge-writing passes; `plan [resolve]` (`src/plan.rs`: open leads from Claude Code plans, fed by
+  the plugin in `plugins/endoxa` via `mem plan hook`; investigative plan items → `lead`/`hypothesis`
+  beliefs, closing one asks once for its outcome, `resolve` supersedes the lead with a dead end/finding/drop;
+  steps stay in `.plan-state.json`); repo id = main checkout name via the git
   common dir; `adopt` maps old per-worktree ids through `scope-aliases.json` in the store; `src/promote.rs`
   also holds the worker's auto-promotion pass: reads in a repo kick `mem __worker --promote` every
   `worker.promote_interval_mins`, merged branches promote, closed/gone ones are mentioned once;

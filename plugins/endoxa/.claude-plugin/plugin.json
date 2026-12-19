@@ -1,0 +1,8 @@
+{
+  "name": "endoxa",
+  "version": "0.1.0",
+  "description": "Feeds Claude Code plans into endoxa: investigative plan items become open leads, and closing one records what came of it (dead end and why, finding, or dropped).",
+  "author": { "name": "rabbiveesh" },
+  "homepage": "https://github.com/rabbiveesh/endoxa",
+  "license": "MIT OR Apache-2.0"
+}

@@ -1,0 +1,20 @@
+{
+  "description": "endoxa plan tracking: leads in, outcomes out (needs `mem` on PATH)",
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "command -v mem >/dev/null 2>&1 && mem plan hook; exit 0", "timeout": 15 }] }
+    ],
+    "TaskCreated": [
+      { "hooks": [{ "type": "command", "command": "command -v mem >/dev/null 2>&1 && mem plan hook; exit 0", "timeout": 15 }] }
+    ],
+    "TaskCompleted": [
+      { "hooks": [{ "type": "command", "command": "command -v mem >/dev/null 2>&1 && mem plan hook; exit 0", "timeout": 15 }] }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "TaskUpdate|TodoWrite|ExitPlanMode",
+        "hooks": [{ "type": "command", "command": "command -v mem >/dev/null 2>&1 && mem plan hook; exit 0", "timeout": 15 }]
+      }
+    ]
+  }
+}
