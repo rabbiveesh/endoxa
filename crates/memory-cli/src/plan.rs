@@ -253,7 +253,7 @@ fn file_lead(dir: &Path, kind: &str, text: &str, description: &str, scope: &str,
         body.push_str("\n\n");
     }
     body.push_str(&format!("(open {kind} from a Claude Code plan, session {short}; close it with `mem plan resolve {slug} --dead-end|--confirmed|--dropped \"…\"`)"));
-    let md = belief_md(&id, &slug, scope, &claim, &[], &body, &txn, &a);
+    let md = belief_md(&id, &slug, scope, &claim, &[], &body, &txn, &a, &crate::Author::cli());
     if std::fs::write(dir.join(format!("{id}.md")), md).is_ok() {
         crate::worker::note_writes_and_kick(dir, 1);
     }

@@ -180,15 +180,126 @@ fn cmd_remember(
         eprintln!("remember needs a claim");
         std::process::exit(2);
     }
-    let mut aspects = match author_aspects(&flags) {
+    let aspects = match author_aspects(&flags) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(2);
         }
     };
-
     let mut ev = analytics::Event::start("remember");
+    let req = RememberReq {
+        claim,
+        supersedes,
+        global,
+        scope_flags,
+        refs,
+        body,
+        aspects,
+        no_prejudge,
+        keep_bundle: false,
+        author: Author::cli(),
+        link: None,
+    };
+    match remember_core(req, &mut ev) {
+        Ok(out) => {
+            if let Some(n) = &out.note {
+                eprintln!("{n}");
+            }
+            let note = if out.linked > 0 { format!(" — Linker drew {} edge(s)", out.linked) } else { String::new() };
+            let shown = aspect_tags(&out.aspects, true);
+            println!(
+                "remembered {} [{}] in scope={}{note}{}",
+                out.id,
+                out.slug,
+                out.tags.join("+"),
+                if shown.is_empty() { String::new() } else { format!("  {shown}") }
+            );
+        }
+        Err(RememberErr::Usage(e)) => {
+            eprintln!("{e}");
+            ev.discard();
+            std::process::exit(2);
+        }
+        Err(RememberErr::Bundle { claims, reason }) => {
+            eprintln!("not stored: this packs {} separate claims. {reason}", claims.len().max(2));
+            eprintln!("Store each one on its own (evidence and rationale go in --body):");
+            for c in &claims {
+                eprintln!("  mem remember {}", shell_quote(c));
+            }
+            ev.finish(); // exit skips drops
+            std::process::exit(3);
+        }
+        Err(RememberErr::Io(e)) => {
+            eprintln!("failed to write: {e}");
+            ev.finish();
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Who wrote a belief, and through what. The CLI writes as `agent/cli`; the viewer (`mem serve`)
+/// writes as a human, with the view it came from as the source.
+#[derive(Debug, Clone)]
+pub(crate) struct Author {
+    /// agent | human
+    pub kind: String,
+    pub id: String,
+    /// The source kind in provenance: cli | viewer
+    pub source: String,
+    /// The session field in provenance (for the viewer: which view, e.g. `graph`).
+    pub session: String,
+}
+
+impl Author {
+    pub(crate) fn cli() -> Author {
+        Author { kind: "agent".into(), id: "cli".into(), source: "cli".into(), session: "mem".into() }
+    }
+}
+
+pub(crate) struct RememberReq {
+    pub claim: String,
+    pub supersedes: Option<String>,
+    pub global: bool,
+    pub scope_flags: Vec<String>,
+    pub refs: Vec<String>,
+    pub body: String,
+    pub aspects: Aspects,
+    pub no_prejudge: bool,
+    /// Store it even if the prejudge calls it a bundle (a human overruling the one-claim check).
+    pub keep_bundle: bool,
+    pub author: Author,
+    /// A durable edge from the new belief to an existing one, authored by `author`.
+    pub link: Option<(EdgeKind, String)>,
+}
+
+#[derive(Debug)]
+pub(crate) enum RememberErr {
+    Usage(String),
+    Bundle { claims: Vec<String>, reason: String },
+    Io(String),
+}
+
+#[derive(Debug)]
+pub(crate) struct RememberOut {
+    pub id: String,
+    pub slug: String,
+    pub tags: Vec<String>,
+    pub linked: usize,
+    pub aspects: Aspects,
+    /// accepted | kept | unavailable | off
+    pub prejudge: &'static str,
+    pub note: Option<String>,
+}
+
+/// The write path shared by `mem remember` and the viewer: scope resolution, the prejudge,
+/// the belief file, the Linker, an optional author edge, and the background kick.
+pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Result<RememberOut, RememberErr> {
+    let RememberReq { claim, supersedes, global, scope_flags, refs, body, mut aspects, no_prejudge, keep_bundle, author, link } = req;
+    let claim = claim.trim().to_string();
+    if claim.is_empty() {
+        return Err(RememberErr::Usage("remember needs a claim".into()));
+    }
     let dir = store_dir();
     // WHERE IT HOLDS: the author's --scope/--global tags, else the prejudge's pick, else here.
     let ctx = context::Context::detect();
@@ -199,47 +310,58 @@ fn cmd_remember(
     for raw in &scope_flags {
         match ctx.resolve(raw) {
             Ok(t) => tags.push(t),
-            Err(e) => {
-                eprintln!("--scope {raw}: {e}");
-                std::process::exit(2);
-            }
+            Err(e) => return Err(RememberErr::Usage(format!("--scope {raw}: {e}"))),
         }
     }
+    // The edge target must exist before anything is written.
+    let link = match link {
+        Some((kind, r)) => {
+            if matches!(kind, EdgeKind::DerivedFrom) {
+                return Err(RememberErr::Usage("derived_from is inline self-provenance — not authorable as an edge".into()));
+            }
+            let g = Graph::load_dir(&dir).map_err(|e| RememberErr::Io(e.to_string()))?;
+            match g.resolve_ref(&r) {
+                Some(id) => Some((kind, id)),
+                None => return Err(RememberErr::Usage(format!("no belief '{r}' to link to"))),
+            }
+        }
+        None => None,
+    };
     let author_scoped = !tags.is_empty();
     let here = ctx.write_home();
     ev.set("supersedes", supersedes.is_some());
+    ev.set("author", author.kind.clone());
+    ev.set("source", author.source.clone());
 
     // PREJUDGE: one claim per belief, aspects filled before the belief exists (cheap to get right
     // now, append-only forever after). A bundle is rejected with the split ready to run; an
     // unreachable judge never blocks a write.
     let settings = load_settings().remember;
+    let mut prejudge_state = "off";
+    let mut note = None;
     if settings.prejudge && !no_prejudge {
         let model = std::env::var("PREJUDGE_MODEL").unwrap_or(settings.prejudge_model);
         let choices = if author_scoped { Vec::new() } else { ctx.choices() };
-        match prejudge::judge(&model, claim.trim(), &body, &here, &aspects, &choices) {
-            Ok(v) if !v.single_claim => {
-                eprintln!("not stored: this packs {} separate claims. {}", v.claims.len().max(2), v.reason);
-                eprintln!("Store each one on its own (evidence and rationale go in --body):");
-                for c in &v.claims {
-                    eprintln!("  mem remember {}", shell_quote(c));
-                }
+        match prejudge::judge(&model, &claim, &body, &here, &aspects, &choices) {
+            Ok(v) if !v.single_claim && !keep_bundle => {
                 ev.set("prejudge", "rejected");
                 ev.set("claims", v.claims.len());
-                ev.finish(); // exit skips drops
-                std::process::exit(3);
+                return Err(RememberErr::Bundle { claims: v.claims, reason: v.reason });
             }
             Ok(v) => {
                 if !author_scoped {
                     tags = v.scopes.iter().map(|t| if t == "repo" { here.clone() } else { t.clone() }).collect();
                 }
-                ev.set("prejudge", "accepted");
+                prejudge_state = if v.single_claim { "accepted" } else { "kept" };
+                ev.set("prejudge", prejudge_state);
                 let by_author = !aspects.is_empty();
                 aspects.fill_from(&v.aspects);
                 aspects.tagged_by = Some(if by_author { format!("author+judge:{model}") } else { format!("judge:{model}") });
             }
             Err(e) => {
+                prejudge_state = "unavailable";
                 ev.set("prejudge", "unavailable");
-                eprintln!("note: prejudge unavailable ({}); stored without the one-claim check", truncate(&e, 120));
+                note = Some(format!("note: prejudge unavailable ({}); stored without the one-claim check", truncate(&e, 120)));
             }
         }
     }
@@ -258,35 +380,42 @@ fn cmd_remember(
     if aspects.temporality.as_deref() == Some("snapshot") && aspects.as_of.is_none() {
         aspects.as_of = Some(txn[..10].to_string()); // a snapshot is "as of now" unless told otherwise
     }
-    let id = content_id(&format!("{}|{txn}", claim.trim()));
-    let slug = slugify(claim.trim());
-    let mut md = belief_md(&id, &slug, &scope, claim.trim(), &refs, &body, &txn, &aspects);
+    let id = content_id(&format!("{claim}|{txn}"));
+    let slug = slugify(&claim);
+    let mut md = belief_md(&id, &slug, &scope, &claim, &refs, &body, &txn, &aspects, &author);
     if !also_in.is_empty() {
         md = md.replacen(&format!("scope: {scope}\n"), &format!("scope: {scope}\nalso_in: [{}]\n", also_in.join(", ")), 1);
     }
-    if let Err(e) = std::fs::write(dir.join(format!("{id}.md")), md) {
-        eprintln!("failed to write: {e}");
-        std::process::exit(1);
-    }
+    std::fs::write(dir.join(format!("{id}.md")), md).map_err(|e| RememberErr::Io(e.to_string()))?;
 
     let hints: Vec<Hint> = supersedes
         .iter()
         .map(|r| Hint { kind: EdgeKind::Supersedes, target_ref: r.clone() })
         .collect();
-    let linked = consolidate(&dir, &id, &scope, &hints);
+    let mut linked = consolidate(&dir, &id, &scope, &hints);
+    if let Some((kind, object)) = link {
+        ev.set("edge", kind.as_str().to_string());
+        let p = LinkProposal {
+            kind,
+            subject: id.clone(),
+            object,
+            confidence: Confidence::Strong,
+            rationale: format!("authored with the belief by {}:{}", author.kind, author.id),
+            linker: format!("{}:{}", author.kind, author.id), // durable: not a regenerable machine edge
+        };
+        linked += Consolidator::commit(&dir, std::slice::from_ref(&p), &scope);
+    }
     ev.set("id", id.clone());
     ev.set("linked", linked);
     if let Some(k) = &aspects.kind {
         ev.set("kind", k.clone());
     }
-    let note = if linked > 0 { format!(" — Linker drew {linked} edge(s)") } else { String::new() };
-    let shown = aspect_tags(&aspects, true);
     ev.set("scope", tags.join("+"));
-    println!("remembered {id} [{slug}] in scope={}{note}{}", tags.join("+"), if shown.is_empty() { String::new() } else { format!("  {shown}") });
     // Lazy background work: writes are the intent signal. Count this one; if the sleep-stage
     // threshold trips, kick a detached `mem __worker` (never blocks or breaks the foreground).
     worker::note_writes_and_kick(&dir, 1);
     worker::maybe_kick_promote(&dir);
+    Ok(RememberOut { id, slug, tags, linked, aspects, prejudge: prejudge_state, note })
 }
 
 fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
@@ -304,89 +433,35 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     worker::surface_last_run(&dir); // one-line "what the background did", at most once per run
     worker::maybe_kick_promote(&dir); // merged branches → canon, in the background
     let scopes = active_scopes();
-    let g = match Graph::load_dir(&dir) {
-        Ok(g) => g,
-        Err(_) => { println!("No memories yet. Add one:  mem remember \"<a thing you learned>\""); return; }
-    };
-    // scope-filter BEFORE resolving the frontier (gives branch divergence for free); other
-    // branches come along softly, their defeats held back as contests
-    let context::View { graph: sg, off_branch, contests } = scoped_view(&g, &scopes, context::Reach::Soft);
-    if sg.is_empty() {
-        println!(
-            "Nothing in scope ({}). Add one:  mem remember \"<claim>\"   (or onboard a repo:  mem onboard <repo>)",
-            scopes.join(", ")
-        );
-        return;
-    }
-    let defeated = sg.defeated();
-    let current = sg.current_content(&defeated);
-
-    let dropped = sg.content().filter(|b| defeated.contains(&b.id)).count();
-    let (mut hits, mode) = match rank(&dir, &current, &query) {
-        Ok(r) => (r, format!("semantic; scopes: {}", scopes.join("+"))),
-        Err(reason) => (lexical(&current, &query), format!("lexical fallback ({reason})")),
-    };
-    ev.set("mode", if mode.starts_with("lexical") { "lexical" } else { "semantic" });
+    let RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped } =
+        match recall_core(&dir, scopes.clone(), &query, limit, None) {
+            Ok(r) => r,
+            Err(RecallMiss::NoStore) => {
+                println!("No memories yet. Add one:  mem remember \"<a thing you learned>\"");
+                return;
+            }
+            Err(RecallMiss::NoScope) => {
+                println!(
+                    "Nothing in scope ({}). Add one:  mem remember \"<claim>\"   (or onboard a repo:  mem onboard <repo>)",
+                    scopes.join(", ")
+                );
+                return;
+            }
+            Err(RecallMiss::NoHits { dropped, lexical }) => {
+                ev.set("mode", if lexical { "lexical" } else { "semantic" });
+                ev.set("dropped", dropped);
+                if dropped > 0 {
+                    println!("Nothing CURRENT for \"{query}\" — but {dropped} matching belief(s) here were superseded/retracted (the answer changed over time).");
+                } else {
+                    println!("Nothing recalled for \"{query}\". Try fewer/broader words, or add it:  mem remember \"<claim>\"");
+                }
+                return;
+            }
+        };
+    ev.set("mode", if lexical { "lexical" } else { "semantic" });
     ev.set("dropped", dropped);
-    if hits.is_empty() {
-        if dropped > 0 {
-            println!("Nothing CURRENT for \"{query}\" — but {dropped} matching belief(s) here were superseded/retracted (the answer changed over time).");
-        } else {
-            println!("Nothing recalled for \"{query}\". Try fewer/broader words, or add it:  mem remember \"<claim>\"");
-        }
-        return;
-    }
-    // Current-edge index (drives the affordances below).
     let adj = sg.adjacency(&defeated);
-    // CONFIDENCE BOOST (surfacing-stage, V1): gently re-rank current hits by their STRUCTURAL
-    // confidence weight — directness × source_weight × corroboration × recency — not corroboration
-    // alone. V1 measured recency + directness as load-bearing (the supports-only boost missed them).
-    // Capped + multiplicative so a higher-confidence belief pulls a near-tie into the top-N but never
-    // leapfrogs a clearly-nearer hit (semantic similarity stays dominant). Re-rank BEFORE truncate.
-    // Lexical fallback (None scores) is left untouched. Truth/frontier are unchanged.
     let conf = StructuralConfidence::build(&sg, &defeated);
-    for (id, _slug, _claim, score) in hits.iter_mut() {
-        if let Some(s) = score {
-            if let Some(b) = sg.by_id(id) {
-                *s *= confidence_boost(conf.weight(b));
-            }
-        }
-    }
-    // BRANCH WEIGHT: a belief from another branch counts by that branch's merge status (open a
-    // little less, closed-unmerged clearly less). It stays visible: a failed spike is worth seeing.
-    let branch_info = if off_branch.is_empty() { HashMap::new() } else { promote::branch_weights(&dir, off_branch.values()) };
-    for (id, _slug, _claim, score) in hits.iter_mut() {
-        if let (Some(s), Some(br)) = (score.as_mut(), off_branch.get(id.as_str())) {
-            *s *= branch_info.get(br).map(|w| w.0).unwrap_or(1.0);
-        }
-    }
-    hits.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
-
-    // DUPLICATE FOLD (surfacing-stage, AFTER ranking, BEFORE truncate). A `same-as` cluster takes
-    // ONE display slot: rewrite each member-hit onto its representative (surface the rep's
-    // slug+claim, keep the BEST score seen for the cluster), then dedup so the cluster occupies a
-    // single row. Frontier/defeated logic is untouched — every member stays current on disk.
-    let (fold, absorbed) = collapse_map(&sg, &defeated);
-    if !fold.is_empty() {
-        let rep_of = |id: &str| -> String { fold.get(id).cloned().unwrap_or_else(|| id.to_string()) };
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut folded: Vec<Hit> = Vec::with_capacity(hits.len());
-        for (id, slug, claim, score) in hits.into_iter() {
-            let rep = rep_of(&id);
-            if !seen.insert(rep.clone()) {
-                continue; // this cluster already has its one slot (best score wins, kept first)
-            }
-            // surface the representative's slug + claim (fall back to the hit if rep not found)
-            let (rslug, rclaim) = sg
-                .by_id(&rep)
-                .map(|b| (b.slug.clone(), b.claim.clone()))
-                .unwrap_or((slug, claim));
-            folded.push((rep, rslug, rclaim, score));
-        }
-        hits = folded;
-    }
-
-    hits.truncate(limit);
     if let Some(Some(top)) = hits.first().map(|h| h.3) {
         ev.set("top", (top * 1000.0).round() / 1000.0);
     }
@@ -514,6 +589,102 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     if let Some(line) = analytics::note_recall(&mut ev, &query, &ids) {
         println!("{line}");
     }
+}
+
+/// What a recall found, before it's printed (CLI) or serialized (viewer).
+pub(crate) struct RecallOut {
+    pub g: Graph,
+    pub sg: Graph,
+    pub defeated: std::collections::HashSet<String>,
+    pub off_branch: HashMap<String, String>,
+    pub contests: HashMap<String, Vec<context::Contest>>,
+    pub branch_info: HashMap<String, (f32, &'static str)>,
+    pub absorbed: HashMap<String, usize>,
+    pub hits: Vec<Hit>,
+    pub mode: String,
+    pub lexical: bool,
+    pub dropped: usize,
+}
+
+pub(crate) enum RecallMiss {
+    NoStore,
+    NoScope,
+    NoHits { dropped: usize, lexical: bool },
+}
+
+/// The ranking half of recall, shared by `mem recall` and the viewer: scope + audience view,
+/// frontier, semantic (or lexical) rank, confidence boost, branch weight, duplicate fold.
+/// `clearance` overrides the configured audience, but only downward.
+pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &str, limit: usize, clearance: Option<u8>) -> Result<RecallOut, RecallMiss> {
+    let g = Graph::load_dir(dir).map_err(|_| RecallMiss::NoStore)?;
+    // scope-filter BEFORE resolving the frontier (gives branch divergence for free); other
+    // branches come along softly, their defeats held back as contests
+    let context::View { graph: sg, off_branch, contests } = scoped_view_at(&g, &scopes, context::Reach::Soft, clearance);
+    if sg.is_empty() {
+        return Err(RecallMiss::NoScope);
+    }
+    let defeated = sg.defeated();
+    let current = sg.current_content(&defeated);
+
+    let dropped = sg.content().filter(|b| defeated.contains(&b.id)).count();
+    let (mut hits, mode) = match rank(&dir.to_path_buf(), &current, query) {
+        Ok(r) => (r, format!("semantic; scopes: {}", scopes.join("+"))),
+        Err(reason) => (lexical(&current, query), format!("lexical fallback ({reason})")),
+    };
+    let lexical = mode.starts_with("lexical");
+    if hits.is_empty() {
+        return Err(RecallMiss::NoHits { dropped, lexical });
+    }
+    // CONFIDENCE BOOST (surfacing-stage, V1): gently re-rank current hits by their STRUCTURAL
+    // confidence weight — directness × source_weight × corroboration × recency — not corroboration
+    // alone. V1 measured recency + directness as load-bearing (the supports-only boost missed them).
+    // Capped + multiplicative so a higher-confidence belief pulls a near-tie into the top-N but never
+    // leapfrogs a clearly-nearer hit (semantic similarity stays dominant). Re-rank BEFORE truncate.
+    // Lexical fallback (None scores) is left untouched. Truth/frontier are unchanged.
+    let conf = StructuralConfidence::build(&sg, &defeated);
+    for (id, _slug, _claim, score) in hits.iter_mut() {
+        if let Some(s) = score {
+            if let Some(b) = sg.by_id(id) {
+                *s *= confidence_boost(conf.weight(b));
+            }
+        }
+    }
+    // BRANCH WEIGHT: a belief from another branch counts by that branch's merge status (open a
+    // little less, closed-unmerged clearly less). It stays visible: a failed spike is worth seeing.
+    let branch_info = if off_branch.is_empty() { HashMap::new() } else { promote::branch_weights(dir, off_branch.values()) };
+    for (id, _slug, _claim, score) in hits.iter_mut() {
+        if let (Some(s), Some(br)) = (score.as_mut(), off_branch.get(id.as_str())) {
+            *s *= branch_info.get(br).map(|w| w.0).unwrap_or(1.0);
+        }
+    }
+    hits.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
+
+    // DUPLICATE FOLD (surfacing-stage, AFTER ranking, BEFORE truncate). A `same-as` cluster takes
+    // ONE display slot: rewrite each member-hit onto its representative (surface the rep's
+    // slug+claim, keep the BEST score seen for the cluster), then dedup so the cluster occupies a
+    // single row. Frontier/defeated logic is untouched — every member stays current on disk.
+    let (fold, absorbed) = collapse_map(&sg, &defeated);
+    if !fold.is_empty() {
+        let rep_of = |id: &str| -> String { fold.get(id).cloned().unwrap_or_else(|| id.to_string()) };
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut folded: Vec<Hit> = Vec::with_capacity(hits.len());
+        for (id, slug, claim, score) in hits.into_iter() {
+            let rep = rep_of(&id);
+            if !seen.insert(rep.clone()) {
+                continue; // this cluster already has its one slot (best score wins, kept first)
+            }
+            // surface the representative's slug + claim (fall back to the hit if rep not found)
+            let (rslug, rclaim) = sg
+                .by_id(&rep)
+                .map(|b| (b.slug.clone(), b.claim.clone()))
+                .unwrap_or((slug, claim));
+            folded.push((rep, rslug, rclaim, score));
+        }
+        hits = folded;
+    }
+
+    hits.truncate(limit);
+    Ok(RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped })
 }
 
 /// `mem expand <slug|id>` — one hop. Shows a belief and its CURRENT linked neighbors, grouped by
@@ -1032,7 +1203,7 @@ fn cmd_forget(reference: String, reason: String) {
 /// Like `belief_md`, but stamps `derived_from: [<origin>]` so a promoted canon belief points back
 /// at its branch original (provenance / reliving). Format otherwise matches `remember`.
 fn promoted_belief_md(id: &str, slug: &str, scope: &str, claim: &str, body: &str, txn: &str, origin: &str, aspects: &Aspects) -> String {
-    let base = belief_md(id, slug, scope, claim, &[], body, txn, aspects);
+    let base = belief_md(id, slug, scope, claim, &[], body, txn, aspects, &Author::cli());
     base.replace("  derived_from: []\n", &format!("  derived_from:\n    - {origin}\n"))
 }
 
@@ -2529,13 +2700,24 @@ fn strict_graph(g: &Graph, scopes: &[String]) -> Graph {
 }
 
 fn scoped_view(g: &Graph, scopes: &[String], reach: context::Reach) -> context::View {
+    scoped_view_at(g, scopes, reach, None)
+}
+
+/// `scoped_view` in a security context: `clearance` (an `Aspects::audience_rank`) can only
+/// lower the configured one, never raise it.
+pub(crate) fn scoped_view_at(g: &Graph, scopes: &[String], reach: context::Reach, clearance: Option<u8>) -> context::View {
     let mut v = context::view(g, scopes, reach);
-    v.graph = audience_filter(v.graph);
+    v.graph = audience_filter(v.graph, clearance);
     v
 }
 
-fn audience_filter(in_scope: Graph) -> Graph {
-    let clearance = Aspects::audience_rank(&load_settings().recall.audience);
+pub(crate) fn configured_clearance() -> u8 {
+    Aspects::audience_rank(&load_settings().recall.audience)
+}
+
+pub(crate) fn audience_filter(in_scope: Graph, clearance: Option<u8>) -> Graph {
+    let configured = configured_clearance();
+    let clearance = clearance.map(|c| c.min(configured)).unwrap_or(configured);
     if clearance >= Aspects::audience_rank("private") {
         return in_scope;
     }
@@ -2587,7 +2769,8 @@ fn slugify(claim: &str) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn belief_md(id: &str, slug: &str, scope: &str, claim: &str, refs: &[String], body: &str, txn: &str, aspects: &Aspects) -> String {
+#[allow(clippy::too_many_arguments)]
+fn belief_md(id: &str, slug: &str, scope: &str, claim: &str, refs: &[String], body: &str, txn: &str, aspects: &Aspects, author: &Author) -> String {
     let one_line = claim.replace('\n', " ");
     let mut fm = String::new();
     fm.push_str("---\n");
@@ -2596,9 +2779,9 @@ fn belief_md(id: &str, slug: &str, scope: &str, claim: &str, refs: &[String], bo
     fm.push_str(&format!("scope: {scope}\n"));
     fm.push_str("claim:\n  kind: text\n  text: >-\n");
     fm.push_str(&format!("    {one_line}\n"));
-    fm.push_str("author:\n  kind: agent\n  id: cli\n");
+    fm.push_str(&format!("author:\n  kind: {}\n  id: {}\n", author.kind, author.id));
     fm.push_str(&format!("provenance:\n  txn_time: {txn}\n  valid_time: null\n"));
-    fm.push_str("  source:\n    kind: cli\n    session: mem\n    turn: 0\n");
+    fm.push_str(&format!("  source:\n    kind: {}\n    session: {}\n    turn: 0\n", author.source, author.session));
     if refs.is_empty() {
         fm.push_str("  refs: []\n");
     } else {
@@ -2611,7 +2794,7 @@ fn belief_md(id: &str, slug: &str, scope: &str, claim: &str, refs: &[String], bo
     fm.push_str("confidence:\n  directness: stated\n  observation_count: 1\n  source_weight: 0.8\n  asserted: null\n");
     fm.push_str(&aspects.to_frontmatter());
     fm.push_str("edges: []\ncoord: null\n---\n\n");
-    fm.push_str(if body.is_empty() { "(remembered via mem CLI)" } else { body });
+    fm.push_str(if !body.is_empty() { body } else if author.source == "viewer" { "(remembered via the mem viewer)" } else { "(remembered via mem CLI)" });
     fm.push('\n');
     fm
 }
