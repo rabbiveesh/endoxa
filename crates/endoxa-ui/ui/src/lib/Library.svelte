@@ -1,0 +1,362 @@
+<script>
+  import { api } from './api.js';
+  import { app, go } from './state.svelte.js';
+  import { tagsOf, when, KINDS, GROUNDINGS } from './tags.js';
+  import Inspector from './Inspector.svelte';
+
+  let rows = $state([]);
+  let hidden = $state(0);
+  let loading = $state(true);
+  let err = $state(null);
+
+  let tab = $state('beliefs'); // beliefs | leads | recent
+  let scope = $state(null);
+  let branch = $state(null);
+  let statuses = $state({ current: true, contested: true, defeated: false });
+  let kind = $state('');
+  let grounding = $state('');
+  let ruledOut = $state('any'); // any | only | hide
+  let text = $state('');
+
+  $effect(() => {
+    const o = { aud: app.aud, reach: app.reach };
+    app.tick;
+    loading = true;
+    api
+      .beliefs(o)
+      .then((d) => {
+        rows = d.beliefs;
+        hidden = d.hidden;
+        err = null;
+      })
+      .catch((e) => (err = e.message))
+      .finally(() => (loading = false));
+  });
+
+  const inScope = (b, tag) => {
+    const all = [b.scope, ...(b.also_in || [])];
+    return all.some((s) => s === tag || (tag.startsWith('repo:') && s.startsWith(tag + '@')));
+  };
+
+  let scopeTags = $derived.by(() => {
+    const seen = new Map();
+    for (const t of app.ctx?.tags || []) seen.set(t.tag, t.source);
+    if (app.reach === 'all') for (const b of rows) for (const s of [b.scope, ...(b.also_in || [])]) if (!seen.has(s) && !s.includes('@')) seen.set(s, 'in store');
+    return [...seen].map(([tag, source]) => ({ tag, source, n: rows.filter((b) => inScope(b, tag)).length }));
+  });
+
+  let branches = $derived.by(() => {
+    const m = new Map();
+    for (const b of rows) if (b.branch) m.set(b.branch.name, { ...b.branch, n: (m.get(b.branch.name)?.n || 0) + 1 });
+    return [...m.values()].sort((a, b) => a.name.localeCompare(b.name));
+  });
+
+  const isLead = (b) => ['lead', 'hypothesis'].includes(b.aspects?.kind);
+  const DAY = 86400000;
+
+  let shown = $derived.by(() => {
+    const t = text.trim().toLowerCase();
+    return rows.filter((b) => {
+      if (tab === 'leads' && !(isLead(b) && b.status !== 'defeated')) return false;
+      if (tab === 'recent' && Date.now() - new Date(b.txn_time) > 14 * DAY) return false;
+      if (tab === 'beliefs' && !statuses[b.status]) return false;
+      if (scope && !inScope(b, scope)) return false;
+      if (branch && b.branch?.name !== branch) return false;
+      if (kind && (b.aspects?.kind || 'finding') !== kind) return false;
+      if (grounding && b.aspects?.grounding !== grounding) return false;
+      if (ruledOut === 'only' && !b.aspects?.negative) return false;
+      if (ruledOut === 'hide' && b.aspects?.negative) return false;
+      if (t && !(b.claim.toLowerCase().includes(t) || b.slug.includes(t))) return false;
+      return true;
+    });
+  });
+
+  let counts = $derived({
+    current: rows.filter((b) => b.status === 'current').length,
+    contested: rows.filter((b) => b.status === 'contested').length,
+    defeated: rows.filter((b) => b.status === 'defeated').length,
+    leads: rows.filter((b) => isLead(b) && b.status !== 'defeated').length,
+    recent: rows.filter((b) => Date.now() - new Date(b.txn_time) <= 14 * DAY).length,
+  });
+
+  function pick(b) {
+    go('library', { id: b.slug });
+  }
+
+  function onListKey(e) {
+    if (!['ArrowDown', 'ArrowUp', 'j', 'k'].includes(e.key) || e.target.closest('input, select, textarea')) return;
+    e.preventDefault();
+    const i = shown.findIndex((b) => b.slug === app.sel || b.id === app.sel);
+    const next = shown[Math.max(0, Math.min(shown.length - 1, i + (e.key === 'ArrowDown' || e.key === 'j' ? 1 : -1)))];
+    if (next) pick(next);
+  }
+</script>
+
+<svelte:window onkeydown={onListKey} />
+
+<div class="lib">
+  <aside>
+    <div class="group">
+      <h4 class="section-h">Reading</h4>
+      <div class="seg">
+        <button class={{ on: app.reach === 'here' }} disabled={app.ctx.hosted} onclick={() => (app.reach = 'here')} title="What a read from this repo and branch sees">Here</button>
+        <button class={{ on: app.reach === 'all' }} onclick={() => (app.reach = 'all')} title="Every belief in the store">Whole store</button>
+      </div>
+    </div>
+
+    <div class="group">
+      <h4 class="section-h">Scopes</h4>
+      <button class={['row', { on: !scope }]} onclick={() => (scope = null)}><span>All in view</span><span class="n">{rows.length}</span></button>
+      {#each scopeTags as s (s.tag)}
+        <button class={['row', { on: scope === s.tag }]} onclick={() => (scope = scope === s.tag ? null : s.tag)} title={`active because: ${s.source}`}>
+          <span class="mono">{s.tag}</span><span class="n">{s.n}</span>
+        </button>
+      {/each}
+    </div>
+
+    {#if branches.length}
+      <div class="group">
+        <h4 class="section-h">Other branches</h4>
+        {#each branches as br (br.name)}
+          <button class={['row', { on: branch === br.name }]} onclick={() => (branch = branch === br.name ? null : br.name)} title="Beliefs from another branch count for less until it merges">
+            <span class="mono">⎇ {br.name}</span><span class="n">{br.status} ×{br.weight}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+
+    <div class="group">
+      <h4 class="section-h">Status</h4>
+      {#each ['current', 'contested', 'defeated'] as s (s)}
+        <label class="check"><input type="checkbox" bind:checked={statuses[s]} /><span class="status {s}"></span>{s}<span class="n">{counts[s]}</span></label>
+      {/each}
+    </div>
+
+    <div class="group">
+      <h4 class="section-h">Aspects</h4>
+      <select class="field" bind:value={kind}>
+        <option value="">any kind</option>
+        {#each KINDS as k (k)}<option value={k}>{k}</option>{/each}
+      </select>
+      <select class="field" bind:value={grounding}>
+        <option value="">any grounding</option>
+        {#each GROUNDINGS as k (k)}<option value={k}>{k.replaceAll('_', ' ')}</option>{/each}
+      </select>
+      <select class="field" bind:value={ruledOut}>
+        <option value="any">ruled out: show</option>
+        <option value="only">ruled out only</option>
+        <option value="hide">hide ruled out</option>
+      </select>
+    </div>
+
+    {#if hidden}
+      <p class="muted small">{hidden} hidden from this audience.</p>
+    {/if}
+  </aside>
+
+  <section class="list">
+    <div class="tabs">
+      <button class={{ on: tab === 'beliefs' }} onclick={() => (tab = 'beliefs')}>Beliefs</button>
+      <button onclick={() => (tab = 'leads')}>Open leads <span class={['n', { on: tab === 'leads' }]}>{counts.leads}</span></button>
+      <button onclick={() => (tab = 'recent')}>Recent <span class={['n', { on: tab === 'recent' }]}>{counts.recent}</span></button>
+      <div class="spacer"></div>
+      <input class="field filter" placeholder="Filter…" bind:value={text} />
+    </div>
+    <div class="items">
+      {#if loading && !rows.length}
+        <div class="empty">Loading…</div>
+      {:else if err}
+        <div class="empty">{err}</div>
+      {:else if !shown.length}
+        <div class="empty">
+          {#if tab === 'leads'}No open leads. Leads come from plans (<span class="mono">mem plan</span>) or from memories marked lead or hypothesis.{:else}Nothing matches.{/if}
+        </div>
+      {:else}
+        {#each shown as b (b.id)}
+          <button class={['item', { sel: app.sel === b.slug || app.sel === b.id, dim: b.status === 'defeated' }]} onclick={() => pick(b)}>
+            <div class="top">
+              <span class="status {b.status}" title={b.status}></span>
+              <span class="claim">{b.claim}</span>
+            </div>
+            <div class="meta">
+              {#if b.aspects?.kind && b.aspects.kind !== 'finding'}<span class="tag kind">{b.aspects.kind}</span>{/if}
+              {#each tagsOf(b) as t, i (i)}<span class="tag {t.c}">{t.t}</span>{/each}
+              {#if b.author?.kind === 'human'}<span class="tag human">✎ {b.author.id}</span>{/if}
+              <span class="mono muted">{b.scope}</span>
+              <span class="muted when">{when(b.txn_time)}</span>
+            </div>
+          </button>
+        {/each}
+      {/if}
+    </div>
+  </section>
+
+  <section class="insp">
+    {#if app.sel}
+      <Inspector ref={app.sel} />
+    {:else}
+      <div class="empty">Pick a memory to inspect it: its edges, why it stands or fell, and its neighborhood as a graph.</div>
+    {/if}
+  </section>
+</div>
+
+<style>
+  .lib {
+    display: grid;
+    grid-template-columns: 240px minmax(380px, 1fr) minmax(420px, 1.1fr);
+    height: 100%;
+  }
+  aside {
+    border-right: 1px solid var(--line);
+    background: var(--panel);
+    padding: 14px 12px;
+    overflow: auto;
+  }
+  .group {
+    margin-bottom: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .seg {
+    display: flex;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    overflow: hidden;
+  }
+  .seg button {
+    flex: 1;
+    border: 0;
+    background: none;
+    padding: 5px;
+    font-size: 13px;
+  }
+  .seg button.on {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .row {
+    display: flex;
+    justify-content: space-between;
+    gap: 6px;
+    border: 0;
+    background: none;
+    text-align: left;
+    padding: 4px 7px;
+    border-radius: 5px;
+    font-size: 13px;
+  }
+  .row span:first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .row:hover {
+    background: var(--line2);
+  }
+  .row.on {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .n {
+    color: var(--ink3);
+    font-size: 12px;
+    flex: none;
+  }
+  .check {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 13px;
+    padding: 2px 7px;
+  }
+  .check .n {
+    margin-left: auto;
+  }
+  .small {
+    font-size: 12px;
+  }
+  .list {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    border-right: 1px solid var(--line);
+  }
+  .tabs {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--line);
+    background: var(--panel);
+  }
+  .tabs button {
+    border: 0;
+    background: none;
+    padding: 6px 10px;
+    border-radius: 6px;
+    color: var(--ink2);
+  }
+  .tabs button.on {
+    background: var(--line2);
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .spacer {
+    flex: 1;
+  }
+  .filter {
+    width: 180px;
+    padding: 4px 8px;
+  }
+  .items {
+    overflow: auto;
+    flex: 1;
+  }
+  .item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    border: 0;
+    border-bottom: 1px solid var(--line2);
+    background: none;
+    padding: 10px 14px;
+  }
+  .item:hover {
+    background: #fbfcfd;
+  }
+  .item.sel {
+    background: var(--accent-soft);
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+  .item.dim .claim {
+    color: var(--ink3);
+    text-decoration: line-through;
+    text-decoration-color: #c5c9d0;
+  }
+  .top {
+    display: flex;
+    gap: 8px;
+    align-items: baseline;
+  }
+  .claim {
+    flex: 1;
+  }
+  .meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    align-items: center;
+    margin: 6px 0 0 16px;
+    font-size: 12px;
+  }
+  .when {
+    margin-left: auto;
+  }
+  .insp {
+    min-height: 0;
+    overflow: auto;
+    background: var(--panel);
+  }
+</style>

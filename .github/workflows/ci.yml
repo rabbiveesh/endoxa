@@ -15,6 +15,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # the viewer (crates/endoxa-ui): build.rs runs the Vite build when node_modules is present,
+      # so install it first and the tests run against the real embedded UI
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/endoxa-ui/ui/package-lock.json
+      - run: npm ci
+        working-directory: crates/endoxa-ui/ui
       - run: cargo test --workspace
       # worlds keystone: deterministic (no LLM) — the frontier substrate for
       # world-relative reduction must hold on every worlds.json corpus

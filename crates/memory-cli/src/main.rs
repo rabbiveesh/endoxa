@@ -25,6 +25,7 @@ mod hooks;
 mod plan;
 mod prejudge;
 mod promote;
+mod serve;
 mod worker;
 mod worlds;
 
@@ -158,6 +159,7 @@ fn main() {
         Cmd::Scope { action: Some(cli::ScopeCmd::Adopt { ids, dry_run }) } => promote::cmd_scope_adopt(ids, dry_run),
         Cmd::Scope { action: Some(cli::ScopeCmd::Join { product, repo }) } => context::cmd_join(&product, repo, true),
         Cmd::Scope { action: Some(cli::ScopeCmd::Leave { product, repo }) } => context::cmd_join(&product, repo, false),
+        Cmd::Serve { host, port, open } => serve::cmd_serve(host, port, open),
         Cmd::Rate { items, verdict, note } => analytics::cmd_rate(items, verdict, note),
         Cmd::Stats { by, since, repo } => analytics::cmd_stats(by, since, repo),
     }
@@ -586,7 +588,9 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
         println!("\n⚑ {n_review} edge(s) may be justifications (depends_on) — run `mem review` to adjudicate.");
     }
     let ids: Vec<String> = hits.iter().map(|h| h.0.clone()).collect();
-    if let Some(line) = analytics::note_recall(&mut ev, &query, &ids) {
+    let rate_line = analytics::note_recall(&mut ev, &query, &ids);
+    serve::remember_recent(&dir, &ev.get_str("recall").unwrap_or_default(), &query, &ids, "cli");
+    if let Some(line) = rate_line {
         println!("{line}");
     }
 }

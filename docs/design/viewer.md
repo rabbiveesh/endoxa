@@ -1,0 +1,82 @@
+# The memory viewer (`mem serve`)
+
+A web UI for reading and adding to the belief store. Picked from three mockups on 2026-12-19:
+the **Library** is the base, every memory can be **inspected as a graph**, and **Recall** shows
+what an agent would get back, with recent recalls to rate.
+
+```
+mem serve [--port 7316] [--host 127.0.0.1] [--open]
+```
+
+## Shape
+
+- **One binary, one API.** `mem serve` (`crates/memory-cli/src/serve.rs`) is a small HTTP/1.1
+  server on std's `TcpListener` (no HTTP crate, a thread per connection, `Connection: close`). It
+  serves a JSON API and the bundled UI. A laptop serves its own `$MEMORY_DIR`. The hosted store
+  (the cloud direction since 2026-11-24) runs the same binary, and the thin `mem` client will use
+  the same API, so the viewer looks the same wherever the store lives.
+- **Reads are the CLI's reads.** The list and detail use the same scoped view as `recall`:
+  this repo and branch, other branches soft (weighted by merge status, their defeats shown as `⚑`
+  contests), filtered by audience. `reach=all` reads the whole store, and is the default outside
+  a repo (a hosted store has no "here"). `?aud=` lowers the configured clearance and never raises
+  it ("view as").
+- **Writes are the CLI's writes.** `POST /api/remember` goes through `remember_core`, the
+  one-claim prejudge included. A rejected bundle comes back as `422 {claims, reason}` and the UI
+  offers to save the split, or "Save as one anyway" (`keep_bundle`).
+
+## Human provenance
+
+Every viewer write is authored `human:<id>`, where id is `MEM_AUTHOR`, else git's `user.name`,
+else `$USER`, lowercased to a slug. The source is `viewer`, and the session names the view it came
+from (`graph of <slug>`, `inspector of <slug>`, `recall`, `library`). Opened from a memory, the
+new one can carry an edge to it: supports, attacks, supersedes or adjudicates. It is committed
+through the Consolidator with the human as linker, so it is a durable anchor that re-linking never
+redraws (edge-assignment.md).
+
+## API
+
+| | |
+|---|---|
+| `GET /api/context` | repo, branch, write home, active scope tags and why, other branches with weights, store path, author, hosted? |
+| `GET /api/beliefs?aud=&reach=here\|all` | rows: claim, scope, status (current, contested, defeated), branch, ⚑ flags, aspects, author |
+| `GET /api/beliefs/{slug-or-id}` | the row plus body, valid window, a `why` sentence, and edges both ways (reified and inline) |
+| `GET /api/recall?q=&limit=&aud=` | the CLI's ranking; logged as a recall `via: viewer` |
+| `GET /api/recalls` | the last 50 recalls from the CLI, hooks and the viewer (`.recent-recalls.json` in the store) |
+| `POST /api/remember` | claim, body, aspects, scope, negative, about + rel, view, keep_bundle |
+| `POST /api/rate` | recall id, labels by rank, verdict; only recent recalls can be rated |
+
+`.recent-recalls.json` is a derived, bounded sidecar beside the memories it points at. The
+analytics log is never read by a command; the viewer's recall list does not come from it.
+
+## Safety
+
+- It binds to 127.0.0.1 by default. Any other host needs `MEM_SERVE_TOKEN`, sent as
+  `Authorization: Bearer <token>`, or once as `/?token=…`, which sets an HttpOnly cookie.
+  Tokens are compared in constant time.
+- A POST whose `Origin` doesn't match `Host` is refused, so another site can't write into a
+  local store through the browser.
+- Static paths never escape the bundle (`..` is refused).
+
+## Packaging
+
+- The Svelte 5 source lives in `crates/endoxa-ui/ui` (a plain Vite SPA, no SvelteKit; the graph
+  is hand-rolled SVG). The `endoxa-ui` crate embeds the built files.
+- Its `build.rs` runs `npm run build` when `ui/node_modules` exists (run `npm ci` there once),
+  and re-runs when the UI source changes. Without Node it embeds a prebuilt `ui/dist` if there
+  is one, else a placeholder page that says how to build. `cargo build` never touches the network.
+- `ENDOXA_UI_SKIP_BUILD=1` skips the npm step. `MEM_UI_DIR=<dist>` serves files from disk
+  instead of the embedded bundle (for UI work: `npm run dev` proxies `/api` to `mem serve`).
+- CI installs Node and runs `npm ci` before `cargo test`, so tests run against the real bundle.
+- crates.io comes later: `memory-core` is taken there, so the internal crates need renaming first.
+
+## Analytics
+
+`serve` (loopback?, which UI), `view` (list or detail, count, reach), and recall, remember and
+rate with `via: viewer`. A remember also logs the author kind, source, view and edge kind.
+`mem stats` prints a `viewer` line: page reads, recalls, memories written (with an edge), ratings.
+
+## Not yet
+
+- `/api/ask` (the reduced answer for a neighborhood) in the Recall view.
+- Worlds and `relive` in the UI.
+- The thin `mem` client over `MEM_URL`: the API is there, the client isn't.

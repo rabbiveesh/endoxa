@@ -56,6 +56,18 @@ pub enum Cmd {
         #[arg(long)]
         no_bridges: bool,
     },
+    /// Open the memory viewer: a local web UI (and HTTP API) over this store
+    Serve {
+        /// Port to listen on
+        #[arg(long, default_value_t = 7316)]
+        port: u16,
+        /// Address to bind. Anything but loopback needs MEM_SERVE_TOKEN
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Open it in a browser
+        #[arg(long)]
+        open: bool,
+    },
     /// Rate the last recall's hits (local analytics; see `mem stats`)
     Rate {
         /// [rXXXXXX] then N:label for each hit (used, relevant, irrelevant, stale, wrong); `*:label` for the rest

@@ -1,0 +1,1 @@
+{ "compilerOptions": { "checkJs": false, "moduleResolution": "bundler", "target": "es2022", "module": "es2022" } }
