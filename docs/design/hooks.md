@@ -89,6 +89,16 @@ and never part of the log:
 `recall`, `plan` and `scope` print one `⚐ loose ends` line per new status, and the next session
 start on that branch includes the list.
 
+## Per-prompt recall (`hooks/recall.rs`), opt-in experiment
+
+Off unless `hooks.recall = true` (or `MEM_HOOKS_RECALL=true`). On UserPromptSubmit it recalls over
+the typed prompt and attaches up to 3 beliefs that clear the bar, each once per session. The bar is
+cosine 0.70 (calibrated on 613 real prompts: 8 in 9 relevant above it, mostly noise below 0.65),
+or 3+ shared content words when ollama is slow; rules get 0.04 off. It skips prompts that start
+with `<` (task notifications, subagent reports, cross-session messages), slash commands, and
+prompts under three words, and "[Request interrupted…]" lines, and pasted blocks are cut from the
+query. Each lookup is logged on the `hook` analytics line as ids and scores only, never prompt text.
+
 ## A/B and logging
 
 Every hook call that does something writes a `hook` line to the local event log (`.events.jsonl`,
