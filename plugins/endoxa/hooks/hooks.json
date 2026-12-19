@@ -1,19 +1,115 @@
 {
-  "description": "endoxa plan tracking: leads in, outcomes out (needs `mem` on PATH)",
+  "description": "endoxa: plan leads, failure recall, end-of-turn nudges, scope hints (needs `mem` on PATH; switches under [hooks] in endoxa's config.toml)",
   "hooks": {
     "SessionStart": [
-      { "hooks": [{ "type": "command", "command": "command -v mem >/dev/null 2>&1 && mem plan hook; exit 0", "timeout": 15 }] }
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v mem >/dev/null 2>&1 && mem hook; exit 0",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v mem >/dev/null 2>&1 && mem hook; exit 0",
+            "timeout": 5
+          }
+        ]
+      }
     ],
     "TaskCreated": [
-      { "hooks": [{ "type": "command", "command": "command -v mem >/dev/null 2>&1 && mem plan hook; exit 0", "timeout": 15 }] }
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v mem >/dev/null 2>&1 && mem hook; exit 0",
+            "timeout": 15
+          }
+        ]
+      }
     ],
     "TaskCompleted": [
-      { "hooks": [{ "type": "command", "command": "command -v mem >/dev/null 2>&1 && mem plan hook; exit 0", "timeout": 15 }] }
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v mem >/dev/null 2>&1 && mem hook; exit 0",
+            "timeout": 15
+          }
+        ]
+      }
     ],
     "PostToolUse": [
       {
-        "matcher": "TaskUpdate|TodoWrite|ExitPlanMode",
-        "hooks": [{ "type": "command", "command": "command -v mem >/dev/null 2>&1 && mem plan hook; exit 0", "timeout": 15 }]
+        "matcher": "Bash|TaskUpdate|TodoWrite|ExitPlanMode",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v mem >/dev/null 2>&1 && mem hook; exit 0",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v mem >/dev/null 2>&1 && mem hook; exit 0",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PermissionDenied": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v mem >/dev/null 2>&1 && mem hook; exit 0",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "CwdChanged": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v mem >/dev/null 2>&1 && mem hook; exit 0",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v mem >/dev/null 2>&1 && mem hook; exit 0",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v mem >/dev/null 2>&1 && mem hook; exit 0",
+            "timeout": 2
+          }
+        ]
       }
     ]
   }
