@@ -5,8 +5,11 @@ the **Library** is the base, every memory can be **inspected as a graph**, and *
 what an agent would get back, with recent recalls to rate.
 
 ```
-mem serve [--port 7316] [--host 127.0.0.1] [--open]
+mem serve [--port N] [--host 127.0.0.1] [--world NAME] [--open]
 ```
+
+Without `--port` it takes 7316, or the next free port up to 7335, so two viewers (two stores,
+two worlds) can run side by side. `--world` opens it reading in that world.
 
 ## Shape
 
@@ -29,6 +32,12 @@ mem serve [--port 7316] [--host 127.0.0.1] [--open]
   one-claim prejudge included. A rejected bundle comes back as `422 {claims, reason}` and the UI
   offers to save the split, or "Save as one anyway" (`keep_bundle`).
 
+## Ids, not slugs
+
+Slugs come from a claim's first words, so they collide: two claims that start alike, or a
+branch copy and its promoted twin. The page navigates by belief id; a slug in a URL still
+resolves, and the inspector then rewrites the URL to the id.
+
 ## Human provenance
 
 Every viewer write is authored `human:<id>`, where id is `MEM_AUTHOR`, else git's `user.name`,
@@ -48,6 +57,7 @@ redraws (edge-assignment.md).
 | `GET /api/recall?q=&limit=&aud=` | the CLI's ranking; logged as a recall `via: viewer` |
 | `GET /api/ask?q=&world=&limit=&aud=` | `mem ask` as JSON: the reduced answer, cited slugs, conflicts the model saw, live `attacks` between the hits (always), gaps; with no model reachable, `answer: null`, the `error`, and the hits it would have reduced |
 | `GET /api/worlds?reach=` | worlds.json: each world's assumption, suppress list, live count, and the beliefs that flip against the default world |
+| `POST /api/worlds` | create or edit a world in worlds.json (`name`, `assumption`, `suppress`, or `add`/`remove` one ref); creates the file, with `main` as default, if the store has none |
 | `GET /api/recalls` | the last 50 recalls from the CLI, hooks and the viewer (`.recent-recalls.json` in the store) |
 | `POST /api/remember` | claim, body, aspects, scope, negative, about + rel, view, keep_bundle |
 | `POST /api/rate` | recall id, labels by rank, verdict; only recent recalls can be rated |

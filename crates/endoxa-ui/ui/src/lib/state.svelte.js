@@ -39,3 +39,12 @@ export function toast(msg) {
 
 /// The lens every read goes through: audience, reach, world and time.
 export const lens = () => ({ aud: app.aud, reach: app.reach, world: app.world, as_of: app.asOf });
+
+/// After a worlds.json change: refresh the context (it lists the worlds) and every list.
+export async function worldsChanged(api) {
+  try {
+    const ctx = await api.context();
+    app.ctx = { ...app.ctx, worlds: ctx.worlds };
+  } catch {}
+  app.tick++;
+}

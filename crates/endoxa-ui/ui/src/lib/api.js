@@ -37,6 +37,7 @@ export const api = {
   recalls: () => call('GET', 'recalls'),
   ask: (q, o) => call('GET', `ask?${qs({ q, ...o })}`),
   worlds: (o) => call('GET', `worlds?${qs(o)}`),
+  saveWorld: (body) => call('POST', 'worlds', body),
   remember: (body) => call('POST', 'remember', body),
   rate: (body) => call('POST', 'rate', body),
 };

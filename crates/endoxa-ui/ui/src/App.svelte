@@ -15,6 +15,7 @@
       app.ctx = await api.context();
       app.aud = app.ctx.audience || 'private';
       app.reach = app.ctx.hosted ? 'all' : 'here';
+      if (app.ctx.start_world) app.world = app.ctx.start_world;
     } catch (e) {
       error = e.message;
     }
@@ -52,6 +53,12 @@
       <a class={{ on: app.view === 'recall' }} href="#/recall">Recall</a>
     </nav>
     <div class="spacer"></div>
+    {#if app.world || app.asOf}
+      <span class="lenschip">
+        {#if app.world}<button onclick={() => (app.world = '')} title="Back to the default world">world: {app.world} ✕</button>{/if}
+        {#if app.asOf}<button onclick={() => (app.asOf = '')} title="Back to now">as of {app.asOf} ✕</button>{/if}
+      </span>
+    {/if}
     {#if app.ctx}
       <label class="viewas" title="Read the store as this audience would. It can only narrow what your configured clearance shows.">
         <span class="muted">View as</span>
@@ -140,6 +147,19 @@
   .viewas select {
     width: auto;
     padding: 4px 6px;
+  }
+  .lenschip {
+    display: flex;
+    gap: 6px;
+  }
+  .lenschip button {
+    border: 1px solid var(--violet);
+    background: var(--violet-soft);
+    color: var(--violet);
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 12.5px;
+    font-weight: 600;
   }
   .store {
     font-size: 13px;

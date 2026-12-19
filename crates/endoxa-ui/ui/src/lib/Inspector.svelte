@@ -1,6 +1,6 @@
 <script>
   import { api } from './api.js';
-  import { app, go, lens } from './state.svelte.js';
+  import { app, go, lens, worldsChanged } from './state.svelte.js';
   import { tagsOf, ASPECTS, when } from './tags.js';
   import Graph from './Graph.svelte';
 
@@ -18,6 +18,12 @@
       .then((d) => {
         b = d;
         err = null;
+        // Slugs aren't unique (claims that start alike, a branch copy and its promoted twin):
+        // once we know which memory this is, the URL names it by id.
+        if (r !== d.id && app.sel === r) {
+          app.sel = d.id;
+          history.replaceState(null, '', `#/library?id=${d.id}`);
+        }
       })
       .catch((e) => {
         b = null;
@@ -34,16 +40,42 @@
   let groups = $derived.by(() => {
     if (!b) return [];
     const m = new Map();
+    const seen = new Set();
     for (const e of b.edges) {
-      const k = label(e);
+      const undirected = ['relates-to', 'relates_to', 'same-as', 'same_as'].includes(e.kind);
+      const k = undirected ? (e.kind.startsWith('same') ? 'Same as' : 'Related to') : label(e);
+      const key = `${k}|${e.other.id}`;
+      if (seen.has(key)) continue; // the same link written both ways
+      seen.add(key);
       if (!m.has(k)) m.set(k, []);
       m.get(k).push(e);
     }
     return [...m];
   });
 
+  // Worlds: which ones drop this memory's defeats, and adding it to another.
+  let worlds = $state([]);
+  let target = $state('');
+  $effect(() => {
+    app.tick;
+    if (!app.ctx.worlds?.length) return void (worlds = []);
+    api.worlds({ aud: app.aud, reach: app.reach }).then((d) => (worlds = d.worlds)).catch(() => (worlds = []));
+  });
+  let defeats = $derived(b ? b.edges.filter((e) => e.dir === 'out' && ['adjudicates', 'supersedes', 'retracts', 'attacks'].includes(e.kind)) : []);
+  let inWorlds = $derived(b ? worlds.filter((w) => w.suppress?.some((x) => x === b.slug || x === b.id)) : []);
+  let candidates = $derived(b ? worlds.filter((w) => !w.default && !inWorlds.includes(w)) : []);
+  async function suppress(name, add) {
+    try {
+      await api.saveWorld({ name, [add ? 'add' : 'remove']: b.slug });
+      target = '';
+      await worldsChanged(api);
+    } catch (e) {
+      err = e.message;
+    }
+  }
+
   function compose(rel) {
-    app.compose = { view: tab === 'graph' ? 'graph' : 'inspector', about: b.slug, aboutClaim: b.claim, rel };
+    app.compose = { view: tab === 'graph' ? 'graph' : 'inspector', about: b.id, aboutClaim: b.claim, rel };
   }
 </script>
 
@@ -89,7 +121,7 @@
       {#if b.flags?.length}
         <div class="flag">
           {#each b.flags as f, i (i)}
-            <div>⚑ On <span class="mono">⎇ {f.branch}</span>, <a href={`#/library?id=${f.by_slug}`}>{f.by_slug}</a> {f.kind === 'supersedes' ? 'replaces' : f.kind === 'retracts' ? 'retracts' : 'rules against'} this. It counts here once that branch merges.</div>
+            <div>⚑ On <span class="mono">⎇ {f.branch}</span>, <a href={`#/library?id=${f.by}`}>{f.by_slug}</a> {f.kind === 'supersedes' ? 'replaces' : f.kind === 'retracts' ? 'retracts' : 'rules against'} this. It counts here once that branch merges.</div>
           {/each}
         </div>
       {/if}
@@ -118,6 +150,29 @@
         {/each}
       </dl>
 
+      {#if defeats.length || inWorlds.length}
+        <h4 class="section-h">In a world</h4>
+        <div class="worlds">
+          {#each inWorlds as w (w.name)}
+            <div>In <button class="link" onclick={() => (app.world = w.name)}>{w.name}</button>, the defeats this memory makes don't hold. <button class="link" onclick={() => suppress(w.name, false)}>Undo</button></div>
+          {/each}
+          {#if defeats.length}
+            <div class="wadd">
+              <span class="muted">What if its {defeats.length} defeat{defeats.length === 1 ? '' : 's'} didn't hold?</span>
+              {#if candidates.length}
+                <select class="field" bind:value={target}>
+                  <option value="">pick a world…</option>
+                  {#each candidates as w (w.name)}<option value={w.name}>{w.name}</option>{/each}
+                </select>
+                <button class="btn" disabled={!target} onclick={() => suppress(target, true)}>Drop them there</button>
+              {:else}
+                <span class="muted small">Create a world in the sidebar first.</span>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
+
       <h4 class="section-h">Edges</h4>
       {#if !groups.length}
         <p class="muted">No edges yet. Add a memory that supports, disputes or replaces it.</p>
@@ -126,7 +181,7 @@
         <div class="egroup">
           <div class="ename">{name}</div>
           {#each es as e, i (i)}
-            <button class={['edge', { dead: !e.edge_current }]} onclick={() => go('library', { id: e.other.slug })}>
+            <button class={['edge', { dead: !e.edge_current }]} onclick={() => go('library', { id: e.other.id })}>
               <span class="status {e.other.status}"></span>
               <span class="eclaim">{e.other.claim}</span>
               <span class="emeta">
@@ -247,6 +302,32 @@
   }
   dd {
     margin: 0;
+  }
+  .worlds {
+    font-size: 13px;
+    margin-bottom: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .wadd {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .wadd select {
+    width: auto;
+    padding: 3px 6px;
+  }
+  .link {
+    border: 0;
+    background: none;
+    padding: 0;
+    color: var(--accent);
+  }
+  .small {
+    font-size: 12px;
   }
   .egroup {
     margin-bottom: 12px;

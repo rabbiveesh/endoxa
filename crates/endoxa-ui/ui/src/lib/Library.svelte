@@ -1,7 +1,7 @@
 <script>
   import { untrack } from 'svelte';
   import { api } from './api.js';
-  import { app, go, lens } from './state.svelte.js';
+  import { app, go, lens, worldsChanged } from './state.svelte.js';
   import { tagsOf, when, fmt, KINDS, GROUNDINGS } from './tags.js';
   import Inspector from './Inspector.svelte';
 
@@ -43,6 +43,21 @@
     if (!app.ctx.worlds?.length) return;
     api.worlds(o).then((d) => (worlds = d.worlds)).catch(() => (worlds = []));
   });
+
+  let newWorld = $state(null); // { name, assumption } while the form is open
+  let worldErr = $state(null);
+  async function createWorld() {
+    worldErr = null;
+    try {
+      await api.saveWorld({ name: newWorld.name.trim(), assumption: newWorld.assumption.trim() });
+      const n = newWorld.name.trim();
+      newWorld = null;
+      await worldsChanged(api);
+      app.world = n;
+    } catch (e) {
+      worldErr = e.message;
+    }
+  }
 
   let lensed = $derived(!!(app.world || app.asOf));
   $effect(() => {
@@ -101,7 +116,7 @@
 
   function pick(b) {
     // Clicking the open memory again closes it.
-    go('library', { id: app.sel === b.slug || app.sel === b.id ? null : b.slug });
+    go('library', { id: app.sel === b.slug || app.sel === b.id ? null : b.id });
   }
 
   // What narrows the list, so it can be shown and cleared in one place.
@@ -154,9 +169,9 @@
       </div>
     </div>
 
-    {#if app.ctx.worlds?.length}
-      <div class="group">
-        <h4 class="section-h">Worlds</h4>
+    <div class="group">
+      <h4 class="section-h">Worlds</h4>
+      {#if app.ctx.worlds?.length}
         <button class={['row', { on: !app.world }]} onclick={() => (app.world = '')} title="The default world: what the store believes">
           <span>{defaultWorld} <span class="muted">(default)</span></span>
         </button>
@@ -165,8 +180,22 @@
             <span>{w.name}</span><span class="n">{w.flips.length} flip{w.flips.length === 1 ? '' : 's'}</span>
           </button>
         {/each}
-      </div>
-    {/if}
+      {:else if !newWorld}
+        <p class="muted small">No worlds yet. A world is an assumption under which some defeats don't hold, so you can read, and ask, as if they hadn't happened.</p>
+      {/if}
+      {#if newWorld}
+        <input class="field" placeholder="name, e.g. no-ollama" bind:value={newWorld.name} />
+        <textarea class="field" rows="3" placeholder="What holds in this world that the store doesn't assume" bind:value={newWorld.assumption}></textarea>
+        {#if worldErr}<p class="err small">{worldErr}</p>{/if}
+        <div class="asof">
+          <button class="btn primary" disabled={!newWorld.name.trim() || !newWorld.assumption.trim()} onclick={createWorld}>Create</button>
+          <button class="btn ghost" onclick={() => (newWorld = null)}>Cancel</button>
+        </div>
+        <p class="muted small">Then open a memory whose defeats you want to drop and use "In a world" in its details.</p>
+      {:else}
+        <button class="btn ghost addw" onclick={() => (newWorld = { name: '', assumption: '' })}>+ New world</button>
+      {/if}
+    </div>
 
     <div class="group">
       <h4 class="section-h">Relive</h4>
@@ -367,6 +396,19 @@
   }
   .small {
     font-size: 12px;
+  }
+  .addw {
+    align-self: flex-start;
+    font-size: 12.5px;
+    padding: 3px 7px;
+  }
+  .err {
+    color: var(--bad);
+    margin: 0;
+  }
+  textarea.field {
+    resize: vertical;
+    font-size: 13px;
   }
   .chips {
     display: flex;

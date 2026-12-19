@@ -167,7 +167,7 @@
           <p class="muted">No answer: {ans.error}. Here's what it would have reduced:</p>
         {/if}
         {#if ans.cited?.length}
-          <div class="cites">Cites {#each ans.cited as c (c)}<a class="tag" href={slugHref(c)}>{c}</a>{/each}</div>
+          <div class="cites">Cites {#each ans.cited as c, i (i)}<a class="tag" href={slugHref(c)}>{c}</a>{/each}</div>
         {/if}
         {#each ans.conflicts || [] as c, i (i)}<div class="warn">⚠ {c}</div>{/each}
         {#each ans.edge_conflicts || [] as [a, b2], i (i)}
@@ -178,7 +178,7 @@
           <details open={!ans.answer}>
             <summary class="muted small">From {ans.hits.length} memories</summary>
             <ol class="ahits">
-              {#each ans.hits as h (h.rank)}<li><a href={slugHref(h.slug)}>{h.claim}</a></li>{/each}
+              {#each ans.hits as h (h.rank)}<li><a href={slugHref(h.id)}>{h.claim}</a></li>{/each}
             </ol>
           </details>
         {/if}
@@ -209,7 +209,7 @@
         <div class={['hit', { dim: h.status === 'defeated' }]}>
           <div class="rank">{h.rank}</div>
           <div class="hb">
-            <button class="claim" onclick={() => go('library', { id: h.slug })}>{h.claim}</button>
+            <button class="claim" onclick={() => go('library', { id: h.id })}>{h.claim}</button>
             <div class="meta">
               {#if h.aspects?.kind && h.aspects.kind !== 'finding'}<span class="tag kind">{h.aspects.kind}</span>{/if}
               {#each tagsOf(h) as t, i (i)}<span class="tag {t.c}">{t.t}</span>{/each}
@@ -225,7 +225,7 @@
               {#if open[h.rank]}
                 <div class="nbs">
                   {#each h.neighbors as n, i (i)}
-                    <a href={`#/library?id=${n.slug}`}><span class="muted">{n.dir === 'in' ? '←' : '→'} {n.kind.replace(/[_-]/g, ' ')}</span> <span class="mono">{n.slug}</span></a>
+                    <a href={`#/library?id=${n.id || n.slug}`}><span class="muted">{n.dir === 'in' ? '←' : '→'} {n.kind.replace(/[_-]/g, ' ')}</span> <span class="mono">{n.slug}</span></a>
                   {/each}
                 </div>
               {/if}

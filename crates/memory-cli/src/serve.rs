@@ -22,12 +22,14 @@ use std::sync::Arc;
 const RECENT_RECALLS: usize = 50;
 
 struct Server {
+    /// The world the viewer opens in (`--world`); the page can switch.
+    world: Option<String>,
     token: Option<String>,
     ui_dir: Option<PathBuf>,
     author: String,
 }
 
-pub fn cmd_serve(host: String, port: u16, open: bool) {
+pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<String>) {
     let token = std::env::var("MEM_SERVE_TOKEN").ok().filter(|t| !t.is_empty());
     let loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
     if !loopback && token.is_none() {
@@ -35,21 +37,51 @@ pub fn cmd_serve(host: String, port: u16, open: bool) {
         eprintln!("Set MEM_SERVE_TOKEN=<a long random string>, or serve on 127.0.0.1 (the default).");
         std::process::exit(2);
     }
-    let listener = match TcpListener::bind((host.as_str(), port)) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("can't listen on {host}:{port}: {e}  (another `mem serve`? try --port)");
-            std::process::exit(1);
+    if let Some(w) = &world {
+        match crate::worlds::load(&crate::store_dir()) {
+            Some(wf) if wf.get(w).is_some() => {}
+            Some(wf) => {
+                eprintln!("no world '{w}' — have: {}", wf.worlds.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", "));
+                std::process::exit(2);
+            }
+            None => {
+                eprintln!("--world {w}: this store has no worlds.json yet (create one from the viewer's Worlds panel)");
+                std::process::exit(2);
+            }
         }
+    }
+    // An explicit --port is taken or fails; the default walks up to the next free port, so a
+    // second `mem serve` (another store, another world) just gets its own.
+    let tries: Vec<u16> = match port {
+        Some(p) => vec![p],
+        None => (7316..7336).collect(),
+    };
+    let mut bound = None;
+    for p in &tries {
+        match TcpListener::bind((host.as_str(), *p)) {
+            Ok(l) => {
+                bound = Some((l, *p));
+                break;
+            }
+            Err(e) if tries.len() == 1 => {
+                eprintln!("can't listen on {host}:{p}: {e}  (another `mem serve`? leave out --port to take the next free one)");
+                std::process::exit(1);
+            }
+            Err(_) => {}
+        }
+    }
+    let Some((listener, port)) = bound else {
+        eprintln!("ports 7316–7335 on {host} are all taken; pick one with --port");
+        std::process::exit(1);
     };
     let ui_dir = std::env::var("MEM_UI_DIR").ok().map(PathBuf::from);
-    let server = Arc::new(Server { token, ui_dir, author: human_id() });
+    let server = Arc::new(Server { world: world.clone(), token, ui_dir, author: human_id() });
     let url = format!("http://{}:{port}/", if loopback { "127.0.0.1" } else { host.as_str() });
     let mut ev = analytics::Event::start("serve");
     ev.set("loopback", loopback);
     ev.set("ui", if server.ui_dir.is_some() { "dir" } else if endoxa_ui::built() { "embedded" } else { "missing" });
     ev.finish();
-    println!("mem viewer on {url}  (store: {})", crate::store_dir().display());
+    println!("mem viewer on {url}  (store: {}){}", crate::store_dir().display(), world.as_deref().map(|w| format!("  world: {w}")).unwrap_or_default());
     if server.ui_dir.is_none() && !endoxa_ui::built() {
         println!("note: this binary was built without the UI (no Node at build time). The API works;");
         println!("      for the pages, run `npm ci` in crates/endoxa-ui/ui and rebuild, or set MEM_UI_DIR=<built dist>.");
@@ -239,6 +271,7 @@ fn route(s: &Server, r: &Req) -> Resp {
         return match (r.method.as_str(), api) {
             ("GET", "context") => api_context(s, r),
             ("GET", "worlds") => api_worlds(r),
+            ("POST", "worlds") => api_world_save(r),
             ("GET", "ask") => api_ask(r),
             ("GET", "beliefs") => api_beliefs(r),
             ("GET", p) if p.starts_with("beliefs/") => api_belief(r, &p["beliefs/".len()..]),
@@ -404,7 +437,7 @@ struct E<'a> {
     id: Option<&'a str>,
     kind: EdgeKind,
     subject: &'a str,
-    object: &'a str,
+    object: String,
     author: &'a str,
 }
 
@@ -413,11 +446,18 @@ fn edges<'a>(l: &'a Lens) -> Vec<E<'a>> {
         .view
         .graph
         .relations()
-        .map(|(e, rel)| E { id: Some(e.id.as_str()), kind: rel.kind.clone(), subject: rel.subject.as_str(), object: rel.object.as_str(), author: e.author_id.as_str() })
+        .map(|(e, rel)| E { id: Some(e.id.as_str()), kind: rel.kind.clone(), subject: rel.subject.as_str(), object: rel.object.clone(), author: e.author_id.as_str() })
         .collect();
+    // Inline edges may name their target by slug or id; resolve it, and drop self-provenance
+    // (`derived_from`) and targets this view can't see.
     for b in l.view.graph.content() {
         for e in &b.edges {
-            out.push(E { id: None, kind: e.kind.clone(), subject: b.id.as_str(), object: e.target.as_str(), author: b.author_id.as_str() });
+            if e.kind == EdgeKind::DerivedFrom {
+                continue;
+            }
+            if let Some(t) = l.view.graph.resolve_ref(&e.target).filter(|t| *t != b.id) {
+                out.push(E { id: None, kind: e.kind.clone(), subject: b.id.as_str(), object: t, author: b.author_id.as_str() });
+            }
         }
     }
     out
@@ -535,6 +575,7 @@ fn api_context(s: &Server, r: &Req) -> Resp {
             "worlds": crate::worlds::load(&dir).map(|wf| wf.worlds.iter().map(|w| json!({ "name": w.name, "default": w.is_default, "assumption": w.assumption })).collect::<Vec<_>>()).unwrap_or_default(),
             "ask_model": std::env::var("ASK_MODEL").or_else(|_| std::env::var("JUDGE_MODEL")).unwrap_or_else(|_| "qwen2.5:7b".into()),
             "version": env!("CARGO_PKG_VERSION"),
+            "start_world": s.world,
         }),
     )
 }
@@ -582,21 +623,21 @@ fn api_belief(r: &Req, reference: &str) -> Resp {
     let mut list: Vec<Value> = Vec::new();
     for e in edges(&l) {
         let (dir, other) = if e.subject == id && e.object != id {
-            ("out", e.object)
+            ("out", e.object.as_str())
         } else if e.object == id && e.subject != id {
             ("in", e.subject)
-        } else if e.subject == id {
-            ("self", e.object)
         } else {
-            continue;
+            continue; // not this belief's, or a self-loop
         };
-        let ob = l.view.graph.by_id(other);
+        // The other end must be visible here (scope, audience, time); an edge to nothing would
+        // only confuse the page.
+        let Some(ob) = l.view.graph.by_id(other).filter(|o| o.relation.is_none()) else { continue };
         list.push(json!({
             "dir": dir, "kind": e.kind.as_str(),
             "edge_current": e.live(&l), "inline": e.id.is_none(),
             "author": e.author, "durable": !crate::is_regenerable_edge(e.author),
             "branch": e.id.and_then(|i| l.view.off_branch.get(i)),
-            "other": ob.map(|o| json!({ "id": o.id, "slug": o.slug, "claim": o.claim,
+            "other": Some(ob).map(|o| json!({ "id": o.id, "slug": o.slug, "claim": o.claim,
                 "status": if l.defeated.contains(&o.id) { "defeated" } else { "current" },
                 "branch": l.view.off_branch.get(&o.id), "kind": o.aspects.kind })),
         }));
@@ -720,7 +761,7 @@ fn api_recall(r: &Req) -> Resp {
                         .filter(|r| r.subject != r.object)
                         .map(|r| {
                             let (dir, other) = if &r.subject == id { ("out", &r.object) } else { ("in", &r.subject) };
-                            json!({ "dir": dir, "kind": r.kind.as_str(), "slug": sg.by_id(other).map(|o| o.slug.clone()).unwrap_or_else(|| other.clone()) })
+                            json!({ "dir": dir, "kind": r.kind.as_str(), "id": other, "slug": sg.by_id(other).map(|o| o.slug.clone()).unwrap_or_else(|| other.clone()) })
                         })
                         .collect()
                 })
@@ -836,6 +877,55 @@ fn api_worlds(r: &Req) -> Resp {
         .collect();
     let fixtures = wf.fixtures.len();
     Resp::json(200, json!({ "worlds": worlds, "path": wf.path.display().to_string(), "fixtures": fixtures }))
+}
+
+/// Create or change a world in worlds.json: `{name, assumption?, suppress?: [..], add?: slug,
+/// remove?: slug}`. Worlds are configuration beside the store, not beliefs, so they are edited in
+/// place; fixtures and anything else in the file are kept.
+fn api_world_save(r: &Req) -> Resp {
+    let Ok(v) = serde_json::from_slice::<Value>(&r.body) else { return Resp::err(400, "send a JSON body") };
+    let name = v.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    if name.is_empty() || name.len() > 60 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Resp::err(400, "a world needs a name of letters, digits, - and _");
+    }
+    let dir = crate::store_dir();
+    let path = crate::worlds::load(&dir).map(|wf| wf.path).unwrap_or_else(|| dir.join("worlds.json"));
+    let mut file: Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+    if !file.get("worlds").is_some_and(Value::is_object) {
+        file["worlds"] = json!({ "main": { "default": true, "assumption": "what the store believes" } });
+    }
+    let worlds = file["worlds"].as_object_mut().unwrap();
+    let created = !worlds.contains_key(name);
+    let w = worlds.entry(name.to_string()).or_insert_with(|| json!({ "assumption": "" }));
+    if let Some(a) = v.get("assumption").and_then(Value::as_str) {
+        w["assumption"] = json!(a.trim());
+    }
+    if created && w["assumption"].as_str().unwrap_or("").is_empty() {
+        return Resp::err(400, "a new world needs its assumption: what holds in it that doesn't in the store");
+    }
+    let mut suppress: Vec<String> = w.get("suppress").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
+    if let Some(list) = v.get("suppress").and_then(Value::as_array) {
+        suppress = list.iter().filter_map(Value::as_str).map(String::from).collect();
+    }
+    if let Some(a) = v.get("add").and_then(Value::as_str) {
+        if !suppress.iter().any(|x| x == a) {
+            suppress.push(a.to_string());
+        }
+    }
+    if let Some(rm) = v.get("remove").and_then(Value::as_str) {
+        suppress.retain(|x| x != rm);
+    }
+    w["suppress"] = json!(suppress);
+    let tmp = path.with_extension("json.tmp");
+    let text = serde_json::to_string_pretty(&file).unwrap_or_default();
+    if std::fs::write(&tmp, text + "\n").and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+        return Resp::err(500, "couldn't write worlds.json");
+    }
+    let mut ev = analytics::Event::start("world");
+    caller(&mut ev, r);
+    ev.set("what", if created { "create" } else { "edit" });
+    ev.set("suppress", suppress.len());
+    Resp::json(200, json!({ "name": name, "created": created, "suppress": suppress, "path": path.display().to_string() }))
 }
 
 // --- recent recalls (a bounded sidecar the viewer lists; derived, disposable) ----------------

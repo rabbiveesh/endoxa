@@ -58,9 +58,12 @@ pub enum Cmd {
     },
     /// Open the memory viewer: a local web UI (and HTTP API) over this store
     Serve {
-        /// Port to listen on
-        #[arg(long, default_value_t = 7316)]
-        port: u16,
+        /// Port to listen on. Default: 7316, or the next free one if another `mem serve` has it
+        #[arg(long)]
+        port: Option<u16>,
+        /// Open the viewer reading in this world (from worlds.json)
+        #[arg(long, value_name = "NAME")]
+        world: Option<String>,
         /// Address to bind. Anything but loopback needs MEM_SERVE_TOKEN
         #[arg(long, default_value = "127.0.0.1")]
         host: String,

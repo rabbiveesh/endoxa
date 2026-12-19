@@ -231,3 +231,29 @@ fn a_thin_client_reads_and_writes_the_hosted_store() {
     assert_eq!(rem["session"], "s-client");
     assert_eq!(rem["via"], "cli");
 }
+
+#[test]
+fn worlds_can_be_made_from_the_viewer_and_a_busy_port_moves_on() {
+    let sb = Sandbox::new("serve-mkworld");
+    helix(&sb);
+    std::fs::remove_file(sb.store().join("worlds.json")).unwrap();
+    let srv = start(&sb);
+    let port = srv.1;
+    let (st, _) = http(port, "POST", "/api/worlds", Some(json!({ "name": "shell-users" })));
+    assert_eq!(st, 400, "a new world needs an assumption");
+    let (st, w) = http(port, "POST", "/api/worlds", Some(json!({ "name": "shell-users", "assumption": "users expect shell-style backspace" })));
+    assert_eq!(st, 200, "{w}");
+    assert_eq!(w["created"], true);
+    let (st, w) = http(port, "POST", "/api/worlds", Some(json!({ "name": "shell-users", "add": "r3-backspace-verdict2" })));
+    assert_eq!(st, 200, "{w}");
+    let (_, list) = http(port, "GET", "/api/worlds?reach=all", None);
+    let ws = list["worlds"].as_array().unwrap();
+    assert!(ws.iter().any(|x| x["name"] == "main" && x["default"] == true), "{list}");
+    let su = ws.iter().find(|x| x["name"] == "shell-users").unwrap();
+    assert!(!su["flips"].as_array().unwrap().is_empty(), "suppressing the second verdict flips the chain: {list}");
+
+    // A second server without --port takes the next free one; an explicit busy --port fails.
+    let o = sb.cmd(&sb.root).args(["serve", "--port", &port.to_string()]).output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("leave out --port"));
+}
