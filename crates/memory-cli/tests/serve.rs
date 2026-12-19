@@ -25,9 +25,14 @@ fn free_port() -> u16 {
 }
 
 fn start(sb: &Sandbox) -> Server {
+    start_with(sb, &[])
+}
+
+fn start_with(sb: &Sandbox, env: &[(&str, &str)]) -> Server {
     let port = free_port();
     let child = sb
         .cmd(&sb.root)
+        .envs(env.iter().copied())
         .env("MEM_AUTHOR", "Dana Q")
         .env("ENDOXA_UI_SKIP_BUILD", "1")
         .args(["serve", "--port", &port.to_string()])
@@ -177,4 +182,52 @@ fn worlds_relive_and_ask_read_through_the_same_lens() {
     assert_eq!(ask["via"], "viewer");
     assert_eq!(ask["world"], name);
     assert_eq!(ask["answered"], false);
+}
+
+#[test]
+fn a_thin_client_reads_and_writes_the_hosted_store() {
+    let sb = Sandbox::new("serve-client");
+    helix(&sb);
+    let srv = start_with(&sb, &[("MEM_SERVE_TOKEN", "t0ken")]);
+    let url = format!("http://127.0.0.1:{}", srv.1);
+    let empty = sb.root.join("client-store");
+    std::fs::create_dir_all(&empty).unwrap();
+    let client = |token: &str, args: &[&str]| {
+        let o = sb.cmd(&sb.root).env("MEMORY_DIR", &empty).env("MEM_URL", &url).env("MEM_TOKEN", token).env("MEM_SESSION", "s-client").env("XDG_STATE_HOME", sb.root.join("state")).args(args).output().unwrap();
+        (o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+
+    let (code, _, err) = client("wrong", &["recall", "backspace"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("MEM_TOKEN"), "{err}");
+
+    let (code, out, err) = client("t0ken", &["remember", "--global", "--kind", "decision", "Hosted stores share one belief log across the team."]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("remembered") && out.contains("global"), "{out}");
+    // Written on the server's store, not the client's, as the agent CLI.
+    assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+    let file = std::fs::read_dir(sb.store()).unwrap().flatten().map(|e| std::fs::read_to_string(e.path()).unwrap_or_default()).find(|t| t.contains("Hosted stores share")).expect("on the server");
+    assert!(file.contains("kind: agent") && file.contains("kind: decision"), "{file}");
+
+    let (code, out, _) = client("t0ken", &["recall", "hosted", "stores"]);
+    assert_eq!(code, Some(0));
+    assert!(out.contains("[hosted-stores-share-one-belief-log]"), "{out}");
+    let (code, out, err) = client("t0ken", &["rate", "1:used", "--verdict", "answered"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("1 label(s), answered"), "{out}");
+
+    let (_, out, _) = client("t0ken", &["expand", "r3-backspace-original"]);
+    assert!(out.contains("adjudicates [r3-backspace-verdict1]"), "{out}");
+    let (_, out, _) = client("t0ken", &["world"]);
+    assert!(out.contains("shell-muscle-memory"), "{out}");
+
+    let (code, _, err) = client("t0ken", &["sweep"]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("works on the store itself"), "{err}");
+
+    drop(srv);
+    let events: Vec<Value> = std::fs::read_to_string(sb.store().join(".events.jsonl")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let rem = events.iter().find(|e| e["cmd"] == "remember").unwrap();
+    assert_eq!(rem["session"], "s-client");
+    assert_eq!(rem["via"], "cli");
 }

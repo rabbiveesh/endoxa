@@ -262,13 +262,20 @@ pub fn note_recall(ev: &mut Event, query: &str, hits: &[String]) -> Option<Strin
     let agent = !session.is_empty() || std::env::var("CLAUDECODE").is_ok();
     let ask = agent && !hits.is_empty() && s.every > 0 && (n - 1).is_multiple_of(s.every as u64);
     ev.set("asked", ask);
-    ask.then(|| {
-        format!(
-            "\nrate this recall ({id}), after you've used it:  mem rate {id} 1:used 2:irrelevant … --verdict answered|partial|missed\n  \
-             labels: {}  (`*:label` covers the hits you don't name)",
-            LABELS.join(" · ")
-        )
-    })
+    ask.then(|| rate_prompt(&id))
+}
+
+pub fn rate_prompt(id: &str) -> String {
+    format!(
+        "\nrate this recall ({id}), after you've used it:  mem rate {id} 1:used 2:irrelevant … --verdict answered|partial|missed\n  \
+         labels: {}  (`*:label` covers the hits you don't name)",
+        LABELS.join(" · ")
+    )
+}
+
+/// Rate 1 recall in this many (0 = never); the thin client applies it on its side.
+pub fn rate_every() -> u32 {
+    settings().every
 }
 
 /// An expand of `id`, showing `neighbors`. Ties it to the drill-down it belongs to: straight

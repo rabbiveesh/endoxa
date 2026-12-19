@@ -47,8 +47,10 @@
   }
 </script>
 
+<svelte:window onkeydown={(e) => e.key === 'Escape' && !app.compose && !e.target.closest('input, textarea, select') && go('library', {})} />
+
 {#if err}
-  <div class="empty">{err}</div>
+  <div class="empty">{err} <button class="btn" onclick={() => go('library', {})}>Close</button></div>
 {:else if !b}
   <div class="empty">Loading…</div>
 {:else}
@@ -61,6 +63,7 @@
       <button class="btn" onclick={() => compose('supports')} title="Write a memory that backs this one">+ Supports</button>
       <button class="btn" onclick={() => compose('attacks')} title="Write a memory that disputes this one">+ Disputes</button>
       <button class="btn" onclick={() => compose('supersedes')} title="Write the newer version of this memory">+ Replaces</button>
+      <button class="btn ghost" onclick={() => go('library', {})} title="Close (Esc)" aria-label="Close">✕</button>
     </div>
   </div>
 

@@ -1,7 +1,8 @@
 <script>
+  import { untrack } from 'svelte';
   import { api } from './api.js';
   import { app, go, lens } from './state.svelte.js';
-  import { tagsOf, when, KINDS, GROUNDINGS } from './tags.js';
+  import { tagsOf, when, fmt, KINDS, GROUNDINGS } from './tags.js';
   import Inspector from './Inspector.svelte';
 
   let rows = $state([]);
@@ -99,8 +100,38 @@
   });
 
   function pick(b) {
-    go('library', { id: b.slug });
+    // Clicking the open memory again closes it.
+    go('library', { id: app.sel === b.slug || app.sel === b.id ? null : b.slug });
   }
+
+  // What narrows the list, so it can be shown and cleared in one place.
+  let active = $derived(
+    [
+      scope && { label: scope, clear: () => (scope = null) },
+      branch && { label: `⎇ ${branch}`, clear: () => (branch = null) },
+      kind && { label: kind, clear: () => (kind = '') },
+      grounding && { label: grounding.replaceAll('_', ' '), clear: () => (grounding = '') },
+      ruledOut !== 'any' && { label: ruledOut === 'only' ? 'ruled out only' : 'no ruled out', clear: () => (ruledOut = 'any') },
+      text.trim() && { label: `“${text.trim()}”`, clear: () => (text = '') },
+    ].filter(Boolean),
+  );
+  function clearAll() {
+    for (const a of active) a.clear();
+  }
+
+  // When the filters change and the open memory drops out of the list, close it, so the URL
+  // doesn't keep pointing at something the list hides. Following an edge or a graph node to a
+  // memory outside the list is fine: only a filter change closes it.
+  let filterSig = $derived(JSON.stringify([tab, scope, branch, kind, grounding, ruledOut, text, statuses]));
+  let lastSig = '';
+  $effect(() => {
+    const sig = filterSig;
+    untrack(() => {
+      const changed = lastSig && sig !== lastSig;
+      lastSig = sig;
+      if (changed && app.sel && !shown.some((b) => b.slug === app.sel || b.id === app.sel)) go('library', {});
+    });
+  });
 
   function onListKey(e) {
     if (!['ArrowDown', 'ArrowUp', 'j', 'k'].includes(e.key) || e.target.closest('input, select, textarea')) return;
@@ -160,7 +191,7 @@
         <h4 class="section-h">Other branches</h4>
         {#each branches as br (br.name)}
           <button class={['row', { on: branch === br.name }]} onclick={() => (branch = branch === br.name ? null : br.name)} title="Beliefs from another branch count for less until it merges">
-            <span class="mono">⎇ {br.name}</span><span class="n">{br.status} ×{br.weight}</span>
+            <span class="mono" title={br.name}>⎇ {br.name}</span><span class="n" title={`${br.status}: counts ×${fmt(br.weight)} here`}>×{fmt(br.weight)}</span>
           </button>
         {/each}
       </div>
@@ -203,6 +234,13 @@
       <div class="spacer"></div>
       <input class="field filter" placeholder="Filter…" bind:value={text} />
     </div>
+    {#if active.length}
+      <div class="chips">
+        <span class="muted">Showing</span>
+        {#each active as a (a.label)}<button class="chip" onclick={a.clear} title="Remove this filter">{a.label} ✕</button>{/each}
+        <button class="link" onclick={clearAll}>Clear all</button>
+      </div>
+    {/if}
     {#if lensed}
       <div class="banner">
         {#if app.world}
@@ -221,7 +259,7 @@
         <div class="empty">{err}</div>
       {:else if !shown.length}
         <div class="empty">
-          {#if tab === 'leads'}No open leads. Leads come from plans (<span class="mono">mem plan</span>) or from memories marked lead or hypothesis.{:else}Nothing matches.{/if}
+          {#if tab === 'leads' && !active.length}No open leads. Leads come from plans (<span class="mono">mem plan</span>) or from memories marked lead or hypothesis.{:else if active.length}Nothing matches {active.map((a) => a.label).join(' + ')}. <button class="link" onclick={clearAll}>Clear filters</button>{:else}Nothing matches.{/if}
         </div>
       {:else}
         {#each shown as b (b.id)}
@@ -328,6 +366,24 @@
     margin-left: auto;
   }
   .small {
+    font-size: 12px;
+  }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 14px;
+    border-bottom: 1px solid var(--line);
+    background: #fbfcfd;
+    font-size: 12.5px;
+  }
+  .chip {
+    border: 1px solid var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-radius: 999px;
+    padding: 1px 9px;
     font-size: 12px;
   }
   .asof {

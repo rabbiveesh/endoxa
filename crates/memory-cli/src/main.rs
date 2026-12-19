@@ -25,6 +25,7 @@ mod hooks;
 mod plan;
 mod prejudge;
 mod promote;
+mod client;
 mod serve;
 mod worker;
 mod worlds;
@@ -119,7 +120,14 @@ fn load_settings() -> Settings {
 fn main() {
     use cli::{Cli, Cmd};
     use clap::Parser;
-    match Cli::parse().command {
+    let cmd = Cli::parse().command;
+    // A thin client of a hosted store (MEM_URL): the store, embeddings and judge live there.
+    if let Some(base) = client::url() {
+        if client::run(&base, &cmd) {
+            return;
+        }
+    }
+    match cmd {
         Cmd::Remember { claim, supersedes, global, scopes, refs, body, aspects, no_prejudge } => {
             cmd_remember(claim.join(" "), supersedes, global, scopes, refs, body, aspects, no_prejudge)
         }

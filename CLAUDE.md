@@ -69,7 +69,9 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   Viewer writes go through `remember_core` (prejudge included) as `human:<MEM_AUTHOR|git user.name>`,
   source `viewer`, optionally with a durable edge to the memory being inspected. Loopback by default;
   any other host needs `MEM_SERVE_TOKEN`. `remember_core`/`recall_core` in main.rs are the shared
-  cores the CLI and the viewer both call. See `docs/design/viewer.md`.
+  cores the CLI and the viewer both call (`ask_core` too). Reads take `?world=`/`?as_of=`. With `MEM_URL`
+  (+ `MEM_TOKEN`) set, `mem` is a thin client of a hosted `mem serve` (`src/client.rs`: remember, recall,
+  expand, ask, rate, world; place in `X-Mem-Context`). See `docs/design/viewer.md`.
 - **`crates/endoxa-ui`** — the viewer's Svelte 5 + Vite SPA in `ui/`, embedded by `build.rs`: it runs
   `npm run build` when `ui/node_modules` exists (`npm ci` once), else embeds a prebuilt `ui/dist` or
   a "UI not built" placeholder. Never fetches. `ENDOXA_UI_SKIP_BUILD=1` skips npm; `MEM_UI_DIR=<dist>`

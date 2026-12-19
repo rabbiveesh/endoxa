@@ -55,6 +55,23 @@ redraws (edge-assignment.md).
 `.recent-recalls.json` is a derived, bounded sidecar beside the memories it points at. The
 analytics log is never read by a command; the viewer's recall list does not come from it.
 
+## The thin client (`MEM_URL`)
+
+With `MEM_URL=https://…` (and `MEM_TOKEN`, the server's `MEM_SERVE_TOKEN`), `mem` is a client of
+a hosted `mem serve` (`src/client.rs`): `remember`, `recall`, `expand`, `ask`, `rate` and
+`world` go over the API; the store, embeddings, judge and background worker stay on the server.
+
+- The client sends where it is in `X-Mem-Context` (repo, branch, machine, toolchains, extra tags);
+  the server rebuilds the scope from it (products come from the server's scope map), so a recall
+  from a repo checkout scopes exactly as it would locally. It sends `X-Mem-Session` and
+  `X-Mem-Via: cli`, so the server logs the caller's session, repo and branch, not its own.
+- Writes from a client are authored as the agent CLI (`agent/cli`), like a local `mem remember`;
+  the prejudge runs on the server.
+- HTTP goes through curl with its config on stdin, so the token never appears on a command line.
+- `mem rate 1:used` remembers the client's last recall in `$XDG_STATE_HOME/endoxa/client.json`.
+- Store maintenance (consolidate, sweep, dream, promote, onboard, plan, forget, link…) refuses
+  with a pointer to the server. Hooks still read a local store; routing them is next.
+
 ## Safety
 
 - It binds to 127.0.0.1 by default. Any other host needs `MEM_SERVE_TOKEN`, sent as
@@ -86,6 +103,8 @@ rate with `via: viewer`. A remember also logs the author kind, source, view and 
 `mem stats` prints a `viewer` line: page reads, recalls, memories written (with an edge), ratings.
 
 ## Not yet
+
+- Hooks (failure recall, per-prompt recall, session end) through `MEM_URL`.
 
 - Branch weights on a hosted store: merge status comes from local git and `gh`, which a server
   without the repo doesn't have, so other branches count at full weight there.

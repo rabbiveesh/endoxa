@@ -20,7 +20,7 @@ export function readHash() {
   const [view, rest = ''] = h.split('?');
   const p = new URLSearchParams(rest);
   app.view = view === 'recall' ? 'recall' : 'library';
-  if (app.view === 'library') app.sel = p.get('id') || app.sel;
+  if (app.view === 'library') app.sel = p.get('id');
   if (app.view === 'recall') app.q = p.get('q') || '';
 }
 
