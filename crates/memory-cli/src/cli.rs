@@ -64,6 +64,9 @@ pub enum Cmd {
         /// Open the viewer reading in this world (from worlds.json)
         #[arg(long, value_name = "NAME")]
         world: Option<String>,
+        /// Serve this store instead of $MEMORY_DIR / the default one (e.g. corpus/helix/beliefs)
+        #[arg(long, value_name = "DIR")]
+        store: Option<std::path::PathBuf>,
         /// Address to bind. Anything but loopback needs MEM_SERVE_TOKEN
         #[arg(long, default_value = "127.0.0.1")]
         host: String,

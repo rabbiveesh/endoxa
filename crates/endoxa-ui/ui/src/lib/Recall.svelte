@@ -167,7 +167,7 @@
           <p class="muted">No answer: {ans.error}. Here's what it would have reduced:</p>
         {/if}
         {#if ans.cited?.length}
-          <div class="cites">Cites {#each ans.cited as c, i (i)}<a class="tag" href={slugHref(c)}>{c}</a>{/each}</div>
+          <div class="cites">Cites {#each [...new Set(ans.cited)] as c, i (i)}<a class="tag" href={slugHref(c)}>{c}</a>{/each}</div>
         {/if}
         {#each ans.conflicts || [] as c, i (i)}<div class="warn">⚠ {c}</div>{/each}
         {#each ans.edge_conflicts || [] as [a, b2], i (i)}

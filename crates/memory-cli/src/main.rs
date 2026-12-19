@@ -167,7 +167,7 @@ fn main() {
         Cmd::Scope { action: Some(cli::ScopeCmd::Adopt { ids, dry_run }) } => promote::cmd_scope_adopt(ids, dry_run),
         Cmd::Scope { action: Some(cli::ScopeCmd::Join { product, repo }) } => context::cmd_join(&product, repo, true),
         Cmd::Scope { action: Some(cli::ScopeCmd::Leave { product, repo }) } => context::cmd_join(&product, repo, false),
-        Cmd::Serve { host, port, open, world } => serve::cmd_serve(host, port, open, world),
+        Cmd::Serve { host, port, open, world, store } => serve::cmd_serve(host, port, open, world, store),
         Cmd::Rate { items, verdict, note } => analytics::cmd_rate(items, verdict, note),
         Cmd::Stats { by, since, repo } => analytics::cmd_stats(by, since, repo),
     }

@@ -53,11 +53,19 @@
       <a class={{ on: app.view === 'recall' }} href="#/recall">Recall</a>
     </nav>
     <div class="spacer"></div>
-    {#if app.world || app.asOf}
+    {#if (app.world && !app.ctx?.worlds?.length) || app.asOf}
       <span class="lenschip">
-        {#if app.world}<button onclick={() => (app.world = '')} title="Back to the default world">world: {app.world} ✕</button>{/if}
+        {#if app.world && !app.ctx?.worlds?.length}<button onclick={() => (app.world = '')} title="Back to the default world">world: {app.world} ✕</button>{/if}
         {#if app.asOf}<button onclick={() => (app.asOf = '')} title="Back to now">as of {app.asOf} ✕</button>{/if}
       </span>
+    {/if}
+    {#if app.ctx?.worlds?.length}
+      <label class={['viewas', { inworld: !!app.world }]} title="Read the store under another world's assumption: what it believes if that assumption holds">
+        <span class="muted">World</span>
+        <select class="field" bind:value={app.world}>
+          {#each app.ctx.worlds as w (w.name)}<option value={w.default ? '' : w.name}>{w.name}{w.default ? ' (default)' : ''}</option>{/each}
+        </select>
+      </label>
     {/if}
     {#if app.ctx}
       <label class="viewas" title="Read the store as this audience would. It can only narrow what your configured clearance shows.">
@@ -143,6 +151,10 @@
     align-items: center;
     gap: 6px;
     font-size: 13px;
+  }
+  .inworld select {
+    border-color: var(--violet);
+    color: var(--violet);
   }
   .viewas select {
     width: auto;

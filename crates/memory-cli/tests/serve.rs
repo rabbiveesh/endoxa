@@ -265,3 +265,52 @@ fn worlds_can_be_made_from_the_viewer_and_a_busy_port_moves_on() {
     assert_eq!(o.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&o.stderr).contains("leave out --port"));
 }
+
+/// First stdout line of a `mem serve` that is expected to come up; the server is killed after.
+fn banner(mut c: std::process::Command) -> String {
+    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut out = child.stdout.take().unwrap();
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    while out.read(&mut b).unwrap_or(0) == 1 && b[0] != b'\n' {
+        line.push(b[0]);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    String::from_utf8_lossy(&line).into_owned()
+}
+
+#[test]
+fn serve_checks_the_world_and_can_take_another_store() {
+    let sb = Sandbox::new("serve-store");
+    helix(&sb);
+    let p = free_port().to_string();
+    let line = banner({
+        let mut c = sb.cmd(&sb.root);
+        c.env("ENDOXA_UI_SKIP_BUILD", "1").args(["serve", "--port", &p, "--world", "shell-muscle-memory"]);
+        c
+    });
+    assert!(line.contains("world: shell-muscle-memory"), "{line}");
+
+    let o = sb.cmd(&sb.root).args(["serve", "--port", &p, "--world", "nope"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no world 'nope'"));
+
+    let o = sb.cmd(&sb.root).args(["serve", "--port", &p, "--store", "/no/such/dir"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no store at"));
+
+    // An empty default store has no worlds.json, but --store points at the helix one.
+    let empty = sb.root.join("empty-store");
+    std::fs::create_dir_all(&empty).unwrap();
+    let o = sb.cmd(&sb.root).env("MEMORY_DIR", &empty).args(["serve", "--port", &p, "--world", "shell-muscle-memory"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+    let line = banner({
+        let mut c = sb.cmd(&sb.root);
+        c.env("MEMORY_DIR", &empty).env("ENDOXA_UI_SKIP_BUILD", "1")
+            .args(["serve", "--port", &p, "--store", sb.store().to_str().unwrap(), "--world", "shell-muscle-memory"]);
+        c
+    });
+    let canon = sb.store().canonicalize().unwrap();
+    assert!(line.contains(&format!("(store: {})", canon.display())), "{line}");
+}

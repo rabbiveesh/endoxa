@@ -29,7 +29,15 @@ struct Server {
     author: String,
 }
 
-pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<String>) {
+pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<String>, store: Option<PathBuf>) {
+    if let Some(dir) = store {
+        if !dir.is_dir() {
+            eprintln!("no store at {}", dir.display());
+            std::process::exit(2);
+        }
+        // Before any thread starts: every read goes through store_dir(), which reads MEMORY_DIR.
+        std::env::set_var("MEMORY_DIR", dir.canonicalize().unwrap_or(dir));
+    }
     let token = std::env::var("MEM_SERVE_TOKEN").ok().filter(|t| !t.is_empty());
     let loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
     if !loopback && token.is_none() {
@@ -60,6 +68,9 @@ pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<Stri
     for p in &tries {
         match TcpListener::bind((host.as_str(), *p)) {
             Ok(l) => {
+                if *p != tries[0] {
+                    eprintln!("port {} is taken (another `mem serve`?); using {p}", tries[0]);
+                }
                 bound = Some((l, *p));
                 break;
             }
@@ -573,7 +584,11 @@ fn api_context(s: &Server, r: &Req) -> Resp {
             "store": dir.display().to_string(), "tags": tags, "branches": branches,
             "audience": settings.recall.audience, "author": format!("human:{}", s.author),
             "prejudge": settings.remember.prejudge, "hosted": ctx.repo.is_none(),
-            "worlds": crate::worlds::load(&dir).map(|wf| wf.worlds.iter().map(|w| json!({ "name": w.name, "default": w.is_default, "assumption": w.assumption })).collect::<Vec<_>>()).unwrap_or_default(),
+            "worlds": crate::worlds::load(&dir).map(|wf| {
+                // "main" (or the first) is the default when none says default: true; mark it so.
+                let dflt = wf.default_world().map(|w| w.name.clone());
+                wf.worlds.iter().map(|w| json!({ "name": w.name, "default": Some(&w.name) == dflt.as_ref(), "assumption": w.assumption })).collect::<Vec<_>>()
+            }).unwrap_or_default(),
             "ask_model": std::env::var("ASK_MODEL").or_else(|_| std::env::var("JUDGE_MODEL")).unwrap_or_else(|_| "qwen2.5:7b".into()),
             "version": env!("CARGO_PKG_VERSION"),
             "start_world": s.world,
@@ -891,7 +906,7 @@ fn api_worlds(r: &Req) -> Resp {
                 .map(|(b, l0, l1)| json!({ "id": b.id, "slug": b.slug, "claim": b.claim, "default": if l0 { "current" } else { "defeated" }, "here": if l1 { "current" } else { "defeated" } }))
                 .collect();
             json!({
-                "name": w.name, "default": w.is_default, "assumption": w.assumption, "suppress": w.suppress,
+                "name": w.name, "default": w.name == default.name, "assumption": w.assumption, "suppress": w.suppress,
                 "live": total - sg.content().filter(|b| d.contains(&b.id)).count(), "total": total, "flips": flips,
             })
         })

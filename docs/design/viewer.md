@@ -5,11 +5,14 @@ the **Library** is the base, every memory can be **inspected as a graph**, and *
 what an agent would get back, with recent recalls to rate.
 
 ```
-mem serve [--port N] [--host 127.0.0.1] [--world NAME] [--open]
+mem serve [--port N] [--host 127.0.0.1] [--world NAME] [--store DIR] [--open]
 ```
 
 Without `--port` it takes 7316, or the next free port up to 7335, so two viewers (two stores,
-two worlds) can run side by side. `--world` opens it reading in that world.
+two worlds) can run side by side, and the second says which port it moved to. `--world` opens
+it reading in that world (checked against worlds.json at startup). `--store DIR` serves another
+store than `$MEMORY_DIR`, e.g. a corpus. When the store has worlds, the header has a World
+picker beside "View as"; with none chosen it reads the default world (`main`, else the first).
 
 ## Shape
 
