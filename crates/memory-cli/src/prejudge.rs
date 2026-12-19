@@ -14,6 +14,9 @@ pub struct Verdict {
     pub claims: Vec<String>,
     pub reason: String,
     pub aspects: Aspects,
+    /// Where it holds, picked from the choices offered (`repo` = this repo, as written from here).
+    /// Empty when no choices were offered or the judge picked none of them.
+    pub scopes: Vec<String>,
 }
 
 const SYSTEM: &str = r#"You gatekeep writes to a belief-based memory used by AI coding agents. Every stored belief must be ONE claim: a single proposition that could be true or false, or later superseded, on its own. Evidence, numbers, examples and the reason WHY all belong with that claim (they go in its body) and do not make it a bundle. A fact together with its cause, consequence, mechanism or condition is ONE claim ("X restarts every 6h, which drops in-flight jobs" is one claim: the consequence is the point). It IS a bundle only when it joins claims a careful human would file separately because each would be looked up or superseded on its own: e.g. a finding plus a decision it led to plus a standing rule; two unrelated facts; a status report listing several results. When unsure, it is single.
@@ -31,12 +34,24 @@ Also tag HOW the belief is held. Use exactly these values:
 
 The scope tells where the agent is working (repo:<name>@<branch> = on a branch); judge generality from the content, not the scope.
 
+When SCOPE CHOICES are given, also pick WHERE the belief holds, so it shows up in the right places later. Pick from the choices only:
+- repo: about this codebase (its code, config, conventions, bugs, decisions). The default; most beliefs are repo beliefs.
+- product:<name>: holds for every repo of that product (shared domain rules, the product's infrastructure, team conventions across its repos).
+- toolchain:<name>: holds for ANY project on that language or tool, not just this one ("cargo test runs doc tests too"). Not for how THIS repo uses it.
+- machine:<name>: about this computer's setup: installed tools, paths, versions, hardware, local services, whatever project it's used from.
+- global: about the user (preferences, how they work) or true everywhere.
+Pick several only when it really holds in each (e.g. a toolchain quirk that only bites on this machine: toolchain + machine). When unsure, ["repo"].
+
 Reply with ONLY JSON:
-{"single_claim": true|false, "claims": ["<each separate claim, rewritten to stand alone>"], "reason": "<one short sentence>", "aspects": {"kind": "", "grounding": "", "force": "", "temporality": "", "generality": "", "audience": "", "context": "", "until": "", "negative": false}}
+{"single_claim": true|false, "claims": ["<each separate claim, rewritten to stand alone>"], "reason": "<one short sentence>", "scopes": ["<from SCOPE CHOICES, or [] when none were given>"], "aspects": {"kind": "", "grounding": "", "force": "", "temporality": "", "generality": "", "audience": "", "context": "", "until": "", "negative": false}}
 "claims" is [] when single_claim is true."#;
 
-pub fn judge(model: &str, claim: &str, body: &str, scope: &str, given: &Aspects) -> Result<Verdict, String> {
-    let mut user = format!("SCOPE: {scope}\nCLAIM: {claim}\n");
+pub fn judge(model: &str, claim: &str, body: &str, scope: &str, given: &Aspects, choices: &[String]) -> Result<Verdict, String> {
+    let mut user = format!("SCOPE: {scope}\n");
+    if !choices.is_empty() {
+        user.push_str(&format!("SCOPE CHOICES: {}\n", choices.join(", ")));
+    }
+    user.push_str(&format!("CLAIM: {claim}\n"));
     if !body.trim().is_empty() {
         let body: String = body.chars().take(2000).collect();
         user.push_str(&format!("BODY: {body}\n"));
@@ -46,10 +61,10 @@ pub fn judge(model: &str, claim: &str, body: &str, scope: &str, given: &Aspects)
     }
     let oll = memory_embed::Ollama::from_env();
     let v = memory_embed::chat_json(&oll.url, model, SYSTEM, &user)?;
-    parse_verdict(&v)
+    parse_verdict(&v, choices)
 }
 
-fn parse_verdict(v: &Value) -> Result<Verdict, String> {
+fn parse_verdict(v: &Value, choices: &[String]) -> Result<Verdict, String> {
     let single_claim = v.get("single_claim").and_then(Value::as_bool).ok_or("judge reply has no single_claim")?;
     let claims: Vec<String> = v
         .get("claims")
@@ -71,7 +86,14 @@ fn parse_verdict(v: &Value) -> Result<Verdict, String> {
             let _ = aspects.set(k, &s);
         }
     }
-    Ok(Verdict { single_claim, claims, reason, aspects })
+    // Only tags that were on offer: a judge can't file a belief into a repo or product that isn't
+    // this one's.
+    let scopes: Vec<String> = v
+        .get("scopes")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|t| choices.iter().any(|c| c == t)).map(str::to_string).collect())
+        .unwrap_or_default();
+    Ok(Verdict { single_claim, claims, reason, aspects, scopes })
 }
 
 #[cfg(test)]
@@ -84,7 +106,7 @@ mod tests {
             "single_claim": true, "claims": [], "reason": "",
             "aspects": {"kind": "lead", "grounding": "vibes", "audience": "team", "negative": false, "context": ""}
         });
-        let d = parse_verdict(&v).unwrap();
+        let d = parse_verdict(&v, &[]).unwrap();
         assert!(d.single_claim);
         assert_eq!(d.aspects.kind.as_deref(), Some("lead"));
         assert_eq!(d.aspects.grounding, None);
@@ -93,11 +115,19 @@ mod tests {
     }
 
     #[test]
+    fn scopes_are_kept_only_from_the_choices() {
+        let choices = vec!["repo".to_string(), "toolchain:rust".to_string(), "global".to_string()];
+        let v = serde_json::json!({"single_claim": true, "claims": [], "scopes": ["toolchain:rust", "repo:elsewhere", "product:x"]});
+        assert_eq!(parse_verdict(&v, &choices).unwrap().scopes, ["toolchain:rust"]);
+        assert!(parse_verdict(&v, &[]).unwrap().scopes.is_empty());
+    }
+
+    #[test]
     fn a_bundle_needs_a_usable_split() {
         let one = serde_json::json!({"single_claim": false, "claims": ["only one"], "reason": "x"});
-        assert!(parse_verdict(&one).unwrap().single_claim);
+        assert!(parse_verdict(&one, &[]).unwrap().single_claim);
         let two = serde_json::json!({"single_claim": false, "claims": ["a", "b"], "reason": "x"});
-        let d = parse_verdict(&two).unwrap();
+        let d = parse_verdict(&two, &[]).unwrap();
         assert!(!d.single_claim);
         assert_eq!(d.claims, ["a", "b"]);
     }

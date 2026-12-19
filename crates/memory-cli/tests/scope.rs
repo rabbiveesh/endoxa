@@ -213,7 +213,10 @@ fn the_worker_promotes_merged_branches_and_mentions_abandoned_ones_once() {
 
     // a second pass promotes nothing new and doesn't repeat the abandoned mention
     sb.mem(&repo, &["__worker", "--promote"]);
-    assert!(!sb.mem(&repo, &["recall", "fact"]).contains("feat/gone"));
+    let again = sb.mem(&repo, &["recall", "fact"]);
+    assert!(!again.contains("has no merge I can find"), "{again}");
+    // the abandoned branch's belief still shows (a failed spike is worth seeing), marked and discounted
+    assert!(again.contains("abandoned fact") && again.contains("⎇ feat/gone (gone unmerged)"), "{again}");
     let status = sb.mem(&repo, &["scope"]);
     assert!(status.contains("3 memories on 3 branch(es) — 0 merged, 2 open, 1 closed/gone"), "{status}");
 }

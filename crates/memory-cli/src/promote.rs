@@ -1,8 +1,8 @@
 //! Branch beliefs → repo canon: `mem promote`, `mem scope [adopt]`, and the worker's automatic
 //! promotion pass.
 //!
-//! A belief written on a feature branch is scoped `repo:<id>@<branch>` and stays branch-local
-//! until promoted. Left to a manual `mem promote` nobody runs, they pile up, so the worker does
+//! A belief written on a feature branch is scoped `repo:<id>@<branch>`. Elsewhere in the repo it
+//! shows at reduced weight and its defeats are only contests (`context.rs`) until promoted. Left to a manual `mem promote` nobody runs, they pile up, so the worker does
 //! it: whenever you use `mem` inside a repo (at most every `worker.promote_interval_mins`), it
 //! checks that repo's branch scopes and promotes the ones whose branch has merged. Branches that
 //! closed or vanished without merging are NOT promoted: they're mentioned once on the next recall
@@ -359,9 +359,39 @@ fn default_branch_name(here: &Path) -> String {
     })
 }
 
+/// Weight and label for each of this repo's `branches`, from local git plus the PR states the
+/// last worker pass cached (no network on the read path).
+pub fn branch_weights<'a>(dir: &Path, branches: impl Iterator<Item = &'a String>) -> HashMap<String, (f32, &'static str)> {
+    let Some(id) = repo_id() else { return HashMap::new() };
+    let here = Path::new(".");
+    let index = MergeIndex::build(here, &default_branch_name(here), false)
+        .with_pr_states(load_state(dir).pr_states.get(&id).cloned().unwrap_or_default());
+    let mut out = HashMap::new();
+    for b in branches {
+        out.entry(b.clone()).or_insert_with(|| crate::context::branch_weight(&index.status(b)));
+    }
+    out
+}
+
 /// `mem scope` — the active scopes, plus what's waiting to be promoted in this repo.
 pub fn cmd_scope() {
-    println!("active scopes: {}", crate::active_scopes().join(", "));
+    let ctx = crate::context::Context::detect();
+    println!("active scopes: {}", ctx.tags().join(", "));
+    println!("  machine    {}", ctx.machine.as_deref().unwrap_or("(unknown; set MEM_MACHINE)"));
+    println!("  toolchain  {}", if ctx.toolchains.is_empty() { "(no marker files here)".to_string() } else { ctx.toolchains.join(", ") });
+    match (&ctx.repo, ctx.products.is_empty()) {
+        (Some(_), true) => println!("  product    (none: mem scope join <product> to share beliefs with sibling repos)"),
+        (Some(_), false) => println!("  product    {}", ctx.products.join(", ")),
+        (None, _) => {}
+    }
+    if !ctx.extra.is_empty() {
+        println!("  MEM_SCOPES {}", ctx.extra.join(", "));
+    }
+    if ctx.repo.is_some() {
+        let soft = crate::context::branches_soft();
+        println!("  branches   {}", if soft { "soft: other branches show at reduced weight, their changes as contests" } else { "strict: other branches hidden until promoted" });
+    }
+    println!("file a belief elsewhere: mem remember --scope product|toolchain|machine|global \"…\"");
     let Some(id) = repo_id() else { return };
     let dir = store_dir();
     let Ok(g) = Graph::load_dir(&dir) else { return };

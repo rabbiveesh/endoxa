@@ -1,8 +1,8 @@
 # Belief aspects: named ways a belief is held
 
 Status: grounded in a judge pass over two live stores (2026-12-16). The write path (aspects in the
-belief format, author flags, the prejudge, the audience filter) is implemented; aspect-keyed
-surfacing, defeat rules and soft worlds are still proposals.
+belief format, author flags, the prejudge, the audience filter) and soft worlds (`scopes.md`) are
+implemented; aspect-keyed surfacing and defeat rules are still proposals.
 
 ## Why
 
@@ -110,7 +110,12 @@ Names make rules possible that a float can't express:
 
 ### Soft worlds
 
-Today a world is a hard filter, and the experiment says the filter is wrong 64% of the time for
+Implemented, with scope generalized into typed tags (product, machine, toolchain, repo, branch):
+see `scopes.md`. Branch beliefs now show elsewhere in the repo at reduced weight, and a branch's
+supersedes show off-branch as contests. Promotion still runs on merge, and is what turns a contest
+into a canon supersede. The original proposal follows.
+
+Before this, a world was a hard filter, and the experiment says the filter is wrong 64% of the time for
 branches. The proposal:
 
 - **Visibility comes from `generality`, not from where the belief was written.** A belief written on

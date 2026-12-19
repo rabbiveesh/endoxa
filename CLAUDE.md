@@ -36,7 +36,11 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   - `src/bin/recall.rs` — recall harness.
 - **`crates/memory-cli`** (`mem`) — the user surface. Subcommands: `remember`, `recall`, `expand`,
   `ask` (the one LLM-on-read path), `forget` (reified `retracts` edge, non-destructive), `promote`
-  (lift a branch's beliefs into repo canon), `scope [adopt]` (repo id = main checkout name via the git
+  (lift a branch's beliefs into repo canon), `scope [adopt|join|leave]` (scope = typed tags, `src/context.rs`,
+  `docs/design/scopes.md`: a belief has a home `scope` + `also_in` tags — `product:`/`machine:`/`toolchain:`/
+  `repo:`/`repo:@branch`/`global` — and shows where ANY tag is active; `remember --scope`, the prejudge
+  picks otherwise; other branches are soft (discounted, their defeats shown as `⚑` contests) in reads,
+  strict in edge-writing passes; repo id = main checkout name via the git
   common dir; `adopt` maps old per-worktree ids through `scope-aliases.json` in the store; `src/promote.rs`
   also holds the worker's auto-promotion pass: reads in a repo kick `mem __worker --promote` every
   `worker.promote_interval_mins`, merged branches promote, closed/gone ones are mentioned once;

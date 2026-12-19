@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 
+mod context;
 mod prejudge;
 mod promote;
 mod worker;
@@ -60,11 +61,14 @@ struct RecallSettings {
     /// The security context reads run in: public | team | private. Beliefs whose audience is
     /// above it are invisible (untagged = private). Env: `MEM_RECALL_AUDIENCE=team`.
     audience: String,
+    /// Other branches of this repo: `soft` (visible, discounted by merge status, their defeats
+    /// shown as contests) or `strict` (invisible until promoted). Env: `MEM_RECALL_BRANCHES`.
+    branches: String,
 }
 
 impl Default for RecallSettings {
     fn default() -> Self {
-        RecallSettings { bridges: true, audience: "private".into() }
+        RecallSettings { bridges: true, audience: "private".into(), branches: "soft".into() }
     }
 }
 
@@ -106,8 +110,8 @@ fn main() {
     use cli::{Cli, Cmd};
     use clap::Parser;
     match Cli::parse().command {
-        Cmd::Remember { claim, supersedes, global, refs, body, aspects, no_prejudge } => {
-            cmd_remember(claim.join(" "), supersedes, global, refs, body, aspects, no_prejudge)
+        Cmd::Remember { claim, supersedes, global, scopes, refs, body, aspects, no_prejudge } => {
+            cmd_remember(claim.join(" "), supersedes, global, scopes, refs, body, aspects, no_prejudge)
         }
         Cmd::Recall { query, limit, no_bridges } => cmd_recall(query.join(" "), limit, no_bridges),
         Cmd::Expand { reference } => cmd_expand(reference),
@@ -131,6 +135,8 @@ fn main() {
         Cmd::InternalWorker { promote: true, .. } => worker::run_promote_only(),
         Cmd::Scope { action: None } => promote::cmd_scope(),
         Cmd::Scope { action: Some(cli::ScopeCmd::Adopt { ids, dry_run }) } => promote::cmd_scope_adopt(ids, dry_run),
+        Cmd::Scope { action: Some(cli::ScopeCmd::Join { product, repo }) } => context::cmd_join(&product, repo, true),
+        Cmd::Scope { action: Some(cli::ScopeCmd::Leave { product, repo }) } => context::cmd_join(&product, repo, false),
         Cmd::Rate { items, verdict, note } => analytics::cmd_rate(items, verdict, note),
         Cmd::Stats { by, since, repo } => analytics::cmd_stats(by, since, repo),
     }
@@ -138,10 +144,12 @@ fn main() {
 
 // --- commands --------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_remember(
     claim: String,
     supersedes: Option<String>,
     global: bool,
+    scope_flags: Vec<String>,
     refs: Vec<String>,
     body: String,
     flags: cli::AspectArgs,
@@ -161,8 +169,23 @@ fn cmd_remember(
 
     let mut ev = analytics::Event::start("remember");
     let dir = store_dir();
-    let scope = write_scope(global);
-    ev.set("scope", scope.clone());
+    // WHERE IT HOLDS: the author's --scope/--global tags, else the prejudge's pick, else here.
+    let ctx = context::Context::detect();
+    let mut tags: Vec<String> = Vec::new();
+    if global {
+        tags.push("global".into());
+    }
+    for raw in &scope_flags {
+        match ctx.resolve(raw) {
+            Ok(t) => tags.push(t),
+            Err(e) => {
+                eprintln!("--scope {raw}: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let author_scoped = !tags.is_empty();
+    let here = ctx.write_home();
     ev.set("supersedes", supersedes.is_some());
 
     // PREJUDGE: one claim per belief, aspects filled before the belief exists (cheap to get right
@@ -171,7 +194,8 @@ fn cmd_remember(
     let settings = load_settings().remember;
     if settings.prejudge && !no_prejudge {
         let model = std::env::var("PREJUDGE_MODEL").unwrap_or(settings.prejudge_model);
-        match prejudge::judge(&model, claim.trim(), &body, &scope, &aspects) {
+        let choices = if author_scoped { Vec::new() } else { ctx.choices() };
+        match prejudge::judge(&model, claim.trim(), &body, &here, &aspects, &choices) {
             Ok(v) if !v.single_claim => {
                 eprintln!("not stored: this packs {} separate claims. {}", v.claims.len().max(2), v.reason);
                 eprintln!("Store each one on its own (evidence and rationale go in --body):");
@@ -184,6 +208,9 @@ fn cmd_remember(
                 std::process::exit(3);
             }
             Ok(v) => {
+                if !author_scoped {
+                    tags = v.scopes.iter().map(|t| if t == "repo" { here.clone() } else { t.clone() }).collect();
+                }
                 ev.set("prejudge", "accepted");
                 let by_author = !aspects.is_empty();
                 aspects.fill_from(&v.aspects);
@@ -199,13 +226,23 @@ fn cmd_remember(
         aspects.tagged_by = Some("author".into());
     }
 
+    if tags.is_empty() {
+        tags.push(here.clone());
+    }
+    let tags = context::order_tags(tags);
+    let scope = tags[0].clone();
+    let also_in = &tags[1..];
+
     let txn = iso_now();
     if aspects.temporality.as_deref() == Some("snapshot") && aspects.as_of.is_none() {
         aspects.as_of = Some(txn[..10].to_string()); // a snapshot is "as of now" unless told otherwise
     }
     let id = content_id(&format!("{}|{txn}", claim.trim()));
     let slug = slugify(claim.trim());
-    let md = belief_md(&id, &slug, &scope, claim.trim(), &refs, &body, &txn, &aspects);
+    let mut md = belief_md(&id, &slug, &scope, claim.trim(), &refs, &body, &txn, &aspects);
+    if !also_in.is_empty() {
+        md = md.replacen(&format!("scope: {scope}\n"), &format!("scope: {scope}\nalso_in: [{}]\n", also_in.join(", ")), 1);
+    }
     if let Err(e) = std::fs::write(dir.join(format!("{id}.md")), md) {
         eprintln!("failed to write: {e}");
         std::process::exit(1);
@@ -222,8 +259,9 @@ fn cmd_remember(
         ev.set("kind", k.clone());
     }
     let note = if linked > 0 { format!(" — Linker drew {linked} edge(s)") } else { String::new() };
-    let tags = aspect_tags(&aspects, true);
-    println!("remembered {id} [{slug}] in scope={scope}{note}{}", if tags.is_empty() { String::new() } else { format!("  {tags}") });
+    let shown = aspect_tags(&aspects, true);
+    ev.set("scope", tags.join("+"));
+    println!("remembered {id} [{slug}] in scope={}{note}{}", tags.join("+"), if shown.is_empty() { String::new() } else { format!("  {shown}") });
     // Lazy background work: writes are the intent signal. Count this one; if the sleep-stage
     // threshold trips, kick a detached `mem __worker` (never blocks or breaks the foreground).
     worker::note_writes_and_kick(&dir, 1);
@@ -249,8 +287,9 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
         Ok(g) => g,
         Err(_) => { println!("No memories yet. Add one:  mem remember \"<a thing you learned>\""); return; }
     };
-    // scope-filter BEFORE resolving the frontier (gives branch divergence for free)
-    let sg = scoped_graph(&g, &scopes);
+    // scope-filter BEFORE resolving the frontier (gives branch divergence for free); other
+    // branches come along softly, their defeats held back as contests
+    let context::View { graph: sg, off_branch, contests } = scoped_view(&g, &scopes, context::Reach::Soft);
     if sg.is_empty() {
         println!(
             "Nothing in scope ({}). Add one:  mem remember \"<claim>\"   (or onboard a repo:  mem onboard <repo>)",
@@ -292,6 +331,14 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
             }
         }
     }
+    // BRANCH WEIGHT: a belief from another branch counts by that branch's merge status (open a
+    // little less, closed-unmerged clearly less). It stays visible: a failed spike is worth seeing.
+    let branch_info = if off_branch.is_empty() { HashMap::new() } else { promote::branch_weights(&dir, off_branch.values()) };
+    for (id, _slug, _claim, score) in hits.iter_mut() {
+        if let (Some(s), Some(br)) = (score.as_mut(), off_branch.get(id.as_str())) {
+            *s *= branch_info.get(br).map(|w| w.0).unwrap_or(1.0);
+        }
+    }
     hits.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
 
     // DUPLICATE FOLD (surfacing-stage, AFTER ranking, BEFORE truncate). A `same-as` cluster takes
@@ -330,6 +377,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     // expandable (and can probe with `mem expand`) — we don't walk the graph for it here.
     let slug_of = |id: &str| sg.by_id(id).map(|b| b.slug.clone());
     let mut any_expandable = false;
+    let mut any_contest = false;
     for (id, slug, claim, score) in &hits {
         let raw = adj.get(id).map(|v| v.as_slice()).unwrap_or(&[]);
         let edges = collapse(id, raw);
@@ -366,13 +414,36 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
         };
         let aspects = sg.by_id(id).map(|b| aspect_tags(&b.aspects, false)).unwrap_or_default();
         let aspects = if aspects.is_empty() { String::new() } else { format!("  {aspects}") };
+        // Where it comes from, when that isn't here: another branch, or a shared tag.
+        let whence = match off_branch.get(id.as_str()) {
+            Some(br) => match branch_info.get(br) {
+                Some((_, label)) => format!("  ⎇ {br} ({label})"),
+                None => format!("  ⎇ {br}"),
+            },
+            None => sg.by_id(id).and_then(|b| via_tag(b, &scopes)).map(|t| format!("  ⌖ {t}")).unwrap_or_default(),
+        };
+        let held = contests.get(id.as_str()).map(|cs| {
+            any_contest = true;
+            let named: Vec<String> = cs
+                .iter()
+                .map(|c| {
+                    let by = sg.by_id(&c.by).or_else(|| g.by_id(&c.by)).map(|b| b.slug.clone()).unwrap_or_else(|| c.by.clone());
+                    let verb = if c.kind == EdgeKind::Retracts { "retracted" } else { "superseded" };
+                    format!("{verb} on {} by [{by}]", c.branch)
+                })
+                .collect();
+            format!("  ⚑ {}", named.join("; "))
+        }).unwrap_or_default();
         match score {
-            Some(s) => println!("• ({s:.2}) [{slug}] {claim}{aspects}{tag}{dup}{warn}"),
-            None => println!("• [{slug}] {claim}{aspects}{tag}{dup}{warn}"),
+            Some(s) => println!("• ({s:.2}) [{slug}] {claim}{aspects}{whence}{tag}{dup}{warn}{held}"),
+            None => println!("• [{slug}] {claim}{aspects}{whence}{tag}{dup}{warn}{held}"),
         }
     }
     if any_expandable {
         println!("\ndrill into linked context: mem expand <slug>");
+    }
+    if any_contest {
+        println!("⚑ = changed on another branch; it still holds here until that branch merges (or `mem forget` it here).");
     }
 
     // SERENDIPITY L1 (surfacing-stage, deterministic — no LLM, no resolver touch). Push at most
@@ -437,7 +508,7 @@ fn cmd_expand(reference: String) {
         Ok(g) => g,
         Err(_) => { println!("No memories yet."); return; }
     };
-    let sg = scoped_graph(&g, &scopes);
+    let context::View { graph: sg, off_branch, contests } = scoped_view(&g, &scopes, context::Reach::Soft);
     let Some(id) = sg.resolve_ref(reference) else {
         println!("No belief '{reference}' in scope ({}).", scopes.join(", "));
         return;
@@ -446,7 +517,19 @@ fn cmd_expand(reference: String) {
     ev.set("found", true);
     println!("[{}] {}", target.slug, target.claim);
     let tags = aspect_tags(&target.aspects, true);
-    println!("{}\n", if tags.is_empty() { "(no aspects recorded)".to_string() } else { tags });
+    println!("{}", if tags.is_empty() { "(no aspects recorded)".to_string() } else { tags });
+    let mut whence = vec![belief_scope(target).into_owned()];
+    whence.extend(target.also_in.iter().cloned());
+    match off_branch.get(&id) {
+        Some(br) => println!("scope: {}  (another branch: {br}; shown here at reduced weight)\n", whence.join(" + ")),
+        None => println!("scope: {}\n", whence.join(" + ")),
+    }
+    for c in contests.get(&id).map(|v| v.as_slice()).unwrap_or(&[]) {
+        if let Some(by) = sg.by_id(&c.by).or_else(|| g.by_id(&c.by)) {
+            let verb = if c.kind == EdgeKind::Retracts { "retracted" } else { "superseded" };
+            println!("  ⚑ {verb} on {}  [{}] {}", c.branch, by.slug, by.claim);
+        }
+    }
 
     let defeated = sg.defeated();
     let adj = sg.adjacency(&defeated);
@@ -1049,7 +1132,10 @@ fn consolidate(dir: &PathBuf, new_id: &str, scope: &str, hints: &[Hint]) -> usiz
         Ok(g) => g,
         Err(_) => return 0,
     };
-    let sg = scoped_graph(&g, &active_scopes());
+    // The new belief may be filed under a tag that isn't active here (`--scope toolchain:zig`).
+    let mut scopes = active_scopes();
+    scopes.push(scope.to_string());
+    let sg = scoped_graph(&g, &scopes);
     let Some(new) = sg.by_id(new_id) else {
         return 0;
     };
@@ -1156,7 +1242,7 @@ fn consolidate_pass(dir: &PathBuf, scopes: &[String], limit: usize) -> Result<(u
         Ok(g) => g,
         Err(_) => return Ok((0, 0, 0)),
     };
-    let sg = scoped_graph(&g, scopes);
+    let sg = strict_graph(&g, scopes);
     let content: Vec<&Belief> = sg.content().collect();
     if content.is_empty() {
         return Ok((0, 0, 0));
@@ -1195,7 +1281,7 @@ fn consolidate_pass(dir: &PathBuf, scopes: &[String], limit: usize) -> Result<(u
     // Reload to count depends_on candidates (the edges just drawn may have created some).
     let n_review = match Graph::load_dir(dir) {
         Ok(g2) => {
-            let sg2 = scoped_graph(&g2, scopes);
+            let sg2 = strict_graph(&g2, scopes);
             depends_on_candidates(&sg2, &sg2.defeated()).len()
         }
         Err(_) => 0,
@@ -1248,7 +1334,7 @@ pub struct SweepPassResult {
 pub fn sweep_pass(dir: &PathBuf, limit: usize, threshold: f32, dry: bool, replay_ledger: bool) -> Result<SweepPassResult, String> {
     let scopes = active_scopes();
     let g = Graph::load_dir(dir).map_err(|_| "No memories yet.".to_string())?;
-    let sg = scoped_graph(&g, &scopes);
+    let sg = strict_graph(&g, &scopes);
     let defeated = sg.defeated();
     let content: Vec<&Belief> = sg.content().collect();
     if content.len() < 2 {
@@ -1465,7 +1551,7 @@ fn cmd_reduce(dry_run: bool) {
         Ok(g) => g,
         Err(_) => { println!("No memories yet."); return; }
     };
-    let sg = scoped_graph(&g, &scopes);
+    let sg = strict_graph(&g, &scopes);
     let current = sg.current_content(&sg.defeated());
     if current.len() < 2 {
         println!("Need at least 2 current beliefs in scope to reduce.");
@@ -1601,7 +1687,7 @@ fn dream_pass(dir: &PathBuf, scopes: &[String], limit: usize) -> Result<DreamOut
         Ok(g) => g,
         Err(_) => return Ok(none(0)),
     };
-    let sg = scoped_graph(&g, scopes);
+    let sg = strict_graph(&g, scopes);
     let content: Vec<&Belief> = sg.content().collect();
     if content.len() < 2 {
         return Ok(none(0));
@@ -1700,7 +1786,7 @@ fn cmd_review(limit: usize) {
         Ok(g) => g,
         Err(_) => { println!("No memories yet."); return; }
     };
-    let sg = scoped_graph(&g, &scopes);
+    let sg = strict_graph(&g, &scopes);
     let defeated = sg.defeated();
     let mut cands = depends_on_candidates(&sg, &defeated);
     if cands.is_empty() {
@@ -2234,32 +2320,18 @@ fn is_default_branch(b: &str) -> bool {
     }
 }
 
-/// Scopes visible for recall here: global, + repo canon, + this feature branch (if any).
+/// The scope tags active here, broadest first: global, this machine, the repo's toolchains and
+/// products, the repo, this feature branch (see `context.rs`).
 fn active_scopes() -> Vec<String> {
-    let mut s = vec!["global".to_string()];
-    if let Some(id) = repo_id() {
-        s.push(format!("repo:{id}"));
-        if let Some(b) = current_branch() {
-            if !is_default_branch(&b) {
-                s.push(format!("repo:{id}@{b}"));
-            }
-        }
-    }
-    s
+    context::Context::detect().tags()
 }
 
-/// Scope to TAG a new belief: most-specific active scope (or global outside a repo / --global).
+/// Scope to TAG a new belief by default: this branch, this repo, or global outside a repo.
 fn write_scope(global: bool) -> String {
     if global {
         return "global".into();
     }
-    match repo_id() {
-        None => "global".into(),
-        Some(id) => match current_branch() {
-            Some(b) if !is_default_branch(&b) => format!("repo:{id}@{b}"),
-            _ => format!("repo:{id}"),
-        },
-    }
+    context::Context::detect().write_home()
 }
 
 /// A belief's scope as recall/promote see it: its stored scope, with `scope-aliases.json` applied
@@ -2352,6 +2424,16 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// The shared tag that made a belief visible here, when none of its tags is global or this repo.
+fn via_tag(b: &Belief, active: &[String]) -> Option<String> {
+    let home = belief_scope(b);
+    let tags: Vec<&str> = std::iter::once(home.as_ref()).chain(b.also_in.iter().map(String::as_str)).collect();
+    if tags.iter().any(|t| *t == "global" || (t.starts_with("repo:") && active.iter().any(|a| a == t))) {
+        return None;
+    }
+    tags.into_iter().find(|t| active.iter().any(|a| a == t)).map(str::to_string)
+}
+
 fn belief_scope(b: &Belief) -> std::borrow::Cow<'_, str> {
     if b.scope.is_empty() {
         return "global".into();
@@ -2413,11 +2495,26 @@ fn normalize_scope<'a>(raw: &'a str, aliases: &HashMap<String, String>) -> std::
     out
 }
 
-/// Clone the in-scope beliefs (content + edge-beliefs) into a sub-graph, so frontier
-/// resolution is scope-relative — branch-scoped supersedes only bite when that branch is active.
+/// Clone the visible beliefs (content + edge-beliefs) into a sub-graph, so frontier resolution is
+/// scope-relative. Soft reach: other branches of this repo show, but their defeats stay on their
+/// branch (see `context::view`).
 fn scoped_graph(g: &Graph, scopes: &[String]) -> Graph {
+    scoped_view(g, scopes, context::Reach::Soft).graph
+}
+
+/// Only the active tags, no other branches: for passes that write edges in the background.
+fn strict_graph(g: &Graph, scopes: &[String]) -> Graph {
+    scoped_view(g, scopes, context::Reach::Strict).graph
+}
+
+fn scoped_view(g: &Graph, scopes: &[String], reach: context::Reach) -> context::View {
+    let mut v = context::view(g, scopes, reach);
+    v.graph = audience_filter(v.graph);
+    v
+}
+
+fn audience_filter(in_scope: Graph) -> Graph {
     let clearance = Aspects::audience_rank(&load_settings().recall.audience);
-    let in_scope = scoped_graph_unfiltered(g, scopes);
     if clearance >= Aspects::audience_rank("private") {
         return in_scope;
     }
@@ -2434,15 +2531,6 @@ fn scoped_graph(g: &Graph, scopes: &[String]) -> Graph {
         .cloned()
         .collect();
     Graph::from_beliefs(kept)
-}
-
-fn scoped_graph_unfiltered(g: &Graph, scopes: &[String]) -> Graph {
-    let sub: Vec<Belief> = g
-        .iter()
-        .filter(|b| { let sc = belief_scope(b); scopes.iter().any(|s| *s == sc) })
-        .cloned()
-        .collect();
-    Graph::from_beliefs(sub)
 }
 
 // --- belief writing --------------------------------------------------------------------

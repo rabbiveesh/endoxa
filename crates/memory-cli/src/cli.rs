@@ -29,6 +29,11 @@ pub enum Cmd {
         /// Write to the global scope instead of this repo
         #[arg(long)]
         global: bool,
+        /// Where it holds (repeatable): repo, product, toolchain, machine, global, or type:value
+        /// like toolchain:rust. Bare names take the active one. Default: the prejudge picks,
+        /// else this branch/repo
+        #[arg(long = "scope", value_name = "TAG")]
+        scopes: Vec<String>,
         /// A reference to attach (repeatable)
         #[arg(long = "ref", value_name = "R", allow_hyphen_values = true)]
         refs: Vec<String>,
@@ -221,6 +226,22 @@ pub enum ScopeCmd {
         ids: Vec<String>,
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Put this repo (or --repo) in a product, so beliefs filed under `product:<name>` show in
+    /// every repo of it. The map lives in scope-map.json in the store
+    Join {
+        #[arg(value_name = "PRODUCT")]
+        product: String,
+        /// A repo id other than this one
+        #[arg(long, value_name = "ID")]
+        repo: Option<String>,
+    },
+    /// Take this repo (or --repo) out of a product
+    Leave {
+        #[arg(value_name = "PRODUCT")]
+        product: String,
+        #[arg(long, value_name = "ID")]
+        repo: Option<String>,
     },
 }
 
