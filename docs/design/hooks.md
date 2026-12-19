@@ -32,6 +32,48 @@ counts, nudges spent, and beliefs already shown. It also counts repo pairs seen 
 Decided against for now: rules before risky commands (PreToolUse), and re-injecting context after
 compaction.
 
+## Failure recall (`hooks/failure.rs`)
+
+- **PostToolUseFailure.** The query is the command's key (e.g. `cargo test`) plus the first
+  meaningful error line, scrubbed of paths, numbers and words every error shares. Up to two beliefs
+  that clear the bar come back as context: cosine 0.62, or 0.5 word overlap when ollama doesn't
+  answer within 2 s. Warnings, rules and procedures clear a bar 0.04 lower.
+- **PermissionDenied.** Same recall, keyed on what was touched and the classifier's reason. A miss
+  spends one nudge asking Claude to remember the workaround it finds.
+- Every belief is shown at most once per session, and interrupts are ignored. Calibrate the bars
+  and the noise-word list on real failures.
+
+## End-of-turn nudge (`hooks/stop.rs`)
+
+Off by default (`hooks.stop`). At most one nudge per Stop, each signal once per session, all of
+them under the session cap. It returns `additionalContext`, never a block, and stays silent while
+`stop_hook_active`. The signals are tried in this order:
+
+1. `lead-hanging`: a lead's completion was held for its outcome and never resolved.
+2. `fail-pass`: a command failed, the same command (by key) later passed, and nothing was
+   remembered after the pass.
+3. `denial-workaround`: auto mode blocked something, work carried on, and nothing was remembered.
+4. `discovery`: the turn's last message contains a finding phrase ("turns out", "root cause", "the
+   issue was", …), and nothing was remembered during the turn.
+
+**Calibration:** `mem hook replay ~/.claude/projects/<project>/*.jsonl [--cap N] [--quiet]` rebuilds
+Bash results and turn ends from transcripts and prints where each signal would have fired, with the
+turn's closing line. Then it prints per-signal counts. The session record goes to a scratch file,
+so the store is untouched and transcripts never leave the machine.
+
+## Crossing repos (`hooks/cwd.rs`)
+
+A `cd` from one repo into another means they're connected. CwdChanged suggests a product, and
+never joins one itself:
+
+- **One repo is in a product:** suggest joining it.
+- **Neither is:** suggest a name from their common prefix (`Swimply_Admin` + `Swimply_App` →
+  `swimply`) and the two join commands.
+- **They already share a product:** say nothing.
+
+It fires once per pair per session, outside the nudge cap. Repo pairs are counted across sessions,
+and `mem scope` lists repos often worked on together that don't share a product.
+
 ## Session end (`hooks/end.rs`)
 
 SessionEnd has about 1.5 s and can't talk to Claude, so it hands a `__BranchStatus` event to a
@@ -46,6 +88,7 @@ and never part of the log:
 
 `recall`, `plan` and `scope` print one `⚐ loose ends` line per new status, and the next session
 start on that branch includes the list.
+
 ## A/B and logging
 
 Every hook call that does something writes a `hook` line to the local event log (`.events.jsonl`,
