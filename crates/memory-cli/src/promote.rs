@@ -375,6 +375,7 @@ pub fn branch_weights<'a>(dir: &Path, branches: impl Iterator<Item = &'a String>
 
 /// `mem scope` — the active scopes, plus what's waiting to be promoted in this repo.
 pub fn cmd_scope() {
+    crate::hooks::end::surface_loose_ends();
     let ctx = crate::context::Context::detect();
     println!("active scopes: {}", ctx.tags().join(", "));
     println!("  machine    {}", ctx.machine.as_deref().unwrap_or("(unknown; set MEM_MACHINE)"));
@@ -390,6 +391,26 @@ pub fn cmd_scope() {
     if ctx.repo.is_some() {
         let soft = crate::context::branches_soft();
         println!("  branches   {}", if soft { "soft: other branches show at reduced weight, their changes as contests" } else { "strict: other branches hidden until promoted" });
+    }
+    if let Some(here) = &ctx.repo {
+        // Repos often worked on in the same session (from the Claude Code hooks) that share no product.
+        let map = crate::context::ScopeMap::load(&store_dir());
+        let mine = map.products_of(here);
+        let mut often: Vec<(String, u32)> = crate::hooks::load_state(&store_dir())
+            .repo_pairs
+            .into_iter()
+            .filter(|(_, n)| *n >= 2)
+            .filter_map(|(k, n)| {
+                let (a, b) = k.split_once('|')?;
+                let other = if a == here { b } else if b == here { a } else { return None };
+                (!map.products_of(other).iter().any(|p| mine.contains(p))).then(|| (other.to_string(), n))
+            })
+            .collect();
+        often.sort_by(|a, b| b.1.cmp(&a.1));
+        if !often.is_empty() {
+            let list: Vec<String> = often.iter().take(5).map(|(r, n)| format!("{r} ({n} sessions)")).collect();
+            println!("  often with {}  — same product? mem scope join <name> (here and --repo <id>)", list.join(", "));
+        }
     }
     println!("file a belief elsewhere: mem remember --scope product|toolchain|machine|global \"…\"");
     let Some(id) = repo_id() else { return };
