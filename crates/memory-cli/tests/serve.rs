@@ -221,6 +221,14 @@ fn a_thin_client_reads_and_writes_the_hosted_store() {
     let (_, out, _) = client("t0ken", &["world"]);
     assert!(out.contains("shell-muscle-memory"), "{out}");
 
+    // The hooks' fast recall, served for clients (lexical here: shared content words).
+    let mut s2 = std::net::TcpStream::connect(("127.0.0.1", srv.1)).unwrap();
+    write!(s2, "GET /api/quick?q=backspace%20empty%20prompt%20abort%20command&limit=3 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer t0ken\r\n\r\n").unwrap();
+    let mut raw = String::new();
+    s2.read_to_string(&mut raw).unwrap();
+    let q: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert!(!q["hits"].as_array().unwrap().is_empty(), "{q}");
+
     let (code, _, err) = client("t0ken", &["sweep"]);
     assert_eq!(code, Some(2));
     assert!(err.contains("works on the store itself"), "{err}");

@@ -273,6 +273,7 @@ fn route(s: &Server, r: &Req) -> Resp {
             ("GET", "worlds") => api_worlds(r),
             ("POST", "worlds") => api_world_save(r),
             ("GET", "ask") => api_ask(r),
+            ("GET", "quick") => api_quick(r),
             ("GET", "beliefs") => api_beliefs(r),
             ("GET", p) if p.starts_with("beliefs/") => api_belief(r, &p["beliefs/".len()..]),
             ("GET", "recall") => api_recall(r),
@@ -789,6 +790,26 @@ fn note(ev: &mut analytics::Event, r: &Req, q: &str, ids: &[String]) -> String {
     let via = if remote(r) { r.headers.get("x-mem-via").cloned().unwrap_or_else(|| "client".into()) } else { "viewer".into() };
     remember_recent(&crate::store_dir(), &id, q, ids, &via);
     id
+}
+
+/// The hooks' fast recall for a thin client: only already-embedded beliefs, a 2 s embed budget,
+/// lexical otherwise (see `hooks::quick_recall`).
+fn api_quick(r: &Req) -> Resp {
+    let q = r.query.get("q").cloned().unwrap_or_default();
+    let kinds_s = r.query.get("kinds").cloned().unwrap_or_default();
+    let kinds: Vec<&str> = kinds_s.split(',').filter(|k| !k.is_empty()).collect();
+    let limit = r.query.get("limit").and_then(|v| v.parse().ok()).unwrap_or(6usize).min(20);
+    let (hits, semantic) = crate::hooks::quick_recall_in(&ctx_of(r).tags(), &q, &kinds, limit);
+    let mut ev = analytics::Event::start("quick");
+    caller(&mut ev, r);
+    ev.set("n", hits.len());
+    Resp::json(
+        200,
+        json!({
+            "semantic": semantic,
+            "hits": hits.iter().map(|(id, slug, claim, kind, score)| json!({ "id": id, "slug": slug, "claim": claim, "kind": kind, "score": score })).collect::<Vec<_>>(),
+        }),
+    )
 }
 
 // --- ask and worlds ------------------------------------------------------------------------

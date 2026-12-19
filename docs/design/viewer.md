@@ -80,7 +80,9 @@ a hosted `mem serve` (`src/client.rs`): `remember`, `recall`, `expand`, `ask`, `
 - HTTP goes through curl with its config on stdin, so the token never appears on a command line.
 - `mem rate 1:used` remembers the client's last recall in `$XDG_STATE_HOME/endoxa/client.json`.
 - Store maintenance (consolidate, sweep, dream, promote, onboard, plan, forget, link…) refuses
-  with a pointer to the server. Hooks still read a local store; routing them is next.
+  with a pointer to the server. The hooks' fast recall (failure recall, per-prompt recall) asks
+  the server too (`GET /api/quick`, a 4 s budget, silent on failure); the session-end judge and
+  the cwd-scope prompt still use local state.
 
 ## Safety
 
@@ -114,7 +116,7 @@ rate with `via: viewer`. A remember also logs the author kind, source, view and 
 
 ## Not yet
 
-- Hooks (failure recall, per-prompt recall, session end) through `MEM_URL`.
+- The session-end judge and cwd-scope prompt through `MEM_URL`.
 
 - Branch weights on a hosted store: merge status comes from local git and `gh`, which a server
   without the repo doesn't have, so other branches count at full weight there.

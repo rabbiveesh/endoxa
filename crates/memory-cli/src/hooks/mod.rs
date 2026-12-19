@@ -436,9 +436,25 @@ pub fn quick_recall(query: &str, kinds: &[&str], limit: usize) -> (Vec<Hit>, boo
         note("mode", "skipped");
         return (Vec::new(), false);
     }
+    // A thin client of a hosted store asks the server, which has the store and embeddings.
+    if let Some(base) = crate::client::url() {
+        let (hits, semantic) = crate::client::quick_recall(&base, query, kinds, limit);
+        note("mode", if semantic { "semantic" } else { "lexical" });
+        note("remote", true);
+        return (hits, semantic);
+    }
+    quick_recall_in(&crate::active_scopes(), query, kinds, limit)
+}
+
+/// `quick_recall` over the given scope tags (the server's side of a client's hook recall).
+pub fn quick_recall_in(scopes: &[String], query: &str, kinds: &[&str], limit: usize) -> (Vec<Hit>, bool) {
+    let words = content_words(query);
+    if words.len() < MIN_QUERY_WORDS {
+        return (Vec::new(), false);
+    }
     let dir = store_dir();
     let Ok(g) = crate::Graph::load_dir(&dir) else { return (Vec::new(), false) };
-    let sg = crate::scoped_graph(&g, &crate::active_scopes());
+    let sg = crate::scoped_graph(&g, scopes);
     let defeated = sg.defeated();
     let current: Vec<&crate::Belief> = sg
         .current_content(&defeated)

@@ -10,7 +10,8 @@
 //! token, body) is passed to curl as a config on stdin, never on the command line, so the token
 //! doesn't show up in `ps`.
 //!
-//! Remote: remember, recall, expand, ask, rate, world (list). Everything that maintains the store
+//! Remote: remember, recall, expand, ask, rate, world (list), and the hooks' fast recall
+//! (failure and per-prompt recall). Everything that maintains the store
 //! itself (consolidate, sweep, dream, promote, onboard…) runs where the store is.
 
 use crate::cli::{AspectArgs, Cmd, WorldCmd};
@@ -64,10 +65,25 @@ fn q(s: &str) -> String {
 
 /// One request; (status, JSON body). Transport failures exit with a clear message.
 fn call(base: &str, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
+    match try_call(base, method, path, body, 120) {
+        Some((401, _)) => {
+            eprintln!("{base} refused this client: set MEM_TOKEN to the server's MEM_SERVE_TOKEN");
+            std::process::exit(1);
+        }
+        Some(r) => r,
+        None => {
+            eprintln!("can't reach {base}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// One request with a time limit; None when the server can't be reached.
+fn try_call(base: &str, method: &str, path: &str, body: Option<&Value>, secs: u32) -> Option<(u16, Value)> {
     let mut cfg = String::new();
     cfg.push_str(&format!("url = {}\n", q(&format!("{base}/api/{path}"))));
     cfg.push_str(&format!("request = {}\n", q(method)));
-    cfg.push_str("silent\nshow-error\nmax-time = 120\n");
+    cfg.push_str(&format!("silent\nshow-error\nmax-time = {secs}\n"));
     cfg.push_str(&format!("write-out = {}\n", q("\n%{http_code}")));
     if let Ok(t) = std::env::var("MEM_TOKEN") {
         cfg.push_str(&format!("header = {}\n", q(&format!("Authorization: Bearer {}", t.trim()))));
@@ -79,28 +95,16 @@ fn call(base: &str, method: &str, path: &str, body: Option<&Value>) -> (u16, Val
         cfg.push_str(&format!("header = {}\n", q("Content-Type: application/json")));
         cfg.push_str(&format!("data-binary = {}\n", q(&b.to_string())));
     }
-    let child = Command::new("curl").args(["--config", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
-    let Ok(mut child) = child else {
-        eprintln!("can't run curl, which the MEM_URL client needs");
-        std::process::exit(1);
-    };
+    let mut child = Command::new("curl").args(["--config", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
     let _ = child.stdin.take().map(|mut s| s.write_all(cfg.as_bytes()));
-    let out = child.wait_with_output().unwrap_or_else(|e| {
-        eprintln!("curl failed: {e}");
-        std::process::exit(1);
-    });
+    let out = child.wait_with_output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let (body, code) = text.rsplit_once('\n').unwrap_or(("", text.as_str()));
     let status: u16 = code.trim().parse().unwrap_or(0);
     if status == 0 {
-        eprintln!("can't reach {base}: {}", String::from_utf8_lossy(&out.stderr).trim());
-        std::process::exit(1);
+        return None;
     }
-    if status == 401 {
-        eprintln!("{base} refused this client: set MEM_TOKEN to the server's MEM_SERVE_TOKEN");
-        std::process::exit(1);
-    }
-    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+    Some((status, serde_json::from_str(body).unwrap_or(Value::Null)))
 }
 
 fn ok_or_exit((status, v): (u16, Value)) -> Value {
@@ -392,4 +396,21 @@ fn worlds(base: &str) {
         }
         println!();
     }
+}
+
+/// The hooks' fast recall, done by the server (`GET /api/quick`): the same hits and scores a
+/// local hook would compute. Any failure is silent and empty: a hook must never get in the way.
+pub fn quick_recall(base: &str, query: &str, kinds: &[&str], limit: usize) -> (Vec<crate::hooks::Hit>, bool) {
+    let path = format!("quick?q={}&kinds={}&limit={limit}", enc(query), enc(&kinds.join(",")));
+    let Some((200, v)) = try_call(base, "GET", &path, None, 4) else { return (Vec::new(), false) };
+    let hits = v["hits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|h| {
+            let st = |k: &str| h[k].as_str().unwrap_or("").to_string();
+            (st("id"), st("slug"), st("claim"), st("kind"), h["score"].as_f64().unwrap_or(0.0) as f32)
+        })
+        .collect();
+    (hits, v["semantic"].as_bool().unwrap_or(false))
 }
