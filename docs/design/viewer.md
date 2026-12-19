@@ -62,7 +62,10 @@ analytics log is never read by a command; the viewer's recall list does not come
 - The Svelte 5 source lives in `crates/endoxa-ui/ui` (a plain Vite SPA, no SvelteKit; the graph
   is hand-rolled SVG). The `endoxa-ui` crate embeds the built files.
 - Its `build.rs` runs `npm run build` when `ui/node_modules` exists (run `npm ci` there once),
-  and re-runs when the UI source changes. Without Node it embeds a prebuilt `ui/dist` if there
+  and re-runs when the UI source changes. If that build fails, the cargo build fails with npm's
+  output (node_modules means the UI was wanted; a silent placeholder hid a too-old Node once).
+  Vite 8 needs Node >= 20.19: `ui/package.json` declares it, `ui/.npmrc` makes `npm ci` enforce it,
+  and `ui/.node-version` says 22. Without Node it embeds a prebuilt `ui/dist` if there
   is one, else a placeholder page that says how to build. `cargo build` never touches the network.
 - `ENDOXA_UI_SKIP_BUILD=1` skips the npm step. `MEM_UI_DIR=<dist>` serves files from disk
   instead of the embedded bundle (for UI work: `npm run dev` proxies `/api` to `mem serve`).

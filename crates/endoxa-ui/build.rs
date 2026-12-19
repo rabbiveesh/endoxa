@@ -1,7 +1,7 @@
 //! Builds the Svelte UI (if it can) and generates `assets.rs`: a table of `include_bytes!`.
 //!
 //! Order: (1) Node + ui/node_modules present → `npm run build` into OUT_DIR, rerun when the UI
-//! sources change; (2) a prebuilt ui/dist/ → embed it; (3) otherwise a placeholder page.
+//! sources change (a failed build fails the cargo build: node_modules means the UI was wanted); (2) a prebuilt ui/dist/ → embed it; (3) otherwise a placeholder page.
 //! Never touches the network: installing node_modules (`npm ci`) is a manual, one-time step.
 
 use std::path::{Path, PathBuf};
@@ -21,11 +21,19 @@ fn main() {
     let skip = std::env::var("ENDOXA_UI_SKIP_BUILD").is_ok();
     if !skip && ui.join("node_modules").is_dir() {
         let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
-        let status = Command::new(npm).args(["run", "build", "--silent"]).current_dir(&ui).env("ENDOXA_UI_OUT", &built_dir).status();
-        match status {
-            Ok(s) if s.success() => dist = Some(built_dir.clone()),
-            Ok(s) => println!("cargo:warning=endoxa-ui: `npm run build` failed ({s}); embedding the placeholder"),
-            Err(e) => println!("cargo:warning=endoxa-ui: couldn't run npm ({e}); embedding the placeholder"),
+        let out = Command::new(npm).args(["run", "build", "--silent"]).current_dir(&ui).env("ENDOXA_UI_OUT", &built_dir).output();
+        // node_modules is there, so a UI was wanted: a failed build stops here, loudly, instead of
+        // quietly shipping the placeholder (cargo hides build-script warnings on `cargo install`).
+        match out {
+            Ok(o) if o.status.success() => dist = Some(built_dir.clone()),
+            Ok(o) => fail(&format!(
+                "`npm run build` failed ({}).\n{}{}\nIf it is the Node version: Vite needs Node >= 20.19 (see ui/.node-version), and this is {}. After switching Node, run `npm ci` again in crates/endoxa-ui/ui.",
+                o.status,
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr),
+                node_version()
+            )),
+            Err(e) => fail(&format!("couldn't run npm ({e}), but ui/node_modules exists.")),
         }
     } else if !skip && ui.join("package.json").is_file() && !ui.join("dist/index.html").is_file() {
         println!("cargo:warning=endoxa-ui: UI not built (run `npm ci` in crates/endoxa-ui/ui to include it); `mem serve` will say so");
@@ -55,6 +63,16 @@ fn main() {
     code.push_str("];\n");
     code.push_str(&format!("static BUILT: bool = {built};\n"));
     std::fs::write(out.join("assets.rs"), code).unwrap();
+}
+
+fn fail(why: &str) -> ! {
+    eprintln!("endoxa-ui: {why}");
+    eprintln!("To build mem without the UI anyway, set ENDOXA_UI_SKIP_BUILD=1 (or delete crates/endoxa-ui/ui/node_modules).");
+    std::process::exit(1);
+}
+
+fn node_version() -> String {
+    Command::new("node").arg("--version").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| "no node on PATH".into())
 }
 
 fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
