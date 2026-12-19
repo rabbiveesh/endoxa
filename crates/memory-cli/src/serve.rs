@@ -1091,13 +1091,13 @@ mod tests {
 
     #[test]
     fn static_paths_never_escape() {
-        let s = Server { token: None, ui_dir: Some(std::env::temp_dir()), author: "t".into() };
+        let s = Server { world: None, token: None, ui_dir: Some(std::env::temp_dir()), author: "t".into() };
         assert_eq!(static_file(&s, "/../etc/passwd").status, 404);
     }
 
     #[test]
     fn tokens_gate_everything() {
-        let s = Server { token: Some("sekrit".into()), ui_dir: None, author: "t".into() };
+        let s = Server { world: None, token: Some("sekrit".into()), ui_dir: None, author: "t".into() };
         let mk = |h: &[(&str, &str)]| Req {
             method: "GET".into(),
             path: "/api/context".into(),
