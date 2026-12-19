@@ -1,11 +1,13 @@
 <script>
   import { api } from './api.js';
-  import { app, go } from './state.svelte.js';
+  import { app, go, lens } from './state.svelte.js';
   import { tagsOf, when, KINDS, GROUNDINGS } from './tags.js';
   import Inspector from './Inspector.svelte';
 
   let rows = $state([]);
   let hidden = $state(0);
+  let later = $state(0);
+  let worlds = $state([]);
   let loading = $state(true);
   let err = $state(null);
 
@@ -19,7 +21,7 @@
   let text = $state('');
 
   $effect(() => {
-    const o = { aud: app.aud, reach: app.reach };
+    const o = lens();
     app.tick;
     loading = true;
     api
@@ -27,11 +29,26 @@
       .then((d) => {
         rows = d.beliefs;
         hidden = d.hidden;
+        later = d.later || 0;
         err = null;
       })
       .catch((e) => (err = e.message))
       .finally(() => (loading = false));
   });
+
+  $effect(() => {
+    const o = { aud: app.aud, reach: app.reach };
+    app.tick;
+    if (!app.ctx.worlds?.length) return;
+    api.worlds(o).then((d) => (worlds = d.worlds)).catch(() => (worlds = []));
+  });
+
+  let lensed = $derived(!!(app.world || app.asOf));
+  $effect(() => {
+    if (!lensed && tab === 'differs') tab = 'beliefs';
+  });
+  let defaultWorld = $derived(app.ctx.worlds?.find((w) => w.default)?.name || 'main');
+  let curWorld = $derived(worlds.find((w) => w.name === app.world));
 
   const inScope = (b, tag) => {
     const all = [b.scope, ...(b.also_in || [])];
@@ -59,6 +76,7 @@
     return rows.filter((b) => {
       if (tab === 'leads' && !(isLead(b) && b.status !== 'defeated')) return false;
       if (tab === 'recent' && Date.now() - new Date(b.txn_time) > 14 * DAY) return false;
+      if (tab === 'differs' && !b.baseline) return false;
       if (tab === 'beliefs' && !statuses[b.status]) return false;
       if (scope && !inScope(b, scope)) return false;
       if (branch && b.branch?.name !== branch) return false;
@@ -77,6 +95,7 @@
     defeated: rows.filter((b) => b.status === 'defeated').length,
     leads: rows.filter((b) => isLead(b) && b.status !== 'defeated').length,
     recent: rows.filter((b) => Date.now() - new Date(b.txn_time) <= 14 * DAY).length,
+    differs: rows.filter((b) => b.baseline).length,
   });
 
   function pick(b) {
@@ -101,6 +120,28 @@
       <div class="seg">
         <button class={{ on: app.reach === 'here' }} disabled={app.ctx.hosted} onclick={() => (app.reach = 'here')} title="What a read from this repo and branch sees">Here</button>
         <button class={{ on: app.reach === 'all' }} onclick={() => (app.reach = 'all')} title="Every belief in the store">Whole store</button>
+      </div>
+    </div>
+
+    {#if app.ctx.worlds?.length}
+      <div class="group">
+        <h4 class="section-h">Worlds</h4>
+        <button class={['row', { on: !app.world }]} onclick={() => (app.world = '')} title="The default world: what the store believes">
+          <span>{defaultWorld} <span class="muted">(default)</span></span>
+        </button>
+        {#each worlds.filter((w) => !w.default) as w (w.name)}
+          <button class={['row', { on: app.world === w.name }]} onclick={() => (app.world = app.world === w.name ? '' : w.name)} title={w.assumption}>
+            <span>{w.name}</span><span class="n">{w.flips.length} flip{w.flips.length === 1 ? '' : 's'}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+
+    <div class="group">
+      <h4 class="section-h">Relive</h4>
+      <div class="asof">
+        <input type="date" class="field" bind:value={app.asOf} title="Read the store as it stood at the end of this day" />
+        {#if app.asOf}<button class="btn ghost" onclick={() => (app.asOf = '')} title="Back to now">✕</button>{/if}
       </div>
     </div>
 
@@ -162,6 +203,17 @@
       <div class="spacer"></div>
       <input class="field filter" placeholder="Filter…" bind:value={text} />
     </div>
+    {#if lensed}
+      <div class="banner">
+        {#if app.world}
+          <div><b>World: {app.world}.</b> {curWorld?.assumption || ''}</div>
+        {/if}
+        {#if app.asOf}
+          <div><b>Reliving {app.asOf}.</b> {rows.length} memories existed then{#if later}; {later} were written later{/if}.</div>
+        {/if}
+        <div class="muted">{counts.differs} {counts.differs === 1 ? 'memory reads' : 'memories read'} differently than {app.asOf ? 'now' : `in ${defaultWorld}`}.{#if counts.differs && tab !== 'differs'} <button class="link" onclick={() => (tab = 'differs')}>Show them</button>{/if}</div>
+      </div>
+    {/if}
     <div class="items">
       {#if loading && !rows.length}
         <div class="empty">Loading…</div>
@@ -181,6 +233,7 @@
             <div class="meta">
               {#if b.aspects?.kind && b.aspects.kind !== 'finding'}<span class="tag kind">{b.aspects.kind}</span>{/if}
               {#each tagsOf(b) as t, i (i)}<span class="tag {t.c}">{t.t}</span>{/each}
+              {#if b.baseline}<span class="tag flip" title="Its status in the normal reading">⇄ {b.baseline} {app.asOf ? 'now' : `in ${defaultWorld}`}</span>{/if}
               {#if b.author?.kind === 'human'}<span class="tag human">✎ {b.author.id}</span>{/if}
               <span class="mono muted">{b.scope}</span>
               <span class="muted when">{when(b.txn_time)}</span>
@@ -276,6 +329,30 @@
   }
   .small {
     font-size: 12px;
+  }
+  .asof {
+    display: flex;
+    gap: 4px;
+  }
+  .banner {
+    padding: 9px 14px;
+    background: var(--violet-soft);
+    border-bottom: 1px solid var(--line);
+    font-size: 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .link {
+    border: 0;
+    background: none;
+    padding: 0;
+    color: var(--accent);
+  }
+  :global(.tag.flip) {
+    background: var(--violet-soft);
+    color: var(--violet);
+    font-weight: 600;
   }
   .list {
     display: flex;

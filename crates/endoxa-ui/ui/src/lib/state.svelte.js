@@ -5,6 +5,8 @@ export const app = $state({
   ctx: null,
   aud: 'private',
   reach: 'here',
+  world: '', // read in this world (worlds.json); '' = the default
+  asOf: '', // relive: read the store as it stood at this date; '' = now
   view: 'library', // library | recall
   sel: null, // selected belief ref (library)
   q: '', // recall query
@@ -34,3 +36,6 @@ export function toast(msg) {
     if (app.toast === msg) app.toast = null;
   }, 4000);
 }
+
+/// The lens every read goes through: audience, reach, world and time.
+export const lens = () => ({ aud: app.aud, reach: app.reach, world: app.world, as_of: app.asOf });

@@ -202,6 +202,7 @@ fn cmd_remember(
         keep_bundle: false,
         author: Author::cli(),
         link: None,
+        ctx: None,
     };
     match remember_core(req, &mut ev) {
         Ok(out) => {
@@ -273,6 +274,9 @@ pub(crate) struct RememberReq {
     pub author: Author,
     /// A durable edge from the new belief to an existing one, authored by `author`.
     pub link: Option<(EdgeKind, String)>,
+    /// Where the write comes from, when that isn't this process (a thin client talking to a
+    /// hosted `mem serve`); None = detect it here.
+    pub ctx: Option<context::Context>,
 }
 
 #[derive(Debug)]
@@ -297,14 +301,14 @@ pub(crate) struct RememberOut {
 /// The write path shared by `mem remember` and the viewer: scope resolution, the prejudge,
 /// the belief file, the Linker, an optional author edge, and the background kick.
 pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Result<RememberOut, RememberErr> {
-    let RememberReq { claim, supersedes, global, scope_flags, refs, body, mut aspects, no_prejudge, keep_bundle, author, link } = req;
+    let RememberReq { claim, supersedes, global, scope_flags, refs, body, mut aspects, no_prejudge, keep_bundle, author, link, ctx } = req;
     let claim = claim.trim().to_string();
     if claim.is_empty() {
         return Err(RememberErr::Usage("remember needs a claim".into()));
     }
     let dir = store_dir();
     // WHERE IT HOLDS: the author's --scope/--global tags, else the prejudge's pick, else here.
-    let ctx = context::Context::detect();
+    let ctx = ctx.unwrap_or_else(context::Context::detect);
     let mut tags: Vec<String> = Vec::new();
     if global {
         tags.push("global".into());
@@ -790,56 +794,118 @@ fn cmd_ask(question: String, limit: usize, world_name: Option<String>) {
     hooks::end::surface_loose_ends(); // what the last session on this branch left open
     worker::maybe_kick_promote(&dir); // merged branches → canon, in the background
     let scopes = active_scopes();
-    let g = match Graph::load_dir(&dir) {
-        Ok(g) => g,
-        Err(_) => { println!("No memories yet."); return; }
+    let out = match ask_core(&dir, &scopes, &question, limit, world_name.as_deref(), None) {
+        Ok(o) => o,
+        Err(AskMiss::NoStore) => { println!("No memories yet."); return; }
+        Err(AskMiss::NoScope) => { println!("No memory in scope ({}).", scopes.join(", ")); return; }
+        Err(AskMiss::NoHits) => { println!("No memory on \"{question}\"."); return; }
+        Err(AskMiss::World(e)) => {
+            ev.finish();
+            eprintln!("--world {e}");
+            std::process::exit(2);
+        }
     };
-    let sg = scoped_graph(&g, &scopes);
+    if let Some(w) = &out.world {
+        println!("world {} — {}\n", w.name, w.assumption);
+    }
+    if out.lexical {
+        eprintln!("(no embeddings; fell back to lexical match)");
+    }
+    match &out.answer {
+        Some(a) => {
+            println!("{}\n", a.answer);
+            if !a.cited.is_empty() {
+                println!("cited: {}", a.cited.iter().map(|s| format!("[{s}]")).collect::<Vec<_>>().join(" "));
+            }
+            for c in &a.conflicts {
+                println!("⚠ conflict: {c}");
+            }
+            if !a.gaps.is_empty() {
+                println!("gaps: {}", a.gaps);
+            }
+        }
+        None => {
+            eprintln!("(synthesis unavailable: {}; showing the grounded beliefs)", out.error.clone().unwrap_or_default());
+            for (_id, slug, claim, _s) in &out.hits {
+                println!("• [{slug}] {claim}");
+            }
+        }
+    }
+    // Surface the edge-grounded conflicts unconditionally (after synthesis, even if the model was
+    // down): these are ground truth from the graph, not the LLM's discretion. The model's free-text
+    // `conflicts` above can ADD semantic conflicts the edges don't encode; these are the floor.
+    for (a, b) in &out.detected_conflicts {
+        println!("⚠ conflict (live attack): [{a}] vs [{b}] — both current, surfaced not resolved");
+    }
+}
+
+/// The model's reduction of a neighborhood: an answer, the slugs it cites, conflicts it saw, gaps.
+pub(crate) struct Reduced {
+    pub answer: String,
+    pub cited: Vec<String>,
+    pub conflicts: Vec<String>,
+    pub gaps: String,
+}
+
+pub(crate) struct AskOut {
+    pub world: Option<memory_core::World>,
+    pub hits: Vec<Hit>,
+    pub lexical: bool,
+    pub answer: Option<Reduced>,
+    pub error: Option<String>,
+    pub model: String,
+    pub detected_conflicts: Vec<(String, String)>,
+}
+
+pub(crate) enum AskMiss {
+    NoStore,
+    NoScope,
+    NoHits,
+    World(String),
+}
+
+/// `ask`'s core, shared by the CLI and the viewer: recall the neighborhood on this world's
+/// frontier, detect live conflicts in it, and reduce it with the ASK model.
+pub(crate) fn ask_core(dir: &std::path::Path, scopes: &[String], question: &str, limit: usize, world_name: Option<&str>, clearance: Option<u8>) -> Result<AskOut, AskMiss> {
+    let g = Graph::load_dir(dir).map_err(|_| AskMiss::NoStore)?;
+    let sg = audience_filter(scoped_graph(&g, scopes), clearance);
 
     // World-relative reduction (V3/N6): the suppress-set makes the dissent beliefs REACHABLE
     // (suppress → refixpoint below), the world's assumption makes them SELECTABLE (threaded
     // into the reducer context further down). Both halves are load-bearing — V3 measured 0/3
     // without the recompute and the reducer can't pick the dissent side without the assumption.
-    let world = world_name.as_deref().map(|name| {
-        let Some(wf) = worlds::load(&dir) else {
-            eprintln!("--world {name}: no worlds.json found in {} (or beside it)", dir.display());
-            std::process::exit(2);
-        };
-        match wf.get(name) {
-            Some(w) => w.clone(),
-            None => {
-                eprintln!(
-                    "no world '{name}' — have: {}",
-                    wf.worlds.iter().map(|w| w.name.as_str()).collect::<Vec<_>>().join(", ")
-                );
-                std::process::exit(2);
+    let world = match world_name {
+        None => None,
+        Some(name) => {
+            let Some(wf) = worlds::load(dir) else {
+                return Err(AskMiss::World(format!("{name}: no worlds.json found in {} (or beside it)", dir.display())));
+            };
+            match wf.get(name) {
+                Some(w) => Some(w.clone()),
+                None => {
+                    return Err(AskMiss::World(format!(
+                        "no world '{name}' — have: {}",
+                        wf.worlds.iter().map(|w| w.name.as_str()).collect::<Vec<_>>().join(", ")
+                    )))
+                }
             }
         }
-    });
+    };
     let defeated = match &world {
         Some(w) => sg.defeated_in(w),
         None => sg.defeated(),
     };
     let current = sg.current_content(&defeated);
     if current.is_empty() {
-        println!("No memory in scope ({}).", scopes.join(", "));
-        return;
+        return Err(AskMiss::NoScope);
     }
-    if let Some(w) = &world {
-        println!("world {} — {}\n", w.name, w.assumption);
-    }
-
-    let mut hits = match rank(&dir, &current, &question) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("(no embeddings: {e}; falling back to lexical match)");
-            lexical(&current, &question)
-        }
+    let (mut hits, lexical) = match rank(&dir.to_path_buf(), &current, question) {
+        Ok(r) => (r, false),
+        Err(_) => (lexical(&current, question), true),
     };
     hits.truncate(limit);
     if hits.is_empty() {
-        println!("No memory on \"{question}\".");
-        return;
+        return Err(AskMiss::NoHits);
     }
 
     // DETERMINISTIC CONFLICT PASS (V4/N3): the reducer is frontier-pre-filtered (we feed only
@@ -876,41 +942,25 @@ fn cmd_ask(question: String, limit: usize, world_name: Option<String>) {
         .or_else(|_| std::env::var("JUDGE_MODEL"))
         .unwrap_or_else(|_| "qwen2.5:7b".into());
     let oll = memory_embed::Ollama::from_env();
-    match memory_embed::chat_json(&oll.url, &model, ASK_SYSTEM, &ctx) {
+    let (answer, error) = match memory_embed::chat_json(&oll.url, &model, ASK_SYSTEM, &ctx) {
         Ok(v) => {
-            let answer = v.get("answer").and_then(|x| x.as_str()).unwrap_or("(no answer)");
-            println!("{answer}\n");
-            if let Some(cited) = v.get("cited").and_then(|x| x.as_array()) {
-                let slugs: Vec<String> =
-                    cited.iter().filter_map(|c| c.as_str()).map(|s| format!("[{}]", s.trim_matches(|c| c == '[' || c == ']'))).collect();
-                if !slugs.is_empty() {
-                    println!("cited: {}", slugs.join(" "));
-                }
-            }
-            if let Some(conf) = v.get("conflicts").and_then(|x| x.as_array()) {
-                for c in conf.iter().filter_map(|c| c.as_str()).filter(|s| !s.trim().is_empty()) {
-                    println!("⚠ conflict: {c}");
-                }
-            }
-            let gaps = v.get("gaps").and_then(|x| x.as_str()).unwrap_or("").trim();
-            if !gaps.is_empty() && gaps.to_lowercase() != "none" {
-                println!("gaps: {gaps}");
-            }
+            let strs = |k: &str| -> Vec<String> {
+                v.get(k).and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|c| c.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default()
+            };
+            let gaps = v.get("gaps").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            (
+                Some(Reduced {
+                    answer: v.get("answer").and_then(|x| x.as_str()).unwrap_or("(no answer)").to_string(),
+                    cited: strs("cited").into_iter().map(|s| s.trim_matches(|c| c == '[' || c == ']').to_string()).collect(),
+                    conflicts: strs("conflicts"),
+                    gaps: if gaps.to_lowercase() == "none" { String::new() } else { gaps },
+                }),
+                None,
+            )
         }
-        Err(e) => {
-            eprintln!("(synthesis unavailable: {e}; showing the grounded beliefs)");
-            for (_id, slug, claim, _s) in &hits {
-                println!("• [{slug}] {claim}");
-            }
-        }
-    }
-
-    // Surface the edge-grounded conflicts unconditionally (after synthesis, even if Ollama was
-    // down): these are ground truth from the graph, not the LLM's discretion. The model's free-text
-    // `conflicts` above can ADD semantic conflicts the edges don't encode; these are the floor.
-    for (a, b) in &detected_conflicts {
-        println!("⚠ conflict (live attack): [{a}] vs [{b}] — both current, surfaced not resolved");
-    }
+        Err(e) => (None, Some(truncate(&e, 200))),
+    };
+    Ok(AskOut { world, hits, lexical, answer, error, model, detected_conflicts })
 }
 
 /// Detect genuine open conflicts among the recalled hits: unordered pairs `(slugA, slugB)` joined by

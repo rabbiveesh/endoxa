@@ -20,6 +20,11 @@ mem serve [--port 7316] [--host 127.0.0.1] [--open]
   contests), filtered by audience. `reach=all` reads the whole store, and is the default outside
   a repo (a hosted store has no "here"). `?aud=` lowers the configured clearance and never raises
   it ("view as").
+- **Worlds and relive are lenses too.** `?world=<name>` resolves the frontier in that world
+  (suppress, then refixpoint), and `?as_of=<date or time>` reads the store as it stood then (later
+  beliefs don't exist, so later defeats un-happen). Either one adds a `baseline` to rows whose
+  status differs from the normal reading (the default world, now), so the Library can list what
+  reads differently, and the inspector says how.
 - **Writes are the CLI's writes.** `POST /api/remember` goes through `remember_core`, the
   one-claim prejudge included. A rejected bundle comes back as `422 {claims, reason}` and the UI
   offers to save the split, or "Save as one anyway" (`keep_bundle`).
@@ -41,6 +46,8 @@ redraws (edge-assignment.md).
 | `GET /api/beliefs?aud=&reach=here\|all` | rows: claim, scope, status (current, contested, defeated), branch, ⚑ flags, aspects, author |
 | `GET /api/beliefs/{slug-or-id}` | the row plus body, valid window, a `why` sentence, and edges both ways (reified and inline) |
 | `GET /api/recall?q=&limit=&aud=` | the CLI's ranking; logged as a recall `via: viewer` |
+| `GET /api/ask?q=&world=&limit=&aud=` | `mem ask` as JSON: the reduced answer, cited slugs, conflicts the model saw, live `attacks` between the hits (always), gaps; with no model reachable, `answer: null`, the `error`, and the hits it would have reduced |
+| `GET /api/worlds?reach=` | worlds.json: each world's assumption, suppress list, live count, and the beliefs that flip against the default world |
 | `GET /api/recalls` | the last 50 recalls from the CLI, hooks and the viewer (`.recent-recalls.json` in the store) |
 | `POST /api/remember` | claim, body, aspects, scope, negative, about + rel, view, keep_bundle |
 | `POST /api/rate` | recall id, labels by rank, verdict; only recent recalls can be rated |
@@ -80,6 +87,5 @@ rate with `via: viewer`. A remember also logs the author kind, source, view and 
 
 ## Not yet
 
-- `/api/ask` (the reduced answer for a neighborhood) in the Recall view.
-- Worlds and `relive` in the UI.
-- The thin `mem` client over `MEM_URL`: the API is there, the client isn't.
+- Branch weights on a hosted store: merge status comes from local git and `gh`, which a server
+  without the repo doesn't have, so other branches count at full weight there.

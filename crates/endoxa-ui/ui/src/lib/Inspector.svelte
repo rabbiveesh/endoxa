@@ -1,6 +1,6 @@
 <script>
   import { api } from './api.js';
-  import { app, go } from './state.svelte.js';
+  import { app, go, lens } from './state.svelte.js';
   import { tagsOf, ASPECTS, when } from './tags.js';
   import Graph from './Graph.svelte';
 
@@ -10,7 +10,7 @@
   let tab = $state('details');
 
   $effect(() => {
-    const o = { aud: app.aud, reach: app.reach };
+    const o = lens();
     const r = ref;
     app.tick;
     api
@@ -75,6 +75,9 @@
       </div>
       <h2 class={{ dim: b.status === 'defeated' }}>{b.claim}</h2>
       <p class="why">{b.why}</p>
+      {#if b.baseline}
+        <p class="flipnote">⇄ {app.asOf ? `On ${app.asOf} it was ${b.status}; now it is ${b.baseline}.` : `In ${app.world} it is ${b.status}; in the default world it is ${b.baseline}.`}</p>
+      {/if}
 
       <div class="tags">
         {#each tagsOf(b, { all: true }) as t, i (i)}<span class="tag {t.c}">{t.t}</span>{/each}
@@ -199,6 +202,12 @@
   .why {
     margin: 0 0 12px;
     color: var(--ink2);
+  }
+  .flipnote {
+    margin: -4px 0 12px;
+    color: var(--violet);
+    font-size: 13px;
+    font-weight: 500;
   }
   .tags {
     display: flex;

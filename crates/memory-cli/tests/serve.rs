@@ -114,7 +114,7 @@ fn the_viewer_reads_writes_as_a_human_and_is_counted() {
 
     drop(srv);
     let stats = sb.mem(&sb.root, &["stats"]);
-    assert!(stats.contains("viewer    2 page reads · 1 recalls · 1 memories written (1 with an edge) · 1 ratings"), "{stats}");
+    assert!(stats.contains("viewer    2 page reads · 1 recalls · 0 asks · 1 memories written (1 with an edge) · 1 ratings"), "{stats}");
 }
 
 #[test]
@@ -123,4 +123,58 @@ fn it_will_not_serve_off_loopback_without_a_token() {
     let o = sb.cmd(&sb.root).args(["serve", "--host", "0.0.0.0", "--port", &free_port().to_string()]).output().unwrap();
     assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("MEM_SERVE_TOKEN"));
+}
+
+/// The helix corpus (committed, synthetic-enough: public project history) with its worlds.json.
+fn helix(sb: &Sandbox) {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/helix");
+    for e in std::fs::read_dir(src.join("beliefs")).unwrap().flatten() {
+        std::fs::copy(e.path(), sb.store().join(e.file_name())).unwrap();
+    }
+    std::fs::copy(src.join("worlds.json"), sb.store().join("worlds.json")).unwrap();
+}
+
+#[test]
+fn worlds_relive_and_ask_read_through_the_same_lens() {
+    let sb = Sandbox::new("serve-worlds");
+    helix(&sb);
+    let srv = start(&sb);
+    let port = srv.1;
+
+    let (_, ctx) = http(port, "GET", "/api/context", None);
+    assert!(ctx["worlds"].as_array().unwrap().len() >= 2, "{ctx}");
+
+    // A non-default world flips the backspace verdict chain, and rows say how they read normally.
+    let (_, w) = http(port, "GET", "/api/worlds?reach=all", None);
+    let dissent = w["worlds"].as_array().unwrap().iter().find(|x| x["default"] == false && !x["flips"].as_array().unwrap().is_empty()).expect("a world that flips something").clone();
+    let name = dissent["name"].as_str().unwrap();
+    let (_, list) = http(port, "GET", &format!("/api/beliefs?reach=all&world={name}"), None);
+    assert_eq!(list["world"]["name"], name);
+    let flipped: Vec<&Value> = list["beliefs"].as_array().unwrap().iter().filter(|b| !b["baseline"].is_null()).collect();
+    assert_eq!(flipped.len(), dissent["flips"].as_array().unwrap().len(), "{list}");
+    for b in flipped {
+        assert_ne!(b["status"], b["baseline"]);
+    }
+    let (st, _) = http(port, "GET", "/api/beliefs?world=no-such-world", None);
+    assert_eq!(st, 404);
+
+    // Relive: before anything was written, nothing existed; the rest were written later.
+    let (_, then) = http(port, "GET", "/api/beliefs?reach=all&as_of=1999-01-01", None);
+    assert_eq!(then["as_of"], "1999-01-01T23:59:59.999Z");
+    let existed = then["beliefs"].as_array().unwrap().len();
+    assert!(then["later"].as_u64().unwrap() as usize + existed >= 56, "{then}");
+
+    // Ask with no model reachable: no answer, but the grounded memories and the error come back.
+    let (st, a) = http(port, "GET", &format!("/api/ask?q=backspace&world={name}"), None);
+    assert_eq!(st, 200, "{a}");
+    assert_eq!(a["world"]["name"], name);
+    assert!(a["answer"].is_null() && a["error"].is_string(), "{a}");
+    assert!(!a["hits"].as_array().unwrap().is_empty(), "{a}");
+
+    drop(srv);
+    let events: Vec<Value> = std::fs::read_to_string(sb.store().join(".events.jsonl")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let ask = events.iter().find(|e| e["cmd"] == "ask").expect("ask logged");
+    assert_eq!(ask["via"], "viewer");
+    assert_eq!(ask["world"], name);
+    assert_eq!(ask["answered"], false);
 }

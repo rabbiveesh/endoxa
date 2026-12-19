@@ -35,6 +35,8 @@ export const api = {
   belief: (ref, o) => call('GET', `beliefs/${encodeURIComponent(ref)}?${qs(o)}`),
   recall: (q, o) => call('GET', `recall?${qs({ q, ...o })}`),
   recalls: () => call('GET', 'recalls'),
+  ask: (q, o) => call('GET', `ask?${qs({ q, ...o })}`),
+  worlds: (o) => call('GET', `worlds?${qs(o)}`),
   remember: (body) => call('POST', 'remember', body),
   rate: (body) => call('POST', 'rate', body),
 };

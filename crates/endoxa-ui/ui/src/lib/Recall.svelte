@@ -15,6 +15,23 @@
   let verdict = $state('');
   let rated = $state(false);
   let open = $state({}); // rank -> neighbors shown
+  let ans = $state(null); // the reduced answer, from Ask
+  let asking = $state(false);
+
+  async function ask() {
+    const q = input.trim();
+    if (!q) return;
+    asking = true;
+    ans = null;
+    try {
+      ans = await api.ask(q, { aud: app.aud, world: app.world });
+    } catch (e) {
+      ans = { error: e.message, hits: [] };
+    } finally {
+      asking = false;
+    }
+  }
+  const slugHref = (s) => `#/library?id=${encodeURIComponent(s)}`;
 
   async function loadRecent() {
     try {
@@ -118,7 +135,55 @@
     <form onsubmit={submit} class="search">
       <input class="field big" placeholder="What do you want to recall?" bind:value={input} />
       <button class="btn primary" disabled={busy}>{busy ? 'Recalling…' : 'Recall'}</button>
+      <button type="button" class="btn" disabled={asking || !input.trim()} onclick={ask} title="Reduce what's recalled into one answer, with citations and conflicts (uses the ask model)">{asking ? 'Asking…' : 'Ask'}</button>
     </form>
+    {#if app.ctx.worlds?.length}
+      <div class="worldpick">
+        <span class="muted">Ask in world</span>
+        <select class="field" bind:value={app.world}>
+          <option value="">{app.ctx.worlds.find((w) => w.default)?.name || 'default'}</option>
+          {#each app.ctx.worlds.filter((w) => !w.default) as w (w.name)}<option value={w.name}>{w.name}</option>{/each}
+        </select>
+        {#if app.world}<span class="muted small">{app.ctx.worlds.find((w) => w.name === app.world)?.assumption}</span>{/if}
+      </div>
+    {/if}
+
+    {#if asking}
+      <div class="answer muted">Reducing {app.world ? `in world ${app.world}` : 'the neighborhood'} with {app.ctx.ask_model}…</div>
+    {:else if ans}
+      <div class="answer">
+        <div class="ahead">
+          <b>Answer</b>
+          {#if ans.world}<span class="tag flip">world {ans.world.name}</span>{/if}
+          <span class="muted small">{ans.model}{ans.mode === 'lexical' ? ' · word match' : ''}</span>
+          <span class="spacer"></span>
+          <button class="btn ghost" onclick={() => (ans = null)} aria-label="Close">✕</button>
+        </div>
+        {#if ans.answer}
+          <p class="atext">{ans.answer}</p>
+        {:else if ans.note}
+          <p class="muted">{ans.note}</p>
+        {:else}
+          <p class="muted">No answer: {ans.error}. Here's what it would have reduced:</p>
+        {/if}
+        {#if ans.cited?.length}
+          <div class="cites">Cites {#each ans.cited as c (c)}<a class="tag" href={slugHref(c)}>{c}</a>{/each}</div>
+        {/if}
+        {#each ans.conflicts || [] as c, i (i)}<div class="warn">⚠ {c}</div>{/each}
+        {#each ans.edge_conflicts || [] as [a, b2], i (i)}
+          <div class="warn">⚠ Open conflict: <a href={slugHref(a)}>{a}</a> attacks <a href={slugHref(b2)}>{b2}</a>, and both stand.</div>
+        {/each}
+        {#if ans.gaps}<div class="muted small">Gaps: {ans.gaps}</div>{/if}
+        {#if ans.hits?.length}
+          <details open={!ans.answer}>
+            <summary class="muted small">From {ans.hits.length} memories</summary>
+            <ol class="ahits">
+              {#each ans.hits as h (h.rank)}<li><a href={slugHref(h.slug)}>{h.claim}</a></li>{/each}
+            </ol>
+          </details>
+        {/if}
+      </div>
+    {/if}
 
     {#if err}
       <div class="empty">{err}</div>
@@ -247,6 +312,61 @@
   .big {
     font-size: 15px;
     padding: 9px 12px;
+  }
+  .worldpick {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: -4px 0 12px;
+    font-size: 13px;
+  }
+  .worldpick select {
+    width: auto;
+    padding: 3px 6px;
+  }
+  .answer {
+    background: var(--panel);
+    border: 1px solid var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+    border-radius: var(--radius);
+    padding: 12px 14px;
+    margin-bottom: 16px;
+  }
+  .ahead {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .atext {
+    font-size: 15px;
+    line-height: 1.5;
+    margin: 8px 0;
+    white-space: pre-wrap;
+  }
+  .cites {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    align-items: center;
+    font-size: 12.5px;
+    color: var(--ink2);
+    margin-bottom: 6px;
+  }
+  .warn {
+    background: var(--warn-soft);
+    color: var(--warn);
+    border-radius: 6px;
+    padding: 6px 9px;
+    font-size: 13px;
+    margin: 4px 0;
+  }
+  .ahits {
+    margin: 6px 0 0;
+    padding-left: 20px;
+    font-size: 13px;
+  }
+  .ahits a {
+    color: var(--ink);
   }
   .summary {
     display: flex;

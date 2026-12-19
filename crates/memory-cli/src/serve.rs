@@ -10,7 +10,7 @@
 //! `MEM_SERVE_TOKEN`, sent as `Authorization: Bearer <token>` (or once as `/?token=`, which sets
 //! a cookie for the browser).
 
-use crate::{analytics, context, Author, RecallMiss, RecallOut, RememberErr, RememberReq};
+use crate::{analytics, context, AskMiss, Author, RecallMiss, RecallOut, RememberErr, RememberReq};
 use memory_core::{Aspects, Belief, EdgeKind, Graph};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -237,7 +237,9 @@ fn route(s: &Server, r: &Req) -> Resp {
             }
         }
         return match (r.method.as_str(), api) {
-            ("GET", "context") => api_context(s),
+            ("GET", "context") => api_context(s, r),
+            ("GET", "worlds") => api_worlds(r),
+            ("GET", "ask") => api_ask(r),
             ("GET", "beliefs") => api_beliefs(r),
             ("GET", p) if p.starts_with("beliefs/") => api_belief(r, &p["beliefs/".len()..]),
             ("GET", "recall") => api_recall(r),
@@ -298,6 +300,50 @@ fn clearance(r: &Req) -> Option<u8> {
     r.query.get("aud").map(|a| Aspects::audience_rank(a))
 }
 
+/// Where the caller is. A thin `mem` client sends its place in `X-Mem-Context` (repo, branch,
+/// machine, toolchains, extra tags); products come from this store's scope map. Without the
+/// header (the browser, a local viewer), it is wherever `mem serve` runs.
+fn ctx_of(r: &Req) -> context::Context {
+    let Some(v) = r.headers.get("x-mem-context").and_then(|h| serde_json::from_str::<Value>(h).ok()) else {
+        return context::Context::detect();
+    };
+    let st = |k: &str| v.get(k).and_then(Value::as_str).filter(|x| !x.is_empty()).map(String::from);
+    let list = |k: &str| v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
+    let repo = st("repo");
+    let products = repo.as_deref().map(|rp| context::ScopeMap::load(&crate::store_dir()).products_of(rp)).unwrap_or_default();
+    context::Context { machine: st("machine"), toolchains: list("toolchains"), products, repo, branch: st("branch"), extra: list("extra") }
+}
+
+fn remote(r: &Req) -> bool {
+    r.headers.contains_key("x-mem-context")
+}
+
+/// Log a remote caller's session and place, not the server's.
+fn caller(ev: &mut analytics::Event, r: &Req) {
+    if let Some(sess) = r.headers.get("x-mem-session").filter(|x| !x.is_empty()) {
+        ev.set("session", sess.clone());
+    }
+    if remote(r) {
+        let c = ctx_of(r);
+        ev.set("repo", c.repo.unwrap_or_default());
+        ev.set("branch", c.branch.unwrap_or_default());
+        ev.set("via", r.headers.get("x-mem-via").cloned().unwrap_or_else(|| "client".into()));
+    }
+}
+
+/// The world a read resolves in (`?world=`), from worlds.json in or beside the store.
+fn world_of(r: &Req) -> Result<Option<memory_core::World>, Resp> {
+    let Some(name) = r.query.get("world").filter(|w| !w.is_empty()) else { return Ok(None) };
+    let wf = crate::worlds::load(&crate::store_dir()).ok_or_else(|| Resp::err(404, "this store has no worlds.json"))?;
+    wf.get(name).cloned().map(Some).ok_or_else(|| Resp::err(404, &format!("no world '{name}'")))
+}
+
+/// `?as_of=` as a transaction time; a bare date means the end of that day.
+fn as_of(r: &Req) -> Option<String> {
+    let t = r.query.get("as_of").map(|t| t.trim().to_string()).filter(|t| !t.is_empty())?;
+    Some(if t.len() == 10 { format!("{t}T23:59:59.999Z") } else { t })
+}
+
 /// The beliefs a read sees, resolved: the scoped view of this place (other branches softly), or
 /// the whole store (`reach=all`, the default outside a repo — a hosted store has no "here").
 struct Lens {
@@ -306,12 +352,19 @@ struct Lens {
     defeated: HashSet<String>,
     scopes: Vec<String>,
     all: bool,
+    /// When reading in a world or at a past time: who is defeated in the normal reading (the
+    /// default world, now), and which beliefs exist now. Rows whose status differs say so.
+    baseline: Option<(HashSet<String>, HashSet<String>)>,
+    world: Option<memory_core::World>,
+    as_of: Option<String>,
 }
 
 fn lens(r: &Req) -> Result<Lens, Resp> {
     let dir = crate::store_dir();
     let g = Graph::load_dir(&dir).map_err(|_| Resp::err(404, "no store yet"))?;
-    let ctx = context::Context::detect();
+    let ctx = ctx_of(r);
+    let world = world_of(r)?;
+    let as_of = as_of(r);
     let all = match r.query.get("reach").map(String::as_str) {
         Some("all") => true,
         Some("here") => false,
@@ -325,8 +378,24 @@ fn lens(r: &Req) -> Result<Lens, Resp> {
     } else {
         crate::scoped_view_at(&g, &scopes, context::Reach::Soft, clearance(r))
     };
-    let defeated = view.graph.defeated();
-    Ok(Lens { g, view, defeated, scopes, all })
+    let mut view = view;
+    let mut baseline = None;
+    if world.is_some() || as_of.is_some() {
+        let normal = match crate::worlds::load(&dir).and_then(|wf| wf.default_world().cloned()) {
+            Some(dw) if world.is_some() => view.graph.defeated_in(&dw),
+            _ => view.graph.defeated(),
+        };
+        let exists: HashSet<String> = view.graph.content().map(|b| b.id.clone()).collect();
+        baseline = Some((normal, exists));
+    }
+    if let Some(t) = &as_of {
+        view.graph = view.graph.as_of(t);
+    }
+    let defeated = match &world {
+        Some(w) => view.graph.defeated_in(w),
+        None => view.graph.defeated(),
+    };
+    Ok(Lens { g, view, defeated, scopes, all, baseline, world, as_of })
 }
 
 /// One edge, reified (its own edge-belief) or inline (in the source's frontmatter, as the corpora
@@ -405,7 +474,18 @@ fn row(l: &Lens, b: &Belief, branch_info: &HashMap<String, (f32, &'static str)>)
         "aspects": aspects_json(&b.aspects),
         "author": { "kind": b.author_kind, "id": b.author_id },
         "txn_time": b.txn_time,
+        "baseline": baseline_of(l, b, defeated),
     })
+}
+
+/// In a world or at a past time: the belief's status in the normal reading, when it differs.
+fn baseline_of(l: &Lens, b: &Belief, defeated: bool) -> Value {
+    let Some((normal, _)) = &l.baseline else { return Value::Null };
+    let was = normal.contains(&b.id);
+    if was == defeated {
+        return Value::Null;
+    }
+    json!(if was { "defeated" } else { "current" })
 }
 
 fn branch_info_for(l: &Lens) -> HashMap<String, (f32, &'static str)> {
@@ -416,8 +496,8 @@ fn branch_info_for(l: &Lens) -> HashMap<String, (f32, &'static str)> {
     }
 }
 
-fn api_context(s: &Server) -> Resp {
-    let ctx = context::Context::detect();
+fn api_context(s: &Server, r: &Req) -> Resp {
+    let ctx = ctx_of(r);
     let dir = crate::store_dir();
     let mut tags: Vec<Value> = vec![json!({ "tag": "global", "source": "always" })];
     tags.extend(ctx.machine.iter().map(|m| json!({ "tag": format!("machine:{m}"), "source": "hostname" })));
@@ -452,6 +532,8 @@ fn api_context(s: &Server) -> Resp {
             "store": dir.display().to_string(), "tags": tags, "branches": branches,
             "audience": settings.recall.audience, "author": format!("human:{}", s.author),
             "prejudge": settings.remember.prejudge, "hosted": ctx.repo.is_none(),
+            "worlds": crate::worlds::load(&dir).map(|wf| wf.worlds.iter().map(|w| json!({ "name": w.name, "default": w.is_default, "assumption": w.assumption })).collect::<Vec<_>>()).unwrap_or_default(),
+            "ask_model": std::env::var("ASK_MODEL").or_else(|_| std::env::var("JUDGE_MODEL")).unwrap_or_else(|_| "qwen2.5:7b".into()),
             "version": env!("CARGO_PKG_VERSION"),
         }),
     )
@@ -467,10 +549,24 @@ fn api_beliefs(r: &Req) -> Resp {
     rows.sort_by(|a, b| b.0.cmp(&a.0));
     let total_content = if l.all { l.g.content().count() } else { crate::scoped_view(&l.g, &l.scopes, context::Reach::Soft).graph.content().count() };
     let mut ev = analytics::Event::start("view");
+    caller(&mut ev, r);
     ev.set("what", "list");
     ev.set("n", rows.len());
     ev.set("reach", if l.all { "all" } else { "here" });
-    Resp::json(200, json!({ "beliefs": rows.into_iter().map(|(_, v)| v).collect::<Vec<_>>(), "hidden": total_content.saturating_sub(l.view.graph.content().count()), "reach": if l.all { "all" } else { "here" } }))
+    let later = l.baseline.as_ref().map(|(_, exists)| exists.len().saturating_sub(l.view.graph.content().count())).unwrap_or(0);
+    ev.set("world", l.world.as_ref().map(|w| w.name.clone()).unwrap_or_default());
+    ev.set("as_of", l.as_of.is_some());
+    Resp::json(
+        200,
+        json!({
+            "beliefs": rows.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+            "hidden": total_content.saturating_sub(l.view.graph.content().count() + later),
+            "later": later,
+            "reach": if l.all { "all" } else { "here" },
+            "world": l.world.as_ref().map(|w| json!({ "name": w.name, "assumption": w.assumption })),
+            "as_of": l.as_of,
+        }),
+    )
 }
 
 fn api_belief(r: &Req, reference: &str) -> Resp {
@@ -511,6 +607,7 @@ fn api_belief(r: &Req, reference: &str) -> Resp {
     out["valid_until"] = json!(b.valid_until);
     out["why"] = json!(why(&l, b));
     let mut ev = analytics::Event::start("view");
+    caller(&mut ev, r);
     ev.set("what", "detail");
     ev.set("id", id.clone());
     ev.set("neighbors", out["edges"].as_array().map(|a| a.len()).unwrap_or(0));
@@ -578,12 +675,15 @@ fn api_recall(r: &Req) -> Resp {
     }
     let limit = r.query.get("limit").and_then(|v| v.parse().ok()).unwrap_or(8usize).min(50);
     let mut ev = analytics::Event::start("recall");
+    caller(&mut ev, r);
     ev.text("query", &q);
     ev.set("words", q.split_whitespace().count());
-    ev.set("via", "viewer");
+    if !remote(r) {
+        ev.set("via", "viewer");
+    }
     ev.set("hits", Vec::<String>::new());
     let dir = crate::store_dir();
-    let ctx = context::Context::detect();
+    let ctx = ctx_of(r);
     let scopes = ctx.tags();
     let out = match crate::recall_core(&dir, scopes, &q, limit, clearance(r)) {
         Ok(o) => o,
@@ -592,7 +692,7 @@ fn api_recall(r: &Req) -> Resp {
         Err(RecallMiss::NoHits { dropped, lexical }) => {
             ev.set("mode", if lexical { "lexical" } else { "semantic" });
             ev.set("dropped", dropped);
-            let id = note(&mut ev, &q, &[]);
+            let id = note(&mut ev, r, &q, &[]);
             return Resp::json(200, json!({ "recall": id, "hits": [], "dropped": dropped, "mode": if lexical { "lexical" } else { "semantic" } }));
         }
     };
@@ -637,16 +737,105 @@ fn api_recall(r: &Req) -> Resp {
     if let Some(Some(top)) = hits.first().map(|h| h.3) {
         ev.set("top", (top * 1000.0).round() / 1000.0);
     }
-    let id = note(&mut ev, &q, &ids);
+    let id = note(&mut ev, r, &q, &ids);
     Resp::json(200, json!({ "recall": id, "hits": rows, "dropped": dropped, "mode": if lexical { "lexical" } else { "semantic" } }))
 }
 
 /// Records the recall like the CLI does (rateable later) and returns its id.
-fn note(ev: &mut analytics::Event, q: &str, ids: &[String]) -> String {
+fn note(ev: &mut analytics::Event, r: &Req, q: &str, ids: &[String]) -> String {
     let _ = analytics::note_recall(ev, q, ids);
     let id = ev.get_str("recall").unwrap_or_default();
-    remember_recent(&crate::store_dir(), &id, q, ids, "viewer");
+    let via = if remote(r) { r.headers.get("x-mem-via").cloned().unwrap_or_else(|| "client".into()) } else { "viewer".into() };
+    remember_recent(&crate::store_dir(), &id, q, ids, &via);
     id
+}
+
+// --- ask and worlds ------------------------------------------------------------------------
+
+/// The reduced answer over a recalled neighborhood (`mem ask`), optionally in a world.
+fn api_ask(r: &Req) -> Resp {
+    let q = r.query.get("q").map(|s| s.trim().to_string()).unwrap_or_default();
+    if q.is_empty() {
+        return Resp::err(400, "ask needs ?q=");
+    }
+    let limit = r.query.get("limit").and_then(|v| v.parse().ok()).unwrap_or(8usize).min(30);
+    let world = r.query.get("world").filter(|w| !w.is_empty()).cloned();
+    let mut ev = analytics::Event::start("ask");
+    caller(&mut ev, r);
+    if !remote(r) {
+        ev.set("via", "viewer");
+    }
+    ev.text("query", &q);
+    ev.set("world", world.clone().unwrap_or_default());
+    let scopes = ctx_of(r).tags();
+    let out = match crate::ask_core(&crate::store_dir(), &scopes, &q, limit, world.as_deref(), clearance(r)) {
+        Ok(o) => o,
+        Err(AskMiss::NoStore) => return Resp::err(404, "no store yet"),
+        Err(AskMiss::NoScope) => return Resp::json(200, json!({ "hits": [], "note": "nothing in scope here" })),
+        Err(AskMiss::NoHits) => return Resp::json(200, json!({ "hits": [], "note": format!("no memory on \"{q}\"") })),
+        Err(AskMiss::World(e)) => {
+            ev.discard();
+            return Resp::err(404, &e);
+        }
+    };
+    ev.set("hits", out.hits.iter().map(|h| h.0.clone()).collect::<Vec<_>>());
+    ev.set("answered", out.answer.is_some());
+    ev.set("conflicts", out.detected_conflicts.len());
+    ev.set("mode", if out.lexical { "lexical" } else { "semantic" });
+    Resp::json(
+        200,
+        json!({
+            "world": out.world.as_ref().map(|w| json!({ "name": w.name, "assumption": w.assumption })),
+            "model": out.model,
+            "mode": if out.lexical { "lexical" } else { "semantic" },
+            "hits": out.hits.iter().enumerate().map(|(i, (id, slug, claim, score))| json!({ "rank": i + 1, "id": id, "slug": slug, "claim": claim, "score": score })).collect::<Vec<_>>(),
+            "answer": out.answer.as_ref().map(|a| a.answer.clone()),
+            "cited": out.answer.as_ref().map(|a| a.cited.clone()).unwrap_or_default(),
+            "conflicts": out.answer.as_ref().map(|a| a.conflicts.clone()).unwrap_or_default(),
+            "gaps": out.answer.as_ref().map(|a| a.gaps.clone()).unwrap_or_default(),
+            "edge_conflicts": out.detected_conflicts.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
+            "error": out.error,
+        }),
+    )
+}
+
+/// The worlds in worlds.json, each with how many beliefs are live in it and what flips against
+/// the default world.
+fn api_worlds(r: &Req) -> Resp {
+    let dir = crate::store_dir();
+    let Some(wf) = crate::worlds::load(&dir) else { return Resp::json(200, json!({ "worlds": [] })) };
+    let g = match Graph::load_dir(&dir) {
+        Ok(g) => g,
+        Err(_) => return Resp::err(404, "no store yet"),
+    };
+    let ctx = ctx_of(r);
+    let all = match r.query.get("reach").map(String::as_str) {
+        Some("all") => true,
+        Some("here") => false,
+        _ => ctx.repo.is_none(),
+    };
+    let sg = if all { crate::audience_filter(g, clearance(r)) } else { crate::scoped_view_at(&g, &ctx.tags(), context::Reach::Soft, clearance(r)).graph };
+    let default = wf.default_world().cloned().unwrap_or_default();
+    let d0 = sg.defeated_in(&default);
+    let total = sg.content().count();
+    let worlds: Vec<Value> = wf
+        .worlds
+        .iter()
+        .map(|w| {
+            let d = sg.defeated_in(w);
+            let flips: Vec<Value> = sg
+                .frontier_flips(&d0, &d)
+                .into_iter()
+                .map(|(b, l0, l1)| json!({ "id": b.id, "slug": b.slug, "claim": b.claim, "default": if l0 { "current" } else { "defeated" }, "here": if l1 { "current" } else { "defeated" } }))
+                .collect();
+            json!({
+                "name": w.name, "default": w.is_default, "assumption": w.assumption, "suppress": w.suppress,
+                "live": total - sg.content().filter(|b| d.contains(&b.id)).count(), "total": total, "flips": flips,
+            })
+        })
+        .collect();
+    let fixtures = wf.fixtures.len();
+    Resp::json(200, json!({ "worlds": worlds, "path": wf.path.display().to_string(), "fixtures": fixtures }))
 }
 
 // --- recent recalls (a bounded sidecar the viewer lists; derived, disposable) ----------------
@@ -706,21 +895,43 @@ fn api_remember(s: &Server, r: &Req) -> Resp {
         Some(a) => format!("{view} of {a}"),
         None => view.clone(),
     };
+    let strs = |k: &str| -> Vec<String> {
+        match v.get(k) {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(String::from).collect(),
+            Some(Value::String(x)) if !x.trim().is_empty() => vec![x.trim().to_string()],
+            _ => vec![],
+        }
+    };
+    // The viewer writes as the human at the keyboard; a thin client says who it writes as
+    // (default: the agent CLI, like a local `mem remember`).
+    let author = if remote(r) {
+        let a = v.get("author").cloned().unwrap_or(Value::Null);
+        let f = |k: &str, d: &str| a.get(k).and_then(Value::as_str).filter(|x| !x.is_empty()).unwrap_or(d).to_string();
+        let d = Author::cli();
+        Author { kind: f("kind", &d.kind), id: f("id", &d.id), source: f("source", &d.source), session: f("session", &d.session) }
+    } else {
+        Author { kind: "human".into(), id: s.author.clone(), source: "viewer".into(), session: session.replace(['\n', ':'], " ") }
+    };
+    let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
     let req = RememberReq {
         claim,
-        supersedes: None,
-        global: false,
-        scope_flags: str_of("scope").into_iter().collect(),
-        refs: vec![],
+        supersedes: str_of("supersedes"),
+        global: flag("global"),
+        scope_flags: strs("scope"),
+        refs: strs("refs"),
         body: str_of("body").unwrap_or_default(),
         aspects,
-        no_prejudge: false,
-        keep_bundle: v.get("keep_bundle").and_then(Value::as_bool).unwrap_or(false),
-        author: Author { kind: "human".into(), id: s.author.clone(), source: "viewer".into(), session: session.replace(['\n', ':'], " ") },
+        no_prejudge: flag("no_prejudge"),
+        keep_bundle: flag("keep_bundle"),
+        author,
         link,
+        ctx: remote(r).then(|| ctx_of(r)),
     };
     let mut ev = analytics::Event::start("remember");
-    ev.set("via", "viewer");
+    caller(&mut ev, r);
+    if !remote(r) {
+        ev.set("via", "viewer");
+    }
     ev.set("view", view);
     match crate::remember_core(req, &mut ev) {
         Ok(o) => Resp::json(200, json!({ "id": o.id, "slug": o.slug, "scope": o.tags, "linked": o.linked, "prejudge": o.prejudge, "note": o.note, "aspects": aspects_json(&o.aspects) })),
@@ -753,9 +964,12 @@ fn api_rate(r: &Req) -> Resp {
         return Resp::err(400, "give labels and/or a verdict");
     }
     let mut ev = analytics::Event::start("rate");
+    caller(&mut ev, r);
     ev.set("recall", recall);
     ev.set("labels", labels.clone());
-    ev.set("via", "viewer");
+    if !remote(r) {
+        ev.set("via", "viewer");
+    }
     if let Some(vd) = verdict {
         ev.set("verdict", vd);
     }
