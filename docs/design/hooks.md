@@ -61,6 +61,19 @@ Bash results and turn ends from transcripts and prints where each signal would h
 turn's closing line. Then it prints per-signal counts. The session record goes to a scratch file,
 so the store is untouched and transcripts never leave the machine.
 
+## Crossing repos (`hooks/cwd.rs`)
+
+A `cd` from one repo into another means they're connected. CwdChanged suggests a product, and
+never joins one itself:
+
+- **One repo is in a product:** suggest joining it.
+- **Neither is:** suggest a name from their common prefix (`Swimply_Admin` + `Swimply_App` →
+  `swimply`) and the two join commands.
+- **They already share a product:** say nothing.
+
+It fires once per pair per session, outside the nudge cap. Repo pairs are counted across sessions,
+and `mem scope` lists repos often worked on together that don't share a product.
+
 ## A/B and logging
 
 Every hook call that does something writes a `hook` line to the local event log (`.events.jsonl`,
