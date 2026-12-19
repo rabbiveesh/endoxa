@@ -74,6 +74,31 @@ never joins one itself:
 It fires once per pair per session, outside the nudge cap. Repo pairs are counted across sessions,
 and `mem scope` lists repos often worked on together that don't share a product.
 
+## Session end (`hooks/end.rs`)
+
+SessionEnd has about 1.5 s and can't talk to Claude, so it hands a `__BranchStatus` event to a
+detached `mem hook` and returns. That job writes `.branch-status.json` per `repo@branch`, derived
+and never part of the log:
+
+- **Loose ends (mechanical):** leads still open on the branch, leads closed without an outcome,
+  failures that never passed, and commits made during the session with nothing remembered.
+- **Summary (judge, optional):** what the branch was trying and what's done, from commit subjects,
+  the session's beliefs and the open leads. It uses `BRANCH_STATUS_MODEL`, defaulting to the
+  prejudge model; `off` skips it.
+
+`recall`, `plan` and `scope` print one `⚐ loose ends` line per new status, and the next session
+start on that branch includes the list.
+
+## Per-prompt recall (`hooks/recall.rs`), opt-in experiment
+
+Off unless `hooks.recall = true` (or `MEM_HOOKS_RECALL=true`). On UserPromptSubmit it recalls over
+the typed prompt and attaches up to 3 beliefs that clear the bar, each once per session. The bar is
+cosine 0.70 (calibrated on 613 real prompts: 8 in 9 relevant above it, mostly noise below 0.65),
+or 3+ shared content words when ollama is slow; rules get 0.04 off. It skips prompts that start
+with `<` (task notifications, subagent reports, cross-session messages), slash commands, and
+prompts under three words, and "[Request interrupted…]" lines, and pasted blocks are cut from the
+query. Each lookup is logged on the `hook` analytics line as ids and scores only, never prompt text.
+
 ## A/B and logging
 
 Every hook call that does something writes a `hook` line to the local event log (`.events.jsonl`,
