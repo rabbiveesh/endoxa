@@ -74,6 +74,21 @@ never joins one itself:
 It fires once per pair per session, outside the nudge cap. Repo pairs are counted across sessions,
 and `mem scope` lists repos often worked on together that don't share a product.
 
+## Session end (`hooks/end.rs`)
+
+SessionEnd has about 1.5 s and can't talk to Claude, so it hands a `__BranchStatus` event to a
+detached `mem hook` and returns. That job writes `.branch-status.json` per `repo@branch`, derived
+and never part of the log:
+
+- **Loose ends (mechanical):** leads still open on the branch, leads closed without an outcome,
+  failures that never passed, and commits made during the session with nothing remembered.
+- **Summary (judge, optional):** what the branch was trying and what's done, from commit subjects,
+  the session's beliefs and the open leads. It uses `BRANCH_STATUS_MODEL`, defaulting to the
+  prejudge model; `off` skips it.
+
+`recall`, `plan` and `scope` print one `⚐ loose ends` line per new status, and the next session
+start on that branch includes the list.
+
 ## A/B and logging
 
 Every hook call that does something writes a `hook` line to the local event log (`.events.jsonl`,
