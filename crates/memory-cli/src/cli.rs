@@ -56,6 +56,24 @@ pub enum Cmd {
         #[arg(long)]
         no_bridges: bool,
     },
+    /// Open the memory viewer: a local web UI (and HTTP API) over this store
+    Serve {
+        /// Port to listen on. Default: 7316, or the next free one if another `mem serve` has it
+        #[arg(long)]
+        port: Option<u16>,
+        /// Open the viewer reading in this world (from worlds.json)
+        #[arg(long, value_name = "NAME")]
+        world: Option<String>,
+        /// Serve this store instead of $MEMORY_DIR / the default one (e.g. corpus/helix/beliefs)
+        #[arg(long, value_name = "DIR")]
+        store: Option<std::path::PathBuf>,
+        /// Address to bind. Anything but loopback needs MEM_SERVE_TOKEN
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Open it in a browser
+        #[arg(long)]
+        open: bool,
+    },
     /// Rate the last recall's hits (local analytics; see `mem stats`)
     Rate {
         /// [rXXXXXX] then N:label for each hit (used, relevant, irrelevant, stale, wrong); `*:label` for the rest

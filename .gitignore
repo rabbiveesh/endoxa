@@ -24,3 +24,8 @@ docs/corpus-agent-prompt.md
 
 # Claude worktree experiments — throwaway
 .claude/worktrees/
+
+# Local logs a `mem serve --store corpus/...` (or any mem command) writes into a corpus store
+corpus/**/.events.jsonl
+corpus/**/.analytics-state.json
+corpus/**/.recent-recalls.json

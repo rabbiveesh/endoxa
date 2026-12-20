@@ -1,0 +1,10 @@
+[package]
+name = "endoxa-ui"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "The endoxa memory viewer's web UI (Svelte), embedded for `mem serve`."
+build = "build.rs"
+include = ["src/**", "build.rs", "Cargo.toml", "ui/src/**", "ui/index.html", "ui/package.json", "ui/package-lock.json", "ui/vite.config.js", "ui/public/**", "ui/dist/**"]
+
+[dependencies]
