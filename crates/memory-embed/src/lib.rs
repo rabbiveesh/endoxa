@@ -201,6 +201,10 @@ pub fn chat_json(url: &str, model: &str, system: &str, user: &str) -> Result<Val
     r
 }
 
+/// Set in the environment of every `claude -p` endoxa spawns as a model call. Hooks that see it
+/// are running inside endoxa's own judge, not a user's session.
+pub const CHILD_ENV: &str = "MEM_CHILD";
+
 /// Chat via the **Claude Code CLI** — the frontier-agent-as-model-provider path (the N4
 /// "maximum judge" made ambient). Design choices, each load-bearing:
 ///   - `--tools ""` + `--max-turns 1`: a pure model call — the judge must not browse the repo;
@@ -210,6 +214,10 @@ pub fn chat_json(url: &str, model: &str, system: &str, user: &str) -> Result<Val
 ///   - prompt via stdin (judgment prompts exceed sane argv);
 ///   - `--output-format json` envelope → `result` text → tolerant JSON extraction (Claude has
 ///     no `format: json` forcing, so fenced/prefixed JSON is normalized by `extract_json`).
+///   - `MEM_CHILD=1` in the child's env: Claude Code passes it on to its hooks, so the endoxa
+///     plugin's `mem hook` sees it is inside one of our own model calls and stays out (no
+///     session record, no event line, no context). Without it every judge/prejudge call logged a
+///     SessionStart and counted as a session in `mem stats`, half of each A/B arm.
 /// `CLAUDE_BIN` overrides the binary; `CLAUDE_CHAT_ARGS` appends raw extra flags (e.g.
 /// `--effort low` or `--max-budget-usd 0.5`), whitespace-split.
 pub fn claude_chat_json(model: Option<&str>, system: &str, user: &str) -> Result<Value, String> {
@@ -224,6 +232,7 @@ pub fn claude_chat_json(model: Option<&str>, system: &str, user: &str) -> Result
         cmd.args(extra.split_whitespace());
     }
     cmd.current_dir(std::env::temp_dir());
+    cmd.env(CHILD_ENV, "1").env_remove("MEM_SESSION");
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("`{bin}` spawn failed (is Claude Code installed?): {e}"))?;
     child.stdin.take().ok_or("no claude stdin")?.write_all(user.as_bytes()).map_err(|e| e.to_string())?;
