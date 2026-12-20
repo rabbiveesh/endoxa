@@ -445,6 +445,12 @@ struct Group {
     fired: BTreeMap<String, usize>,
     held: usize,
     viewer: [usize; 6], // page loads, recalls, memories written, of those with an edge, ratings, asks
+    floor_on: usize,     // recalls that ran with a score floor
+    floor_empty: usize,  // ... and came back "nothing on file"
+    floored: usize,      // hits the floor left out
+    away_recalls: usize, // recalls that showed hits from scopes not active there
+    away_shown: usize,
+    away_labels: [usize; 2], // ratings of those hits: (used or relevant, all)
 }
 
 fn week_of(t: u64) -> String {
@@ -533,6 +539,17 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
         }
     }
 
+    // Which printed hits of each recall came from outside its scopes, for rating them apart.
+    let away_of: HashMap<String, HashSet<String>> = events
+        .iter()
+        .filter(|e| e["cmd"] == "recall")
+        .filter_map(|e| {
+            let ids: HashSet<String> = e["elsewhere"].as_array()?.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+            Some((e["recall"].as_str()?.to_string(), ids))
+        })
+        .filter(|(_, ids)| !ids.is_empty())
+        .collect();
+
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for e in &events {
         let g = groups.entry(key(e)).or_default();
@@ -577,6 +594,19 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 if e["asked"] == true {
                     g.asked += 1;
                 }
+                if e["floor"].as_f64().unwrap_or(0.0) > 0.0 {
+                    g.floor_on += 1;
+                    let empty = e["hits"].as_array().map(|a| a.is_empty()).unwrap_or(true);
+                    if empty && e["below"].is_number() {
+                        g.floor_empty += 1;
+                    }
+                    g.floored += e["floored"].as_u64().unwrap_or(0) as usize;
+                }
+                let away = e["elsewhere"].as_array().map(|a| a.len()).unwrap_or(0);
+                if away > 0 {
+                    g.away_recalls += 1;
+                    g.away_shown += away;
+                }
             }
             "expand" => {
                 g.expands += 1;
@@ -594,9 +624,17 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 }
             }
             "rate" => {
-                g.rated.insert(recall);
+                let away = away_of.get(&recall);
+                g.rated.insert(recall.clone());
                 for l in e["labels"].as_array().into_iter().flatten() {
-                    *g.labels.entry(l["label"].as_str().unwrap_or("").to_string()).or_default() += 1;
+                    let label = l["label"].as_str().unwrap_or("");
+                    *g.labels.entry(label.to_string()).or_default() += 1;
+                    if away.is_some_and(|a| a.contains(l["id"].as_str().unwrap_or(""))) {
+                        g.away_labels[1] += 1;
+                        if label == "used" || label == "relevant" {
+                            g.away_labels[0] += 1;
+                        }
+                    }
                 }
                 if let Some(v) = e["verdict"].as_str() {
                     *g.verdicts.entry(v.to_string()).or_default() += 1;
@@ -669,6 +707,16 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
             v("partial"),
             v("missed")
         );
+        if g.floor_on > 0 || g.away_recalls > 0 {
+            let rated_away = if g.away_labels[1] == 0 { "–".into() } else { format!("{} of {} rated used/relevant", g.away_labels[0], g.away_labels[1]) };
+            println!(
+                "  floor     nothing on file {} · {} hit(s) left out under it · from elsewhere: {} recall(s), {} hit(s), {rated_away}",
+                pct(g.floor_empty, g.floor_on),
+                g.floored,
+                g.away_recalls,
+                g.away_shown
+            );
+        }
         println!(
             "  remember  {} · prejudge rejected {} · unavailable {}",
             g.remembers,
