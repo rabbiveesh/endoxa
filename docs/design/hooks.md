@@ -17,7 +17,7 @@ The endoxa plugin (`plugins/endoxa`) wires Claude Code's hook events to a single
 
 | Module | Events | Switch (`[hooks]` / `MEM_HOOKS_*`) | Default |
 |---|---|---|---|
-| `plan.rs` | SessionStart, TaskCreated, TaskCompleted, PostToolUse (Task tools, TodoWrite, ExitPlanMode) | always on | on |
+| `plan.rs` | SessionStart, TaskCreated, TaskCompleted, PostToolUse (Task tools, TodoWrite, ExitPlanMode, the desktop app's `update_plan`) | always on | on |
 | `hooks/failure.rs` | PostToolUseFailure, PermissionDenied | `failures` | on |
 | `hooks/stop.rs` | Stop | `stop` | off until calibrated |
 | `hooks/cwd.rs` | CwdChanged | `cwd` | on |

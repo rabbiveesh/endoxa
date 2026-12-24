@@ -179,3 +179,45 @@ fn todowrite_and_plan_files_are_tracked_too() {
     child.stdin.take().unwrap().write_all(b"not json").unwrap();
     assert!(child.wait_with_output().unwrap().status.success());
 }
+
+#[test]
+fn the_desktop_apps_plan_tool_is_tracked_through_advance_done_and_start() {
+    let sb = Sandbox::new();
+    let plan = |input: serde_json::Value| {
+        sb.hook(serde_json::json!({"session_id": "s-d", "hook_event_name": "PostToolUse", "tool_name": "mcp__ccd_turn__update_plan", "tool_input": input, "tool_response": [{"type": "text", "text": "Plan shown."}]}))
+    };
+    // the whole list: two leads filed, steps not
+    assert_eq!(plan(serde_json::json!({"intro": "Tracking down the slow sign-in.", "scope": "first_task", "items": [
+        {"content": "Recall memory", "status": "in_progress"},
+        {"content": "Lead: the sign-in waits on the feature-flag fetch", "status": "pending"},
+        {"content": "Hypothesis: the token refresh runs twice", "status": "pending"},
+        {"content": "Fix and add a test", "status": "pending"}
+    ]})), "");
+    assert_eq!(sb.beliefs().len(), 2);
+
+    // advance closes the step in progress (no ask) and starts the lead
+    assert_eq!(plan(serde_json::json!({"advance": true})), "");
+    // advancing past the lead asks what came of it, once
+    let asked = plan(serde_json::json!({"advance": true}));
+    assert!(asked.contains("additionalContext") && asked.contains("mem plan resolve the-sign-in-waits-on-the"), "{asked}");
+    assert!(!asked.contains("mark the task completed again"), "{asked}");
+
+    // done/start by position: closing the hypothesis asks about it
+    let asked = plan(serde_json::json!({"done": [3], "start": 4}));
+    assert!(asked.contains("the hypothesis") && asked.contains("the-token-refresh-runs-twice"), "{asked}");
+    assert_eq!(plan(serde_json::json!({"done": [3]})), "", "asked once");
+
+    // a fresh list that leaves an open lead out: that lead was dropped
+    plan(serde_json::json!({"scope": "continuation", "items": [{"content": "Lead: the CDN caches the sign-in page", "status": "in_progress"}]}));
+    let dropped = plan(serde_json::json!({"scope": "first_task", "items": [{"content": "Write the release notes", "status": "in_progress"}]}));
+    assert!(dropped.contains("You dropped the lead") && dropped.contains("the-cdn-caches-the-sign-in"), "{dropped}");
+
+    // a list update before any list, or garbage, never breaks the agent
+    assert_eq!(sb.hook(serde_json::json!({"session_id": "s-new", "hook_event_name": "PostToolUse", "tool_name": "mcp__ccd_turn__update_plan", "tool_input": {"advance": true}})), "");
+    assert_eq!(plan(serde_json::json!({"done": ["x", 99], "start": -1})), "");
+
+    // every filing and ask is on the analytics line; resolutions too
+    sb.mem(&["plan", "resolve", "the-sign-in-waits-on-the", "--dead-end", "The flag fetch is cached and takes 4 ms."]);
+    let stats = sb.mem(&["stats"]);
+    assert!(stats.contains("plan      3 lead(s) filed · 3 closing(s) asked what came of it · resolved 1 (dead end 1, confirmed 0, dropped 0)"), "{stats}");
+}

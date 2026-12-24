@@ -20,7 +20,8 @@ so the next session checks X again. This plugin keeps it.
 - **Open leads carry over.** A new session in the same scope starts with the leads still open there.
 
 Hooks used: `SessionStart`, `TaskCreated`, `TaskCompleted`, and `PostToolUse` on
-`TaskUpdate|TodoWrite|ExitPlanMode`. From an approved plan file, only lines marked `Lead:` or
+`TaskUpdate|TodoWrite|ExitPlanMode` and the Claude desktop app's plan tool (`mcp__ccd_turn__update_plan`,
+matched as `mcp__.*__update_plan`). From an approved plan file, only lines marked `Lead:` or
 `Hypothesis:` are filed. Every hook runs `mem plan hook`, which needs no LLM call and never blocks
 an action, except for the single "what came of it?" hold on closing a lead.
 

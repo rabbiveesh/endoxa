@@ -440,6 +440,9 @@ struct Group {
     unavailable: usize,
     asks: usize,
     forgets: usize,
+    leads_filed: usize,  // plan items filed as open leads/hypotheses
+    leads_asked: usize,  // lead closings that asked what came of it
+    resolved: BTreeMap<String, usize>, // `mem plan resolve` outcomes (dead_end | confirmed | dropped)
     starts: usize,
     turns: usize,
     fired: BTreeMap<String, usize>,
@@ -679,6 +682,9 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
             }
             "ask" => g.asks += 1,
             "forget" => g.forgets += 1,
+            "resolve" if e["id"].is_string() && e["settled"] != true => {
+                *g.resolved.entry(e["outcome"].as_str().unwrap_or("?").to_string()).or_default() += 1;
+            }
             "hook" => {
                 if e["event"] == "SessionStart" {
                     g.starts += 1;
@@ -692,6 +698,8 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 if e["held"] == true {
                     g.held += 1;
                 }
+                g.leads_filed += e["leads"].as_array().map(|a| a.len()).unwrap_or(0);
+                g.leads_asked += e["asked"].as_array().map(|a| a.len()).unwrap_or(0);
             }
             _ => {}
         }
@@ -770,6 +778,18 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 g.turns,
                 if fired.is_empty() { "none".into() } else { fired.join(", ") },
                 g.held
+            );
+        }
+        if g.leads_filed + g.leads_asked > 0 || !g.resolved.is_empty() {
+            let n = |k: &str| g.resolved.get(k).copied().unwrap_or(0);
+            println!(
+                "  plan      {} lead(s) filed · {} closing(s) asked what came of it · resolved {} (dead end {}, confirmed {}, dropped {})",
+                g.leads_filed,
+                g.leads_asked,
+                g.resolved.values().sum::<usize>(),
+                n("dead_end"),
+                n("confirmed"),
+                n("dropped")
             );
         }
         if g.viewer.iter().any(|n| *n > 0) {
