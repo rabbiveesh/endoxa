@@ -30,6 +30,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 const STATE_FILE: &str = ".plan-state.json";
+
+thread_local! {
+    /// What this hook call did, for its analytics line: (lead ids filed, lead ids asked about).
+    static LOG: std::cell::RefCell<(Vec<String>, Vec<String>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
 /// Sessions untouched this long are pruned from the state file (their leads stay beliefs).
 const KEEP_DAYS: i64 = 30;
 
@@ -46,6 +51,10 @@ struct Session {
     updated: String,
     /// Plan item key (task id, or `todo:<text>`, or `plan:<hash>`) → what we know about it.
     items: BTreeMap<String, Item>,
+    /// The desktop app's plan as last shown, in order: (item key, status). Its `update_plan`
+    /// tool sends the whole list only sometimes; `advance` / `done` / `start` refer to positions
+    /// in the list it sent last.
+    board: Vec<(String, String)>,
 }
 
 #[derive(Default, Serialize, Deserialize, Clone)]
@@ -124,13 +133,16 @@ pub fn classify(subject: &str) -> Option<(&'static str, String)> {
     const LEAD: &[&str] = &[
         "investigate", "check whether", "check if", "figure out", "find out", "look into", "determine whether",
         "determine if", "determine why", "verify whether", "see if", "see whether", "why ", "root cause",
-        "reproduce", "spike", "explore whether", "explore if", "rule out", "confirm whether", "confirm that",
-        "test whether", "test if", "try ", "bisect", "diagnose", "debug why",
+        "explore whether", "explore if", "rule out", "confirm whether", "confirm that",
+        "test whether", "test if", "diagnose", "debug why",
     ];
+    // Verbs that are also nouns or build steps ("rewrite the spike doc", "write tests that
+    // reproduce the hang"): they mark a lead only when the item opens with them.
+    const LEAD_AT_START: &[&str] = &["reproduce", "spike", "try ", "bisect"];
     if HYPOTHESIS.iter().any(|k| lower.contains(k)) && (lower.contains('?') || LEAD.iter().any(|k| lower.contains(k)) || lower.contains("suspect") || lower.contains("hypothes")) {
         return Some(("hypothesis", s.to_string()));
     }
-    if LEAD.iter().any(|k| lower.starts_with(k) || lower.contains(&format!(" {k}"))) {
+    if LEAD.iter().any(|k| lower.starts_with(k) || lower.contains(&format!(" {k}"))) || LEAD_AT_START.iter().any(|k| lower.starts_with(k)) {
         return Some(("lead", s.to_string()));
     }
     None
@@ -144,6 +156,18 @@ pub fn s<'a>(v: &'a Value, k: &str) -> &'a str {
 
 /// The plan hooks' answer to one event (see `hooks.rs`, which wraps it for Claude Code).
 pub fn handle(ev: &Value) -> Option<Reply> {
+    let reply = handle_event(ev);
+    let (filed, asked) = LOG.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    if !filed.is_empty() {
+        crate::hooks::note("leads", filed);
+    }
+    if !asked.is_empty() {
+        crate::hooks::note("asked", asked);
+    }
+    reply
+}
+
+fn handle_event(ev: &Value) -> Option<Reply> {
     let dir = store_dir();
     let session_id = s(ev, "session_id").to_string();
     let event = s(ev, "hook_event_name");
@@ -169,6 +193,8 @@ pub fn handle(ev: &Value) -> Option<Reply> {
                     }
                 }
                 "TodoWrite" => todo_write(&dir, &session_id, &input),
+                // The Claude desktop app's own plan tool (an MCP tool, `mcp__ccd_turn__update_plan`).
+                t if t.starts_with("mcp__") && t.ends_with("__update_plan") => update_plan(&dir, &session_id, &input),
                 "ExitPlanMode" => {
                     let plan = ev.get("tool_response").map(|r| s(r, "plan")).filter(|p| !p.is_empty()).unwrap_or_else(|| s(&input, "plan"));
                     plan_file(&dir, &session_id, plan)
@@ -217,6 +243,7 @@ fn planned(dir: &Path, session_id: &str, key: &str, subject: &str, description: 
     if let Some((kind, text)) = classify(subject) {
         item.kind = kind.into();
         let (id, slug) = file_lead(dir, kind, &text, description, &scope, session_id);
+        LOG.with(|l| l.borrow_mut().0.push(id.clone()));
         item.belief = Some(id);
         item.slug = Some(slug);
     }
@@ -276,6 +303,7 @@ fn closing(dir: &Path, session_id: &str, key: &str, subject: &str, description: 
     let ask = item.kind != "step" && !item.resolved && !item.asked && item.belief.as_deref().is_some_and(|id| lead_open(dir, id));
     if ask {
         item.asked = true;
+        LOG.with(|l| l.borrow_mut().1.extend(item.belief.clone()));
     }
     let (kind, slug, subj) = (item.kind.clone(), item.slug.clone().unwrap_or_default(), item.subject.clone());
     save_state(dir, &mut st);
@@ -292,6 +320,81 @@ fn closing(dir: &Path, session_id: &str, key: &str, subject: &str, description: 
         truncate(&subj, 100),
         if how == "deleted" { "" } else { "Then mark the task completed again." }
     ))
+}
+
+/// The Claude desktop app's plan tool. Three shapes, as it sends them:
+/// - `{"items": [{content, status}], "scope"?, "intro"?}`: the whole list (pending | in_progress |
+///   completed), like TodoWrite. Items that were open and vanished were dropped.
+/// - `{"advance": true}`: the item in progress is done, the next pending one starts.
+/// - `{"done": [1, 2], "start": 3}`: positions (1-based) in the last list, done and started.
+fn update_plan(dir: &Path, session_id: &str, input: &Value) -> Option<String> {
+    let mut asks: Vec<String> = Vec::new();
+    if let Some(items) = input.get("items").and_then(Value::as_array) {
+        let mut board: Vec<(String, String)> = Vec::new();
+        for t in items {
+            let content = s(t, "content").trim();
+            if content.is_empty() {
+                continue;
+            }
+            let key = format!("todo:{content}");
+            planned(dir, session_id, &key, content, "");
+            let status = s(t, "status");
+            if status == "completed" {
+                asks.extend(closing(dir, session_id, &key, content, "", "completed"));
+            }
+            board.push((key, status.to_string()));
+        }
+        let mut st = load_state(dir);
+        let mut gone: Vec<String> = Vec::new();
+        if let Some(sess) = st.sessions.get_mut(session_id) {
+            gone = sess
+                .board
+                .iter()
+                .filter(|(k, status)| status != "completed" && !board.iter().any(|(b, _)| b == k))
+                .filter(|(k, _)| sess.items.get(k).is_some_and(|i| i.status == "open"))
+                .map(|(k, _)| k.clone())
+                .collect();
+            sess.board = board;
+        }
+        save_state(dir, &mut st);
+        for k in gone {
+            asks.extend(closing(dir, session_id, &k, "", "", "deleted"));
+        }
+    } else {
+        let mut st = load_state(dir);
+        let sess = st.sessions.get_mut(session_id)?;
+        let mut finished: Vec<String> = Vec::new();
+        let at = |i: &Value| i.as_u64().and_then(|n| (n as usize).checked_sub(1));
+        if input.get("advance").and_then(Value::as_bool) == Some(true) {
+            let cur = sess.board.iter().position(|(_, st)| st == "in_progress");
+            if let Some(c) = cur {
+                sess.board[c].1 = "completed".into();
+                finished.push(sess.board[c].0.clone());
+            }
+            let from = cur.map_or(0, |c| c + 1);
+            if let Some(next) = (from..sess.board.len()).find(|&i| sess.board[i].1 == "pending") {
+                sess.board[next].1 = "in_progress".into();
+            }
+        }
+        for i in input.get("done").and_then(Value::as_array).into_iter().flatten().filter_map(at) {
+            if let Some(slot) = sess.board.get_mut(i) {
+                if slot.1 != "completed" {
+                    slot.1 = "completed".into();
+                    finished.push(slot.0.clone());
+                }
+            }
+        }
+        if let Some(slot) = input.get("start").and_then(at).and_then(|i| sess.board.get_mut(i)) {
+            if slot.1 == "pending" {
+                slot.1 = "in_progress".into();
+            }
+        }
+        save_state(dir, &mut st);
+        for k in finished {
+            asks.extend(closing(dir, session_id, &k, "", "", "completed"));
+        }
+    }
+    (!asks.is_empty()).then(|| asks.join("\n\n").replace("Then mark the task completed again.", ""))
 }
 
 /// Is the lead belief still current (not yet superseded or retracted)?
@@ -419,6 +522,12 @@ pub enum Outcome {
 /// `mem plan resolve <lead> --dead-end|--confirmed|--dropped "…"` — record what came of a lead, as
 /// a belief that supersedes it. Goes through `mem remember` (prejudge, scope, linker).
 pub fn cmd_resolve(reference: String, outcome: Outcome, body: String) {
+    let mut ev = crate::analytics::Event::start("resolve");
+    ev.set("outcome", match &outcome {
+        Outcome::DeadEnd(_) => "dead_end",
+        Outcome::Confirmed(_) => "confirmed",
+        Outcome::Dropped(_) => "dropped",
+    });
     let dir = store_dir();
     let Ok(g) = Graph::load_dir(&dir) else {
         println!("No memories yet.");
@@ -427,10 +536,14 @@ pub fn cmd_resolve(reference: String, outcome: Outcome, body: String) {
     let sg = crate::scoped_graph(&g, &crate::active_scopes());
     let Some(id) = sg.resolve_ref(reference.trim()) else {
         eprintln!("No lead '{}' here. Open leads: mem plan", reference.trim());
+        ev.set("found", false);
+        ev.finish();
         std::process::exit(2);
     };
     let lead = sg.by_id(&id).unwrap();
+    ev.set("id", id.clone());
     if sg.defeated().contains(&id) {
+        ev.set("settled", true);
         println!("[{}] is already settled (superseded or retracted).", lead.slug);
         mark_resolved(&dir, &id);
         return;
@@ -446,6 +559,8 @@ pub fn cmd_resolve(reference: String, outcome: Outcome, body: String) {
     };
     if reason.trim().is_empty() {
         eprintln!("say what came of it: the evidence for a dead end, the finding, or why it was dropped");
+        ev.set("empty", true);
+        ev.finish();
         std::process::exit(2);
     }
     let mut full_body = format!("Settles the {} [{}]: {lead_claim}", lead.aspects.kind.as_deref().unwrap_or("lead"), lead.slug);
@@ -494,7 +609,8 @@ mod tests {
         assert_eq!(classify("Check whether the cache is cold after deploy").map(|c| c.0), Some("lead"));
         assert_eq!(classify("Figure out why CI is slow").map(|c| c.0), Some("lead"));
         assert_eq!(classify("Maybe the redis client leaks connections?").map(|c| c.0), Some("hypothesis"));
-        for step in ["Run the test suite", "Update the README", "Add a --scope flag", "Commit and push", "Write the migration"] {
+        assert_eq!(classify("Reproduce the hang with a failing test").map(|c| c.0), Some("lead"));
+        for step in ["Run the test suite", "Update the README", "Add a --scope flag", "Commit and push", "Write the migration", "Rewrite the spike doc", "Write tests that reproduce the hang"] {
             assert_eq!(classify(step), None, "{step}");
         }
     }

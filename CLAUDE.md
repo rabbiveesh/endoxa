@@ -40,8 +40,9 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   `docs/design/scopes.md`: a belief has a home `scope` + `also_in` tags — `product:`/`machine:`/`toolchain:`/
   `repo:`/`repo:@branch`/`global` — and shows where ANY tag is active; `remember --scope`, the prejudge
   picks otherwise; other branches are soft (discounted, their defeats shown as `⚑` contests) in reads,
-  strict in edge-writing passes; `plan [resolve]` (`src/plan.rs`: open leads from Claude Code plans, fed by
-  the plugin in `plugins/endoxa` via `mem plan hook`; investigative plan items → `lead`/`hypothesis`
+  strict in edge-writing passes; `plan [resolve]` (`src/plan.rs`: open leads from Claude Code plans (Task tools, TodoWrite,
+  ExitPlanMode, and the desktop app's `update_plan`, whose `advance`/`done`/`start` calls refer to
+  positions in the list kept per session), fed by the plugin in `plugins/endoxa` via `mem plan hook`; investigative plan items → `lead`/`hypothesis`
   beliefs, closing one asks once for its outcome, `resolve` supersedes the lead with a dead end/finding/drop;
   steps stay in `.plan-state.json`); repo id = main checkout name via the git
   common dir; `adopt` maps old per-worktree ids through `scope-aliases.json` in the store; `src/promote.rs`
@@ -143,6 +144,10 @@ better instead of guessing, so **anything a change does that could matter must b
     These chain into drill-downs.
   - remember: `scope`, `kind`, `prejudge` (accepted|rejected|unavailable), `linked`, `supersedes`.
   - rate: `recall`, `labels` [{rank,id,label}], `verdict`, `note`.
+  - hook: `event`, `fired`, `held`, `chars`, plus per feature; the plan hook adds `leads` (lead ids
+    filed by this call) and `asked` (lead ids whose closing asked what came of it).
+  - resolve (`mem plan resolve`): `outcome` (dead_end|confirmed|dropped), `id` (the lead), `settled`
+    (it already was), `found`/`empty` on the error exits.
   - ask, forget.
 - **Sessions and arms.** The session id comes from `MEM_SESSION`, else `CLAUDE_SESSION_ID`, else
   `CLAUDE_CODE_SESSION_ID`. Set `[analytics] experiment = "<name>"` and each session gets the arm
@@ -157,6 +162,7 @@ better instead of guessing, so **anything a change does that could matter must b
     120 s in the same session)
   - drill-downs: expanded-after-recall %, expands from a hit / deeper / cold, mean hit rank, max depth
   - rating: rated precision ((used+relevant)/labeled), used %, stale/wrong, verdicts
+  - plan: leads filed, closings that asked for an outcome, resolutions by outcome
   - remember: count, prejudge rejected/unavailable %
   - ask and forget counts
 

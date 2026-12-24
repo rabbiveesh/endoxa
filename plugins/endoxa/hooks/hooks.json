@@ -47,7 +47,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Bash|TaskUpdate|TodoWrite|ExitPlanMode",
+        "matcher": "Bash|TaskUpdate|TodoWrite|ExitPlanMode|mcp__.*__update_plan",
         "hooks": [
           {
             "type": "command",
