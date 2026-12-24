@@ -692,6 +692,11 @@ fn export_session(id: &str) {
 /// `mem hook` (and its older name `mem plan hook`): one event on stdin, the reply on stdout.
 /// Never fails: bad input, a missing store or any error here exits 0 with nothing printed.
 pub fn cmd_hook() {
+    // Inside endoxa's own `claude -p` model call (prejudge, judge, ask): not a session. Stay out
+    // entirely, so it neither counts in `mem stats` nor gets context injected into the judgment.
+    if std::env::var_os(memory_embed::CHILD_ENV).is_some() {
+        return;
+    }
     let mut raw = String::new();
     if std::io::stdin().read_to_string(&mut raw).is_err() {
         return;

@@ -753,9 +753,11 @@ fn api_recall(r: &Req) -> Resp {
             return Resp::json(200, json!({ "recall": id, "hits": [], "dropped": dropped, "mode": if lexical { "lexical" } else { "semantic" } }));
         }
     };
-    let RecallOut { sg, defeated, off_branch, contests, branch_info, absorbed, hits, lexical, dropped, .. } = out;
+    let RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine, .. } = out;
     ev.set("mode", if lexical { "lexical" } else { "semantic" });
     ev.set("dropped", dropped);
+    crate::note_floor(&mut ev, floor, floored, best_below, &elsewhere);
+    crate::note_keyword(&mut ev, keyword, &lifted);
     let rows: Vec<Value> = hits
         .iter()
         .enumerate()
@@ -790,12 +792,24 @@ fn api_recall(r: &Req) -> Resp {
             })
         })
         .collect();
-    let ids: Vec<String> = hits.iter().map(|h| h.0.clone()).collect();
-    if let Some(Some(top)) = hits.first().map(|h| h.3) {
-        ev.set("top", (top * 1000.0).round() / 1000.0);
+    let away: Vec<Value> = elsewhere
+        .iter()
+        .enumerate()
+        .map(|(i, (id, slug, claim, score))| {
+            json!({ "rank": hits.len() + i + 1, "id": id, "slug": slug, "claim": claim, "score": score,
+                    "scope": g.by_id(id).map(|b| crate::belief_scope(b).to_string()) })
+        })
+        .collect();
+    let ids: Vec<String> = hits.iter().chain(elsewhere.iter()).map(|h| h.0.clone()).collect();
+    if let Some(top) = top_cosine {
+        ev.set("top", (top as f64 * 1000.0).round() / 1000.0);
     }
     let id = note(&mut ev, r, &q, &ids);
-    Resp::json(200, json!({ "recall": id, "hits": rows, "dropped": dropped, "mode": if lexical { "lexical" } else { "semantic" } }))
+    Resp::json(
+        200,
+        json!({ "recall": id, "hits": rows, "elsewhere": away, "dropped": dropped, "floor": floor, "floored": floored, "below": best_below,
+                "mode": if lexical { "lexical" } else { "semantic" } }),
+    )
 }
 
 /// Records the recall like the CLI does (rateable later) and returns its id.

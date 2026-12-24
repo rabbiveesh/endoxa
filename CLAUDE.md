@@ -65,6 +65,11 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   docs). `src/bin/eval-qa.rs` is the **template harness** for any corpus+LLM evaluation.
   `src/bin/eval-worlds.rs` is the **worlds keystone**: deterministic V3-reachability re-proof over
   every worlds.json corpus (CI-able, no LLM), plus `--llm` for the N6 fixture-divergence graduation gate.
+- **Recall ranking** (`rank()` in main.rs + `src/keyword.rs`): score = nomic cosine + `recall.keyword`
+  (0.15) × BM25 scaled to the query's best match, over claims tokenized with identifier splitting
+  and a light stem. The floor and the elsewhere bar still judge plain cosine. Without embeddings the
+  same BM25 is the lexical fallback. Hook auto-recall (`hooks::quick_recall`) stays cosine-only: its
+  bars are absolute and were calibrated on cosine.
 - **`mem serve`** (`src/serve.rs`) — the memory viewer: a dependency-free HTTP API over the store
   (scoped reads like `recall`, `?aud=` view-as, `reach=all` outside a repo) plus the bundled web UI.
   Viewer writes go through `remember_core` (prejudge included) as `human:<MEM_AUTHOR|git user.name>`,
@@ -138,8 +143,12 @@ better instead of guessing, so **anything a change does that could matter must b
 
 - **What's there.** Every line has `at`, `t` (epoch secs), `cmd`, `session`, `arm`, `repo`, `branch`,
   `ms`, plus per-command fields:
-  - recall: `recall` (id `rXXXXXX`), `hits` (ids in printed rank order), `mode`
-    (semantic|lexical), `top`, `dropped`, `words`, `asked`.
+  - recall: `recall` (id `rXXXXXX`), `hits` (ids in printed rank order, in-scope then elsewhere),
+    `mode` (semantic|lexical), `top`, `dropped`, `words`, `asked`, `floor` (0 = off), `floored`
+    (hits cut because even the top was under the floor), `below` (that top's score), `elsewhere`
+    (ids shown from scopes not active here), `keyword` (the BM25 share the ranking ran with, 0 = off
+    or lexical), `lifted` (shown in-scope ids that embeddings alone would have left out of the list).
+    `top` is the first hit's plain cosine.
   - expand: `id`, `neighbors`, `from` (hit|neighbor|cold), `rank`, `depth`, `recall`.
     These chain into drill-downs.
   - remember: `scope`, `kind`, `prejudge` (accepted|rejected|unavailable), `linked`, `supersedes`.
@@ -162,6 +171,10 @@ better instead of guessing, so **anything a change does that could matter must b
     120 s in the same session)
   - drill-downs: expanded-after-recall %, expands from a hit / deeper / cold, mean hit rank, max depth
   - rating: rated precision ((used+relevant)/labeled), used %, stale/wrong, verdicts
+  - floor: % of recalls that came back "nothing on file", hits left out, recalls/hits from
+    elsewhere and how those were rated
+  - keywords: % of recalls where keywords lifted a hit into the list, and the rated precision of
+    lifted hits vs the rest
   - plan: leads filed, closings that asked for an outcome, resolutions by outcome
   - remember: count, prejudge rejected/unavailable %
   - ask and forget counts

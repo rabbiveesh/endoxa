@@ -448,6 +448,17 @@ struct Group {
     fired: BTreeMap<String, usize>,
     held: usize,
     viewer: [usize; 6], // page loads, recalls, memories written, of those with an edge, ratings, asks
+    floor_on: usize,     // recalls that ran with a score floor
+    floor_empty: usize,  // ... and came back "nothing on file"
+    floored: usize,      // hits the floor left out
+    away_recalls: usize, // recalls that showed hits from scopes not active there
+    away_shown: usize,
+    away_labels: [usize; 2], // ratings of those hits: (used or relevant, all)
+    kw_on: usize,            // recalls ranked with a keyword share
+    lifted_recalls: usize,   // ... where keywords brought a hit into the list
+    lifted_shown: usize,
+    lifted_labels: [usize; 2], // ratings of those hits: (used or relevant, all)
+    cos_labels: [usize; 2],    // ratings of the other hits of keyword-ranked recalls
 }
 
 fn week_of(t: u64) -> String {
@@ -496,6 +507,7 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
     if let Some(r) = &repo {
         events.retain(|e| e["repo"] == r.as_str());
     }
+    let ghosts = drop_judge_ghosts(&mut events);
     if events.is_empty() {
         println!("No events logged yet{}. They collect in {} as you use mem.", if since.is_some() || repo.is_some() { " for that filter" } else { "" }, log_path(&dir).display());
         return;
@@ -535,6 +547,27 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
             }
         }
     }
+
+    // Which printed hits of each recall came from outside its scopes, for rating them apart.
+    let away_of: HashMap<String, HashSet<String>> = events
+        .iter()
+        .filter(|e| e["cmd"] == "recall")
+        .filter_map(|e| {
+            let ids: HashSet<String> = e["elsewhere"].as_array()?.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+            Some((e["recall"].as_str()?.to_string(), ids))
+        })
+        .filter(|(_, ids)| !ids.is_empty())
+        .collect();
+    // Which printed hits keywords lifted into the list (embeddings alone would have left them out),
+    // keyed by recall; a recall ranked with keywords maps to a (possibly empty) set.
+    let lifted_of: HashMap<String, HashSet<String>> = events
+        .iter()
+        .filter(|e| e["cmd"] == "recall" && e["keyword"].as_f64().unwrap_or(0.0) > 0.0)
+        .filter_map(|e| {
+            let ids: HashSet<String> = e["lifted"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+            Some((e["recall"].as_str()?.to_string(), ids))
+        })
+        .collect();
 
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for e in &events {
@@ -580,6 +613,27 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 if e["asked"] == true {
                     g.asked += 1;
                 }
+                if e["floor"].as_f64().unwrap_or(0.0) > 0.0 {
+                    g.floor_on += 1;
+                    let empty = e["hits"].as_array().map(|a| a.is_empty()).unwrap_or(true);
+                    if empty && e["below"].is_number() {
+                        g.floor_empty += 1;
+                    }
+                    g.floored += e["floored"].as_u64().unwrap_or(0) as usize;
+                }
+                let away = e["elsewhere"].as_array().map(|a| a.len()).unwrap_or(0);
+                if away > 0 {
+                    g.away_recalls += 1;
+                    g.away_shown += away;
+                }
+                if e["keyword"].as_f64().unwrap_or(0.0) > 0.0 {
+                    g.kw_on += 1;
+                    let lifted = e["lifted"].as_array().map(|a| a.len()).unwrap_or(0);
+                    if lifted > 0 {
+                        g.lifted_recalls += 1;
+                        g.lifted_shown += lifted;
+                    }
+                }
             }
             "expand" => {
                 g.expands += 1;
@@ -597,9 +651,22 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 }
             }
             "rate" => {
-                g.rated.insert(recall);
+                let away = away_of.get(&recall);
+                let lifted = lifted_of.get(&recall);
+                g.rated.insert(recall.clone());
                 for l in e["labels"].as_array().into_iter().flatten() {
-                    *g.labels.entry(l["label"].as_str().unwrap_or("").to_string()).or_default() += 1;
+                    let label = l["label"].as_str().unwrap_or("");
+                    let id = l["id"].as_str().unwrap_or("");
+                    let good = (label == "used" || label == "relevant") as usize;
+                    *g.labels.entry(label.to_string()).or_default() += 1;
+                    if away.is_some_and(|a| a.contains(id)) {
+                        g.away_labels[1] += 1;
+                        g.away_labels[0] += good;
+                    } else if let Some(lifted) = lifted {
+                        let bucket = if lifted.contains(id) { &mut g.lifted_labels } else { &mut g.cos_labels };
+                        bucket[1] += 1;
+                        bucket[0] += good;
+                    }
                 }
                 if let Some(v) = e["verdict"].as_str() {
                     *g.verdicts.entry(v.to_string()).or_default() += 1;
@@ -677,6 +744,26 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
             v("partial"),
             v("missed")
         );
+        if g.floor_on > 0 || g.away_recalls > 0 {
+            let rated_away = if g.away_labels[1] == 0 { "–".into() } else { format!("{} of {} rated used/relevant", g.away_labels[0], g.away_labels[1]) };
+            println!(
+                "  floor     nothing on file {} · {} hit(s) left out under it · from elsewhere: {} recall(s), {} hit(s), {rated_away}",
+                pct(g.floor_empty, g.floor_on),
+                g.floored,
+                g.away_recalls,
+                g.away_shown
+            );
+        }
+        if g.kw_on > 0 {
+            let rated = |l: [usize; 2]| if l[1] == 0 { "–".to_string() } else { format!("{:.2} ({} of {})", l[0] as f64 / l[1] as f64, l[0], l[1]) };
+            println!(
+                "  keywords  lifted hits into {} of recalls ({} hit(s)) · precision of lifted {} · of the rest {}",
+                pct(g.lifted_recalls, g.kw_on),
+                g.lifted_shown,
+                rated(g.lifted_labels),
+                rated(g.cos_labels)
+            );
+        }
         println!(
             "  remember  {} · prejudge rejected {} · unavailable {}",
             g.remembers,
@@ -711,7 +798,33 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
         }
         println!("  other     ask {} · forget {}\n", g.asks, g.forgets);
     }
+    if ghosts > 0 {
+        println!("left out {ghosts} start-only session(s) outside any repo: endoxa's own `claude -p` model calls, logged before hooks learned to skip them");
+    }
     println!("log: {}  (local only)", log_path(&dir).display());
+}
+
+/// Before `MEM_CHILD`, every `claude -p` endoxa ran as a model call (prejudge, judge) fired the
+/// plugin's SessionStart hook from its temp cwd, so the log holds one ghost session per call: a
+/// lone SessionStart, no repo, nothing else. They are not sessions anyone worked in, and they
+/// made up half of each A/B arm. Drop them (a real session opened outside a repo and closed
+/// before its first turn carries no signal either) and return how many went.
+fn drop_judge_ghosts(events: &mut Vec<Value>) -> usize {
+    let mut only_start: HashMap<&str, bool> = HashMap::new();
+    for e in events.iter() {
+        let sess = e["session"].as_str().unwrap_or("");
+        if sess.is_empty() {
+            continue;
+        }
+        let ghost_line = e["cmd"] == "hook" && e["event"] == "SessionStart" && e["repo"].as_str().unwrap_or("").is_empty();
+        let v = only_start.entry(sess).or_insert(true);
+        *v &= ghost_line;
+    }
+    let ghosts: HashSet<String> = only_start.into_iter().filter(|(_, g)| *g).map(|(s, _)| s.to_string()).collect();
+    if !ghosts.is_empty() {
+        events.retain(|e| !ghosts.contains(e["session"].as_str().unwrap_or("")));
+    }
+    ghosts.len()
 }
 
 #[cfg(test)]

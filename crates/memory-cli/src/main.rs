@@ -22,6 +22,7 @@ use std::process::Command;
 
 mod context;
 mod hooks;
+mod keyword;
 mod plan;
 mod prejudge;
 mod promote;
@@ -69,11 +70,24 @@ struct RecallSettings {
     /// Other branches of this repo: `soft` (visible, discounted by merge status, their defeats
     /// shown as contests) or `strict` (invisible until promoted). Env: `MEM_RECALL_BRANCHES`.
     branches: String,
+    /// The score floor: when even the nearest belief's raw similarity (nomic cosine) is under it,
+    /// recall says "nothing on file" instead of padding the list with filler. 0.62 was calibrated
+    /// on 48 rated recalls: a top under it was a miss 4 times in 5. 0 turns it off.
+    /// Env: `MEM_RECALL_FLOOR`.
+    floor: f32,
+    /// At most this many hits from scopes not active here (another repo, a worktree id, or any
+    /// repo when you're outside one), shown when they clear the floor and beat the best hit in
+    /// scope. 0 turns it off. Env: `MEM_RECALL_ELSEWHERE`.
+    elsewhere: usize,
+    /// How much an exact-word (BM25) match counts next to embedding similarity: a hit scores
+    /// cosine + keyword × (its BM25 / the best BM25 for the query). 0.15 was the best of 0.05–0.3
+    /// on 134 rated recalls (0.1–0.2 were all close). 0 is embeddings only. Env: `MEM_RECALL_KEYWORD`.
+    keyword: f32,
 }
 
 impl Default for RecallSettings {
     fn default() -> Self {
-        RecallSettings { bridges: true, audience: "private".into(), branches: "soft".into() }
+        RecallSettings { bridges: true, audience: "private".into(), branches: "soft".into(), floor: 0.62, elsewhere: 3, keyword: 0.15 }
     }
 }
 
@@ -448,7 +462,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     hooks::end::surface_loose_ends(); // what the last session on this branch left open
     worker::maybe_kick_promote(&dir); // merged branches → canon, in the background
     let scopes = active_scopes();
-    let RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped } =
+    let RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine } =
         match recall_core(&dir, scopes.clone(), &query, limit, None) {
             Ok(r) => r,
             Err(RecallMiss::NoStore) => {
@@ -475,15 +489,22 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
         };
     ev.set("mode", if lexical { "lexical" } else { "semantic" });
     ev.set("dropped", dropped);
+    note_floor(&mut ev, floor, floored, best_below, &elsewhere);
+    note_keyword(&mut ev, keyword, &lifted);
     let adj = sg.adjacency(&defeated);
     let conf = StructuralConfidence::build(&sg, &defeated);
-    if let Some(Some(top)) = hits.first().map(|h| h.3) {
-        ev.set("top", (top * 1000.0).round() / 1000.0);
+    if let Some(top) = top_cosine {
+        ev.set("top", (top as f64 * 1000.0).round() / 1000.0);
     }
-    println!(
-        "Recalled {} current belief(s) [{mode}; {dropped} superseded/refuted dropped]:\n",
-        hits.len()
-    );
+    if hits.is_empty() {
+        let near = best_below.map(|b| format!(" (the nearest scored {b:.2}, under the {floor:.2} floor)")).unwrap_or_default();
+        println!("Nothing on file here for \"{query}\"{near}. If you work it out, keep it:  mem remember \"<claim>\"");
+    } else {
+        println!(
+            "Recalled {} current belief(s) [{mode}; {dropped} superseded/refuted dropped]:\n",
+            hits.len()
+        );
+    }
     // Affordances: annotate each hit with its current edge-counts so the robot KNOWS what's
     // expandable (and can probe with `mem expand`) — we don't walk the graph for it here.
     let slug_of = |id: &str| sg.by_id(id).map(|b| b.slug.clone());
@@ -550,6 +571,13 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
             None => println!("• [{slug}] {claim}{aspects}{whence}{tag}{dup}{warn}{held}"),
         }
     }
+    if !elsewhere.is_empty() {
+        println!("\nFrom scopes not active here (closer than anything in scope):");
+        for (id, slug, claim, score) in &elsewhere {
+            let home = g.by_id(id).map(|b| belief_scope(b).into_owned()).unwrap_or_default();
+            println!("• ({:.2}) [{slug}] {claim}  ⌖ {home}", score.unwrap_or(0.0));
+        }
+    }
     if any_expandable {
         println!("\ndrill into linked context: mem expand <slug>");
     }
@@ -600,12 +628,30 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     if n_review > 0 {
         println!("\n⚑ {n_review} edge(s) may be justifications (depends_on) — run `mem review` to adjudicate.");
     }
-    let ids: Vec<String> = hits.iter().map(|h| h.0.clone()).collect();
+    // Printed order: in-scope hits, then the ones from elsewhere. Ratings label by that rank.
+    let ids: Vec<String> = hits.iter().chain(elsewhere.iter()).map(|h| h.0.clone()).collect();
     let rate_line = analytics::note_recall(&mut ev, &query, &ids);
     serve::remember_recent(&dir, &ev.get_str("recall").unwrap_or_default(), &query, &ids, "cli");
     if let Some(line) = rate_line {
         println!("{line}");
     }
+}
+
+/// Log what the floor and the elsewhere pass did (ids and numbers only).
+pub(crate) fn note_floor(ev: &mut analytics::Event, floor: f32, floored: usize, best_below: Option<f32>, elsewhere: &[Hit]) {
+    let r3 = |x: f32| (x as f64 * 1000.0).round() / 1000.0;
+    ev.set("floor", r3(floor));
+    ev.set("floored", floored);
+    if let Some(b) = best_below {
+        ev.set("below", r3(b));
+    }
+    ev.set("elsewhere", elsewhere.iter().map(|h| h.0.clone()).collect::<Vec<_>>());
+}
+
+/// The keyword share a recall ran with, and the shown hits it brought in.
+pub(crate) fn note_keyword(ev: &mut analytics::Event, keyword: f32, lifted: &[String]) {
+    ev.set("keyword", (keyword as f64 * 1000.0).round() / 1000.0);
+    ev.set("lifted", lifted.to_vec());
 }
 
 /// What a recall found, before it's printed (CLI) or serialized (viewer).
@@ -621,6 +667,20 @@ pub(crate) struct RecallOut {
     pub mode: String,
     pub lexical: bool,
     pub dropped: usize,
+    /// Hits from scopes not active here that clear the floor and beat the best in-scope hit.
+    pub elsewhere: Vec<Hit>,
+    /// The keyword share in force (0 = off or lexical) and the shown hits that embeddings alone
+    /// would have left out of the list.
+    pub keyword: f32,
+    pub lifted: Vec<String>,
+    /// The first hit's plain cosine (logged as `top`; the hit's own score now carries the keyword
+    /// share too). None when lexical or the list is empty.
+    pub top_cosine: Option<f32>,
+    /// The floor in force (0 = off); when the whole list fell under it, how many hits that was
+    /// and the best raw score among them.
+    pub floor: f32,
+    pub floored: usize,
+    pub best_below: Option<f32>,
 }
 
 pub(crate) enum RecallMiss {
@@ -644,14 +704,26 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
     let current = sg.current_content(&defeated);
 
     let dropped = sg.content().filter(|b| defeated.contains(&b.id)).count();
-    let (mut hits, mode) = match rank(&dir.to_path_buf(), &current, query) {
-        Ok(r) => (r, format!("semantic; scopes: {}", scopes.join("+"))),
-        Err(reason) => (lexical(&current, query), format!("lexical fallback ({reason})")),
+    let settings = load_settings().recall;
+    let keyword = settings.keyword.max(0.0);
+    // `raw` is each belief's plain cosine: the floor judges it, before the keyword share and the
+    // confidence and branch weights below.
+    let (mut hits, raw, mode) = match rank(&dir.to_path_buf(), &current, query, keyword) {
+        Ok((r, raw)) => (r, raw, format!("semantic; scopes: {}", scopes.join("+"))),
+        Err(reason) => (lexical(&current, query), HashMap::new(), format!("lexical fallback ({reason})")),
     };
     let lexical = mode.starts_with("lexical");
     if hits.is_empty() {
         return Err(RecallMiss::NoHits { dropped, lexical });
     }
+    // Which beliefs embeddings alone would have shown: a shown hit outside this set got in on
+    // its keywords (logged as `lifted`).
+    let by_cosine: std::collections::HashSet<String> = {
+        let mut c: Vec<(&String, &f32)> = raw.iter().collect();
+        c.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap_or(std::cmp::Ordering::Equal));
+        c.into_iter().take(limit).map(|(id, _)| id.clone()).collect()
+    };
+    let floor = if lexical { 0.0 } else { settings.floor.max(0.0) };
     // CONFIDENCE BOOST (surfacing-stage, V1): gently re-rank current hits by their STRUCTURAL
     // confidence weight — directness × source_weight × corroboration × recency — not corroboration
     // alone. V1 measured recency + directness as load-bearing (the supports-only boost missed them).
@@ -700,8 +772,67 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
         hits = folded;
     }
 
+    // FLOOR (surfacing-stage), judged on the recall as a whole: when even the nearest belief is
+    // under it, there is nothing on file, and ten weak hits would only be filler. It does not cut
+    // hits one by one: on 48 rated recalls, used and irrelevant hits sit at the same similarity
+    // (a per-hit 0.62 cut dropped 30% of the useful hits along with 39% of the filler), while a
+    // top under 0.62 was a miss 4 times in 5.
     hits.truncate(limit);
-    Ok(RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped })
+    let top = hits.iter().filter_map(|h| raw.get(&h.0).copied()).fold(None, |m: Option<f32>, s| Some(m.map_or(s, |m| m.max(s))));
+    let (floored, best_below) = match top {
+        Some(t) if t < floor => (std::mem::take(&mut hits).len(), Some(t)),
+        _ => (0, None),
+    };
+
+    let elsewhere = if lexical || settings.elsewhere == 0 {
+        Vec::new()
+    } else {
+        elsewhere_hits(dir, &g, &sg, &hits, &raw, query, floor, settings.elsewhere, keyword, clearance)
+    };
+    let lifted = if lexical || keyword == 0.0 { Vec::new() } else { hits.iter().filter(|h| !by_cosine.contains(&h.0)).map(|h| h.0.clone()).collect() };
+    let keyword = if lexical { 0.0 } else { keyword };
+    let top_cosine = hits.first().and_then(|h| raw.get(&h.0).copied());
+    Ok(RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine })
+}
+
+/// Beliefs outside the active scopes that answer this query better than anything in them:
+/// another repo's canon, a branch filed under an old worktree id, any repo at all when the shell
+/// is outside one. Each must clear the floor and beat the best in-scope hit, and say something
+/// the list doesn't already (same claim text = same belief, promoted or copied).
+#[allow(clippy::too_many_arguments)]
+fn elsewhere_hits(
+    dir: &std::path::Path,
+    g: &Graph,
+    sg: &Graph,
+    hits: &[Hit],
+    raw: &HashMap<String, f32>,
+    query: &str,
+    floor: f32,
+    max: usize,
+    keyword: f32,
+    clearance: Option<u8>,
+) -> Vec<Hit> {
+    let all = audience_filter(Graph::from_beliefs(g.iter().cloned().collect()), clearance);
+    let defeated = all.defeated();
+    // A belief its author said only holds on its own branch stays there.
+    let outside: Vec<&Belief> = all
+        .current_content(&defeated)
+        .into_iter()
+        .filter(|b| sg.by_id(&b.id).is_none() && b.aspects.generality.as_deref() != Some("branch"))
+        .collect();
+    if outside.is_empty() {
+        return Vec::new();
+    }
+    let Ok((ranked, away_raw)) = rank(&dir.to_path_buf(), &outside, query, keyword) else { return Vec::new() };
+    let bar = hits.iter().filter_map(|h| raw.get(&h.0).copied()).fold(floor, f32::max);
+    let mut seen: std::collections::HashSet<String> = hits.iter().map(|h| h.2.clone()).collect();
+    // The bar is on plain cosine, the same measure as the floor; keywords only order what clears it.
+    ranked
+        .into_iter()
+        .filter(|h| away_raw.get(&h.0).is_some_and(|&s| s >= floor && s > bar))
+        .filter(|h| seen.insert(h.2.clone()))
+        .take(max)
+        .collect()
 }
 
 /// `mem expand <slug|id>` — one hop. Shows a belief and its CURRENT linked neighbors, grouped by
@@ -907,8 +1038,8 @@ pub(crate) fn ask_core(dir: &std::path::Path, scopes: &[String], question: &str,
     if current.is_empty() {
         return Err(AskMiss::NoScope);
     }
-    let (mut hits, lexical) = match rank(&dir.to_path_buf(), &current, question) {
-        Ok(r) => (r, false),
+    let (mut hits, lexical) = match rank(&dir.to_path_buf(), &current, question, load_settings().recall.keyword.max(0.0)) {
+        Ok((r, _)) => (r, false),
         Err(_) => (lexical(&current, question), true),
     };
     hits.truncate(limit);
@@ -2182,7 +2313,7 @@ fn cmd_debt(query: String) {
     }
     // optional semantic filter (graceful: if embeddings are missing, show everything)
     if !query.trim().is_empty() {
-        if let Ok(hits) = rank(&dir, &debts, query.trim()) {
+        if let Ok((hits, _)) = rank(&dir, &debts, query.trim(), load_settings().recall.keyword.max(0.0)) {
             let order: Vec<String> = hits.into_iter().map(|(id, _, _, _)| id).collect();
             debts.retain(|b| order.contains(&b.id));
             debts.sort_by_key(|b| order.iter().position(|id| id == &b.id).unwrap_or(usize::MAX));
@@ -2507,8 +2638,27 @@ fn load_bridge_insights(dir: &PathBuf) -> HashMap<String, (String, f32)> {
 
 type Hit = (String, String, String, Option<f32>); // (id, slug, claim, score)
 
-/// Semantic rank via embeddings; Err → caller falls back to lexical.
-fn rank(dir: &PathBuf, current: &[&Belief], query: &str) -> Result<Vec<Hit>, String> {
+/// Hybrid rank: embedding similarity plus a share of keyword (BM25) match, best first. Also returns
+/// each belief's raw cosine, which the floor and the elsewhere bar judge by. Err → caller falls
+/// back to lexical.
+fn rank(dir: &PathBuf, current: &[&Belief], query: &str, keyword: f32) -> Result<(Vec<Hit>, HashMap<String, f32>), String> {
+    let mut hits = rank_semantic(dir, current, query)?;
+    let raw: HashMap<String, f32> = hits.iter().filter_map(|h| h.3.map(|s| (h.0.clone(), s))).collect();
+    if keyword > 0.0 {
+        let claims: Vec<&str> = hits.iter().map(|h| h.2.as_str()).collect();
+        let kw = keyword::scaled(&claims, query);
+        for (h, k) in hits.iter_mut().zip(kw) {
+            if let Some(s) = h.3.as_mut() {
+                *s += keyword * k;
+            }
+        }
+        hits.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    Ok((hits, raw))
+}
+
+/// Semantic rank via embeddings alone (raw cosine scores).
+fn rank_semantic(dir: &PathBuf, current: &[&Belief], query: &str) -> Result<Vec<Hit>, String> {
     let oll = memory_embed::Ollama::from_env();
     let mut cache = memory_embed::load_cache(dir, &oll.model);
     let need: Vec<&Belief> = current.iter().copied().filter(|b| !cache.contains_key(&b.id)).collect();
@@ -2535,15 +2685,19 @@ fn rank(dir: &PathBuf, current: &[&Belief], query: &str) -> Result<Vec<Hit>, Str
     Ok(scored)
 }
 
+/// No embeddings: rank by keyword match alone (the same BM25 the hybrid uses), dropping beliefs
+/// that share no term with the query. Scores stay `None`: they are not similarities.
 fn lexical(current: &[&Belief], query: &str) -> Vec<Hit> {
-    let ql = query.to_lowercase();
-    let mut hits: Vec<Hit> = current
+    let texts: Vec<String> = current.iter().map(|b| format!("{} {}", b.slug, b.claim)).collect();
+    let scores = keyword::Bm25::new(texts.iter().map(String::as_str)).scores(query);
+    let mut ranked: Vec<(f32, Hit)> = current
         .iter()
-        .filter(|b| b.slug.to_lowercase().contains(&ql) || b.claim.to_lowercase().contains(&ql))
-        .map(|b| (b.id.clone(), b.slug.clone(), b.claim.clone(), None))
+        .zip(scores)
+        .filter(|(_, s)| *s > 0.0)
+        .map(|(b, s)| (s, (b.id.clone(), b.slug.clone(), b.claim.clone(), None)))
         .collect();
-    hits.sort_by(|a, b| b.1.cmp(&a.1));
-    hits
+    ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1 .1.cmp(&b.1 .1)));
+    ranked.into_iter().map(|(_, h)| h).collect()
 }
 
 // --- scope (git-derived) ---------------------------------------------------------------
