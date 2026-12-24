@@ -98,3 +98,39 @@ fn the_floor_leaves_out_filler_says_nothing_on_file_and_reaches_other_scopes() {
     assert!(stats.contains("nothing on file 50%"), "two of three recalls ran with the floor; one came back empty:\n{stats}");
     assert!(stats.contains("from elsewhere: 1 recall(s), 1 hit(s), 1 of 1 rated used/relevant"), "{stats}");
 }
+
+#[test]
+fn exact_names_in_the_query_lift_the_belief_that_has_them() {
+    let mut sb = Sandbox::new("recall-keywords");
+    let a = sb.repo("alpha");
+    sb.env.push(("OLLAMA_URL".into(), fake_ollama()));
+    sb.env.push(("MEM_SESSION".into(), "kw-1".into()));
+    sb.env.push(("MEM_ANALYTICS_EVERY".into(), "0".into()));
+    sb.plant("b_topic", "repo:alpha", "alpha release process overview", "");
+    sb.plant("b_named", "repo:alpha", "SOF-2367 auto_block needs the blocker flag on before deploy", "");
+    sb.plant("b_other", "repo:alpha", "alpha lint rules live in lint.toml", "");
+    // Embeddings alone put the topic note first and the ticket's own note second.
+    let vectors = json!({ "b_topic": [0.9, 0.436, 0.0], "b_named": [0.8, 0.6, 0.0], "b_other": [0.5, 0.866, 0.0] });
+    std::fs::write(sb.store().join(".embeddings.json"), json!({ "model": "nomic-embed-text", "vectors": vectors }).to_string()).unwrap();
+
+    let out = sb.mem(&a, &["recall", "deploy", "SOF-2367", "auto-block", "--limit", "1"]);
+    assert!(out.contains("[b_named]") && !out.contains("[b_topic]"), "the ticket id and identifier win over a closer topic: {out}");
+
+    sb.env.push(("MEM_RECALL_KEYWORD".into(), "0".into()));
+    let off = sb.mem(&a, &["recall", "deploy", "SOF-2367", "auto-block", "--limit", "1"]);
+    assert!(off.contains("[b_topic]"), "embeddings only: {off}");
+    sb.env.pop();
+
+    let log = std::fs::read_to_string(sb.store().join(".events.jsonl")).unwrap();
+    let ev: Vec<Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).filter(|e: &Value| e["cmd"] == "recall").collect();
+    assert_eq!(ev[0]["keyword"], json!(0.15));
+    assert_eq!(ev[0]["lifted"], json!(["b_named"]));
+    assert_eq!(ev[0]["top"], json!(0.8), "top stays the plain cosine");
+    assert_eq!(ev[1]["keyword"], json!(0.0));
+    assert_eq!(ev[1]["lifted"], json!([]));
+
+    let id = ev[0]["recall"].as_str().unwrap().to_string();
+    sb.mem(&a, &["rate", &id, "1:used", "--verdict", "answered"]);
+    let stats = sb.mem(&a, &["stats"]);
+    assert!(stats.contains("keywords  lifted hits into 100% of recalls (1 hit(s)) · precision of lifted 1.00 (1 of 1)"), "{stats}");
+}
