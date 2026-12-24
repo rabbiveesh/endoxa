@@ -493,6 +493,7 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
     if let Some(r) = &repo {
         events.retain(|e| e["repo"] == r.as_str());
     }
+    let ghosts = drop_judge_ghosts(&mut events);
     if events.is_empty() {
         println!("No events logged yet{}. They collect in {} as you use mem.", if since.is_some() || repo.is_some() { " for that filter" } else { "" }, log_path(&dir).display());
         return;
@@ -691,7 +692,33 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
         }
         println!("  other     ask {} · forget {}\n", g.asks, g.forgets);
     }
+    if ghosts > 0 {
+        println!("left out {ghosts} start-only session(s) outside any repo: endoxa's own `claude -p` model calls, logged before hooks learned to skip them");
+    }
     println!("log: {}  (local only)", log_path(&dir).display());
+}
+
+/// Before `MEM_CHILD`, every `claude -p` endoxa ran as a model call (prejudge, judge) fired the
+/// plugin's SessionStart hook from its temp cwd, so the log holds one ghost session per call: a
+/// lone SessionStart, no repo, nothing else. They are not sessions anyone worked in, and they
+/// made up half of each A/B arm. Drop them (a real session opened outside a repo and closed
+/// before its first turn carries no signal either) and return how many went.
+fn drop_judge_ghosts(events: &mut Vec<Value>) -> usize {
+    let mut only_start: HashMap<&str, bool> = HashMap::new();
+    for e in events.iter() {
+        let sess = e["session"].as_str().unwrap_or("");
+        if sess.is_empty() {
+            continue;
+        }
+        let ghost_line = e["cmd"] == "hook" && e["event"] == "SessionStart" && e["repo"].as_str().unwrap_or("").is_empty();
+        let v = only_start.entry(sess).or_insert(true);
+        *v &= ghost_line;
+    }
+    let ghosts: HashSet<String> = only_start.into_iter().filter(|(_, g)| *g).map(|(s, _)| s.to_string()).collect();
+    if !ghosts.is_empty() {
+        events.retain(|e| !ghosts.contains(e["session"].as_str().unwrap_or("")));
+    }
+    ghosts.len()
 }
 
 #[cfg(test)]

@@ -66,3 +66,34 @@ fn session_start_exports_the_session_and_hooks_log_their_arm() {
     let stats = sb.mem(&a, &["stats", "--by", "arm"]);
     assert!(stats.contains("1 session start(s) · 0 turn end(s) · fired: plan 1"), "{stats}");
 }
+
+#[test]
+fn hooks_stay_out_of_endoxas_own_model_calls_and_stats_drop_old_ghosts() {
+    let mut sb = Sandbox::new("hooks-child");
+    let a = sb.repo("alpha");
+    let tmp = sb.root.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    // the sandbox sits inside this repo's target/: keep `tmp` out of any repo, like a real temp dir
+    sb.env.push(("GIT_CEILING_DIRECTORIES".into(), sb.root.to_string_lossy().into_owned()));
+    sb.env.push(("MEM_ANALYTICS_EXPERIMENT".into(), "hooks".into()));
+
+    // A real session in a repo, and an old-style ghost: a lone SessionStart from a temp cwd.
+    sb.hook(&a, json!({"session_id": "real-1", "hook_event_name": "SessionStart"}));
+    sb.hook(&tmp, json!({"session_id": "ghost-1", "hook_event_name": "SessionStart"}));
+
+    // Inside one of endoxa's own `claude -p` calls the hook does nothing at all.
+    sb.env.push(("MEM_CHILD".into(), "1".into()));
+    assert_eq!(sb.hook(&tmp, json!({"session_id": "child-1", "hook_event_name": "SessionStart"})), "");
+    assert_eq!(sb.hook(&tmp, json!({"session_id": "child-1", "hook_event_name": "Stop"})), "");
+    sb.env.pop();
+
+    let log = std::fs::read_to_string(sb.store().join(".events.jsonl")).unwrap();
+    assert!(!log.contains("child-1"), "{log}");
+    assert!(log.contains("ghost-1"), "the old ghost is still in the log: {log}");
+    assert!(!sb.state().to_string().contains("child-1"), "no session record either");
+
+    let stats = sb.mem(&a, &["stats"]);
+    assert!(stats.contains("(1 session(s)"), "{stats}");
+    assert!(stats.contains("1 session start(s)"), "{stats}");
+    assert!(stats.contains("left out 1 start-only session(s)"), "{stats}");
+}
