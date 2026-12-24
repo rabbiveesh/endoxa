@@ -137,8 +137,10 @@ better instead of guessing, so **anything a change does that could matter must b
 
 - **What's there.** Every line has `at`, `t` (epoch secs), `cmd`, `session`, `arm`, `repo`, `branch`,
   `ms`, plus per-command fields:
-  - recall: `recall` (id `rXXXXXX`), `hits` (ids in printed rank order), `mode`
-    (semantic|lexical), `top`, `dropped`, `words`, `asked`.
+  - recall: `recall` (id `rXXXXXX`), `hits` (ids in printed rank order, in-scope then elsewhere),
+    `mode` (semantic|lexical), `top`, `dropped`, `words`, `asked`, `floor` (0 = off), `floored`
+    (hits cut because even the top was under the floor), `below` (that top's score), `elsewhere`
+    (ids shown from scopes not active here).
   - expand: `id`, `neighbors`, `from` (hit|neighbor|cold), `rank`, `depth`, `recall`.
     These chain into drill-downs.
   - remember: `scope`, `kind`, `prejudge` (accepted|rejected|unavailable), `linked`, `supersedes`.
@@ -157,6 +159,8 @@ better instead of guessing, so **anything a change does that could matter must b
     120 s in the same session)
   - drill-downs: expanded-after-recall %, expands from a hit / deeper / cold, mean hit rank, max depth
   - rating: rated precision ((used+relevant)/labeled), used %, stale/wrong, verdicts
+  - floor: % of recalls that came back "nothing on file", hits left out, recalls/hits from
+    elsewhere and how those were rated
   - remember: count, prejudge rejected/unavailable %
   - ask and forget counts
 

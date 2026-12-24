@@ -69,11 +69,20 @@ struct RecallSettings {
     /// Other branches of this repo: `soft` (visible, discounted by merge status, their defeats
     /// shown as contests) or `strict` (invisible until promoted). Env: `MEM_RECALL_BRANCHES`.
     branches: String,
+    /// The score floor: when even the nearest belief's raw similarity (nomic cosine) is under it,
+    /// recall says "nothing on file" instead of padding the list with filler. 0.62 was calibrated
+    /// on 48 rated recalls: a top under it was a miss 4 times in 5. 0 turns it off.
+    /// Env: `MEM_RECALL_FLOOR`.
+    floor: f32,
+    /// At most this many hits from scopes not active here (another repo, a worktree id, or any
+    /// repo when you're outside one), shown when they clear the floor and beat the best hit in
+    /// scope. 0 turns it off. Env: `MEM_RECALL_ELSEWHERE`.
+    elsewhere: usize,
 }
 
 impl Default for RecallSettings {
     fn default() -> Self {
-        RecallSettings { bridges: true, audience: "private".into(), branches: "soft".into() }
+        RecallSettings { bridges: true, audience: "private".into(), branches: "soft".into(), floor: 0.62, elsewhere: 3 }
     }
 }
 
@@ -448,7 +457,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     hooks::end::surface_loose_ends(); // what the last session on this branch left open
     worker::maybe_kick_promote(&dir); // merged branches → canon, in the background
     let scopes = active_scopes();
-    let RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped } =
+    let RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped, elsewhere, floor, floored, best_below } =
         match recall_core(&dir, scopes.clone(), &query, limit, None) {
             Ok(r) => r,
             Err(RecallMiss::NoStore) => {
@@ -475,15 +484,21 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
         };
     ev.set("mode", if lexical { "lexical" } else { "semantic" });
     ev.set("dropped", dropped);
+    note_floor(&mut ev, floor, floored, best_below, &elsewhere);
     let adj = sg.adjacency(&defeated);
     let conf = StructuralConfidence::build(&sg, &defeated);
     if let Some(Some(top)) = hits.first().map(|h| h.3) {
         ev.set("top", (top * 1000.0).round() / 1000.0);
     }
-    println!(
-        "Recalled {} current belief(s) [{mode}; {dropped} superseded/refuted dropped]:\n",
-        hits.len()
-    );
+    if hits.is_empty() {
+        let near = best_below.map(|b| format!(" (the nearest scored {b:.2}, under the {floor:.2} floor)")).unwrap_or_default();
+        println!("Nothing on file here for \"{query}\"{near}. If you work it out, keep it:  mem remember \"<claim>\"");
+    } else {
+        println!(
+            "Recalled {} current belief(s) [{mode}; {dropped} superseded/refuted dropped]:\n",
+            hits.len()
+        );
+    }
     // Affordances: annotate each hit with its current edge-counts so the robot KNOWS what's
     // expandable (and can probe with `mem expand`) — we don't walk the graph for it here.
     let slug_of = |id: &str| sg.by_id(id).map(|b| b.slug.clone());
@@ -550,6 +565,13 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
             None => println!("• [{slug}] {claim}{aspects}{whence}{tag}{dup}{warn}{held}"),
         }
     }
+    if !elsewhere.is_empty() {
+        println!("\nFrom scopes not active here (closer than anything in scope):");
+        for (id, slug, claim, score) in &elsewhere {
+            let home = g.by_id(id).map(|b| belief_scope(b).into_owned()).unwrap_or_default();
+            println!("• ({:.2}) [{slug}] {claim}  ⌖ {home}", score.unwrap_or(0.0));
+        }
+    }
     if any_expandable {
         println!("\ndrill into linked context: mem expand <slug>");
     }
@@ -600,12 +622,24 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     if n_review > 0 {
         println!("\n⚑ {n_review} edge(s) may be justifications (depends_on) — run `mem review` to adjudicate.");
     }
-    let ids: Vec<String> = hits.iter().map(|h| h.0.clone()).collect();
+    // Printed order: in-scope hits, then the ones from elsewhere. Ratings label by that rank.
+    let ids: Vec<String> = hits.iter().chain(elsewhere.iter()).map(|h| h.0.clone()).collect();
     let rate_line = analytics::note_recall(&mut ev, &query, &ids);
     serve::remember_recent(&dir, &ev.get_str("recall").unwrap_or_default(), &query, &ids, "cli");
     if let Some(line) = rate_line {
         println!("{line}");
     }
+}
+
+/// Log what the floor and the elsewhere pass did (ids and numbers only).
+pub(crate) fn note_floor(ev: &mut analytics::Event, floor: f32, floored: usize, best_below: Option<f32>, elsewhere: &[Hit]) {
+    let r3 = |x: f32| (x as f64 * 1000.0).round() / 1000.0;
+    ev.set("floor", r3(floor));
+    ev.set("floored", floored);
+    if let Some(b) = best_below {
+        ev.set("below", r3(b));
+    }
+    ev.set("elsewhere", elsewhere.iter().map(|h| h.0.clone()).collect::<Vec<_>>());
 }
 
 /// What a recall found, before it's printed (CLI) or serialized (viewer).
@@ -621,6 +655,13 @@ pub(crate) struct RecallOut {
     pub mode: String,
     pub lexical: bool,
     pub dropped: usize,
+    /// Hits from scopes not active here that clear the floor and beat the best in-scope hit.
+    pub elsewhere: Vec<Hit>,
+    /// The floor in force (0 = off); when the whole list fell under it, how many hits that was
+    /// and the best raw score among them.
+    pub floor: f32,
+    pub floored: usize,
+    pub best_below: Option<f32>,
 }
 
 pub(crate) enum RecallMiss {
@@ -652,6 +693,10 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
     if hits.is_empty() {
         return Err(RecallMiss::NoHits { dropped, lexical });
     }
+    // The floor judges raw similarity, before the confidence and branch weights below.
+    let raw: HashMap<String, f32> = hits.iter().filter_map(|h| h.3.map(|s| (h.0.clone(), s))).collect();
+    let settings = load_settings().recall;
+    let floor = if lexical { 0.0 } else { settings.floor.max(0.0) };
     // CONFIDENCE BOOST (surfacing-stage, V1): gently re-rank current hits by their STRUCTURAL
     // confidence weight — directness × source_weight × corroboration × recency — not corroboration
     // alone. V1 measured recency + directness as load-bearing (the supports-only boost missed them).
@@ -700,8 +745,62 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
         hits = folded;
     }
 
+    // FLOOR (surfacing-stage), judged on the recall as a whole: when even the nearest belief is
+    // under it, there is nothing on file, and ten weak hits would only be filler. It does not cut
+    // hits one by one: on 48 rated recalls, used and irrelevant hits sit at the same similarity
+    // (a per-hit 0.62 cut dropped 30% of the useful hits along with 39% of the filler), while a
+    // top under 0.62 was a miss 4 times in 5.
     hits.truncate(limit);
-    Ok(RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped })
+    let top = hits.iter().filter_map(|h| raw.get(&h.0).copied()).fold(None, |m: Option<f32>, s| Some(m.map_or(s, |m| m.max(s))));
+    let (floored, best_below) = match top {
+        Some(t) if t < floor => (std::mem::take(&mut hits).len(), Some(t)),
+        _ => (0, None),
+    };
+
+    let elsewhere = if lexical || settings.elsewhere == 0 {
+        Vec::new()
+    } else {
+        elsewhere_hits(dir, &g, &sg, &hits, &raw, query, floor, settings.elsewhere, clearance)
+    };
+    Ok(RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped, elsewhere, floor, floored, best_below })
+}
+
+/// Beliefs outside the active scopes that answer this query better than anything in them:
+/// another repo's canon, a branch filed under an old worktree id, any repo at all when the shell
+/// is outside one. Each must clear the floor and beat the best in-scope hit, and say something
+/// the list doesn't already (same claim text = same belief, promoted or copied).
+#[allow(clippy::too_many_arguments)]
+fn elsewhere_hits(
+    dir: &std::path::Path,
+    g: &Graph,
+    sg: &Graph,
+    hits: &[Hit],
+    raw: &HashMap<String, f32>,
+    query: &str,
+    floor: f32,
+    max: usize,
+    clearance: Option<u8>,
+) -> Vec<Hit> {
+    let all = audience_filter(Graph::from_beliefs(g.iter().cloned().collect()), clearance);
+    let defeated = all.defeated();
+    // A belief its author said only holds on its own branch stays there.
+    let outside: Vec<&Belief> = all
+        .current_content(&defeated)
+        .into_iter()
+        .filter(|b| sg.by_id(&b.id).is_none() && b.aspects.generality.as_deref() != Some("branch"))
+        .collect();
+    if outside.is_empty() {
+        return Vec::new();
+    }
+    let Ok(ranked) = rank(&dir.to_path_buf(), &outside, query) else { return Vec::new() };
+    let bar = hits.iter().filter_map(|h| raw.get(&h.0).copied()).fold(floor, f32::max);
+    let mut seen: std::collections::HashSet<String> = hits.iter().map(|h| h.2.clone()).collect();
+    ranked
+        .into_iter()
+        .filter(|h| h.3.map(|s| s >= floor && s > bar).unwrap_or(false))
+        .filter(|h| seen.insert(h.2.clone()))
+        .take(max)
+        .collect()
 }
 
 /// `mem expand <slug|id>` — one hop. Shows a belief and its CURRENT linked neighbors, grouped by

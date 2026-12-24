@@ -218,12 +218,20 @@ fn recall(base: &str, query: &str, limit: usize) {
     }
     let v = ok_or_exit(call(base, "GET", &format!("recall?q={}&limit={limit}", enc(query)), None));
     let hits = v["hits"].as_array().cloned().unwrap_or_default();
-    if hits.is_empty() {
-        match v["dropped"].as_u64().unwrap_or(0) {
-            0 => println!("Nothing recalled for \"{query}\". Try fewer/broader words, or add it:  mem remember \"<claim>\""),
-            n => println!("Nothing CURRENT for \"{query}\" — but {n} matching belief(s) here were superseded/retracted (the answer changed over time)."),
+    let away = v["elsewhere"].as_array().cloned().unwrap_or_default();
+    if hits.is_empty() && away.is_empty() {
+        match (v["below"].as_f64(), v["dropped"].as_u64().unwrap_or(0)) {
+            (Some(b), _) => println!(
+                "Nothing on file here for \"{query}\" (the nearest scored {b:.2}, under the {:.2} floor). If you work it out, keep it:  mem remember \"<claim>\"",
+                v["floor"].as_f64().unwrap_or(0.0)
+            ),
+            (None, 0) => println!("Nothing recalled for \"{query}\". Try fewer/broader words, or add it:  mem remember \"<claim>\""),
+            (None, n) => println!("Nothing CURRENT for \"{query}\" — but {n} matching belief(s) here were superseded/retracted (the answer changed over time)."),
         }
         return;
+    }
+    if hits.is_empty() {
+        println!("Nothing on file in this scope for \"{query}\".");
     }
     if v["mode"] == "lexical" {
         eprintln!("(the server has no embeddings right now; this is a word match)");
@@ -243,6 +251,18 @@ fn recall(base: &str, query: &str, limit: usize) {
             None => println!("• [{slug}] {claim}{tags}{branch}{dups}{flag}"),
         }
     }
+    if !away.is_empty() {
+        println!("\nFrom scopes not active here (closer than anything in scope):");
+        for h in &away {
+            println!(
+                "• ({:.2}) [{}] {}  ⌖ {}",
+                h["score"].as_f64().unwrap_or(0.0),
+                h["slug"].as_str().unwrap_or("?"),
+                h["claim"].as_str().unwrap_or(""),
+                h["scope"].as_str().unwrap_or("?")
+            );
+        }
+    }
     println!("\ndrill into linked context: mem expand <slug>");
     if flagged {
         println!("⚑ = changed on another branch; it still holds here until that branch merges.");
@@ -252,7 +272,7 @@ fn recall(base: &str, query: &str, limit: usize) {
     let mut st = load_state();
     let sess = analytics::session();
     let n = st["sessions"][&sess]["recalls"].as_u64().unwrap_or(0) + 1;
-    st["sessions"][&sess] = json!({ "recalls": n, "last": id, "hits": hits.len() });
+    st["sessions"][&sess] = json!({ "recalls": n, "last": id, "hits": hits.len() + away.len() });
     save_state(&st);
     let agent = !sess.is_empty() || std::env::var("CLAUDECODE").is_ok();
     let every = analytics::rate_every() as u64;
