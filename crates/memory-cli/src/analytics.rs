@@ -451,6 +451,11 @@ struct Group {
     away_recalls: usize, // recalls that showed hits from scopes not active there
     away_shown: usize,
     away_labels: [usize; 2], // ratings of those hits: (used or relevant, all)
+    kw_on: usize,            // recalls ranked with a keyword share
+    lifted_recalls: usize,   // ... where keywords brought a hit into the list
+    lifted_shown: usize,
+    lifted_labels: [usize; 2], // ratings of those hits: (used or relevant, all)
+    cos_labels: [usize; 2],    // ratings of the other hits of keyword-ranked recalls
 }
 
 fn week_of(t: u64) -> String {
@@ -549,6 +554,16 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
         })
         .filter(|(_, ids)| !ids.is_empty())
         .collect();
+    // Which printed hits keywords lifted into the list (embeddings alone would have left them out),
+    // keyed by recall; a recall ranked with keywords maps to a (possibly empty) set.
+    let lifted_of: HashMap<String, HashSet<String>> = events
+        .iter()
+        .filter(|e| e["cmd"] == "recall" && e["keyword"].as_f64().unwrap_or(0.0) > 0.0)
+        .filter_map(|e| {
+            let ids: HashSet<String> = e["lifted"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+            Some((e["recall"].as_str()?.to_string(), ids))
+        })
+        .collect();
 
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for e in &events {
@@ -607,6 +622,14 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                     g.away_recalls += 1;
                     g.away_shown += away;
                 }
+                if e["keyword"].as_f64().unwrap_or(0.0) > 0.0 {
+                    g.kw_on += 1;
+                    let lifted = e["lifted"].as_array().map(|a| a.len()).unwrap_or(0);
+                    if lifted > 0 {
+                        g.lifted_recalls += 1;
+                        g.lifted_shown += lifted;
+                    }
+                }
             }
             "expand" => {
                 g.expands += 1;
@@ -625,15 +648,20 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
             }
             "rate" => {
                 let away = away_of.get(&recall);
+                let lifted = lifted_of.get(&recall);
                 g.rated.insert(recall.clone());
                 for l in e["labels"].as_array().into_iter().flatten() {
                     let label = l["label"].as_str().unwrap_or("");
+                    let id = l["id"].as_str().unwrap_or("");
+                    let good = (label == "used" || label == "relevant") as usize;
                     *g.labels.entry(label.to_string()).or_default() += 1;
-                    if away.is_some_and(|a| a.contains(l["id"].as_str().unwrap_or(""))) {
+                    if away.is_some_and(|a| a.contains(id)) {
                         g.away_labels[1] += 1;
-                        if label == "used" || label == "relevant" {
-                            g.away_labels[0] += 1;
-                        }
+                        g.away_labels[0] += good;
+                    } else if let Some(lifted) = lifted {
+                        let bucket = if lifted.contains(id) { &mut g.lifted_labels } else { &mut g.cos_labels };
+                        bucket[1] += 1;
+                        bucket[0] += good;
                     }
                 }
                 if let Some(v) = e["verdict"].as_str() {
@@ -715,6 +743,16 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 g.floored,
                 g.away_recalls,
                 g.away_shown
+            );
+        }
+        if g.kw_on > 0 {
+            let rated = |l: [usize; 2]| if l[1] == 0 { "–".to_string() } else { format!("{:.2} ({} of {})", l[0] as f64 / l[1] as f64, l[0], l[1]) };
+            println!(
+                "  keywords  lifted hits into {} of recalls ({} hit(s)) · precision of lifted {} · of the rest {}",
+                pct(g.lifted_recalls, g.kw_on),
+                g.lifted_shown,
+                rated(g.lifted_labels),
+                rated(g.cos_labels)
             );
         }
         println!(

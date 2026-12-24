@@ -753,10 +753,11 @@ fn api_recall(r: &Req) -> Resp {
             return Resp::json(200, json!({ "recall": id, "hits": [], "dropped": dropped, "mode": if lexical { "lexical" } else { "semantic" } }));
         }
     };
-    let RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, lexical, dropped, elsewhere, floor, floored, best_below, .. } = out;
+    let RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine, .. } = out;
     ev.set("mode", if lexical { "lexical" } else { "semantic" });
     ev.set("dropped", dropped);
     crate::note_floor(&mut ev, floor, floored, best_below, &elsewhere);
+    crate::note_keyword(&mut ev, keyword, &lifted);
     let rows: Vec<Value> = hits
         .iter()
         .enumerate()
@@ -800,8 +801,8 @@ fn api_recall(r: &Req) -> Resp {
         })
         .collect();
     let ids: Vec<String> = hits.iter().chain(elsewhere.iter()).map(|h| h.0.clone()).collect();
-    if let Some(Some(top)) = hits.first().map(|h| h.3) {
-        ev.set("top", (top * 1000.0).round() / 1000.0);
+    if let Some(top) = top_cosine {
+        ev.set("top", (top as f64 * 1000.0).round() / 1000.0);
     }
     let id = note(&mut ev, r, &q, &ids);
     Resp::json(
