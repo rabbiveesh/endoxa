@@ -102,7 +102,8 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   `nomic-embed-text` (asymmetric: docs prefixed `search_document: `, queries `search_query: `).
   **Chat providers dispatch on the model ref** (`parse_model_ref`): `claude:sonnet` /
   `claude-code[:m]` → the Claude Code CLI (`claude -p`, tools off, neutral cwd, `CLAUDE_BIN`/
-  `CLAUDE_CHAT_ARGS` env); `anthropic:sonnet|haiku|opus|<id>` → the Claude API (`ANTHROPIC_API_KEY`, for servers);
+  `CLAUDE_CHAT_ARGS` env); `anthropic:sonnet|haiku|opus|<id>` → the Claude API (for servers: `ANTHROPIC_API_KEY`, else
+  the Fly machine's identity traded for a short-lived token, `ANTHROPIC_FEDERATION_RULE_ID`);
   `ollama:<m>` or any bare ref (e.g. `qwen2.5:7b`) → ollama. Since every
   LLM call goes through `chat_json` and every caller reads its model from env, a provider switch
   is just e.g. `JUDGE_MODEL=claude:sonnet` / `ASK_MODEL=claude:opus` — no code changes. Embeddings
@@ -181,6 +182,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - mcp: any of the above from `/mcp` has `via: mcp`. A call refused before its tool ran is `mcp`
     (`tool`, `refused`: repo|no_place). `signin` has `ok` and `why` (expired|declined|google|not_allowed).
   - sleep (a hosted server stopping itself when idle): `up` (seconds it ran), `served` (requests that kept it up).
+  - claude_signin (a hosted server signing in to the Claude API as its Fly machine, at startup): `ok`.
 - **Sessions and arms.** The session id comes from `MEM_SESSION`, else `CLAUDE_SESSION_ID`, else
   `CLAUDE_CODE_SESSION_ID`. Set `[analytics] experiment = "<name>"` and each session gets the arm
   "on" or "off" from a hash of its id. `MEM_ARM` forces the arm. A feature under A/B test reads
@@ -202,6 +204,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - remember: count, prejudge rejected/unavailable %
   - mcp: calls by tool, refused calls, sign-ins
   - server: times it slept, hours awake
+  - claude: startup sign-ins as the Fly machine, failures
   - ask and forget counts
 
 Rules when you change `mem`:

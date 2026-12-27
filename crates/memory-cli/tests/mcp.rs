@@ -135,6 +135,12 @@ fn fake() -> Fake {
                     let claims = json!({ "iss": "https://accounts.google.com", "aud": "gid", "exp": 4102444800u64, "nonce": nonce, "email": email, "email_verified": "true" });
                     json!({ "id_token": format!("e30.{}.sig", b64url(claims.to_string().as_bytes())) })
                 }
+                // Each identity token is good once, and "short" ones buy a token about to run out.
+                "/v1/oauth/token" => {
+                    let jwt = serde_json::from_str::<Value>(&body).unwrap()["assertion"].as_str().unwrap().to_string();
+                    assert!(!log.lock().unwrap().iter().any(|(_, b): &(String, String)| b.contains(&jwt)), "{jwt} was sent twice");
+                    json!({ "access_token": format!("sk-ant-oat01-{jwt}"), "token_type": "Bearer", "expires_in": if jwt.contains("short") { 20 } else { 600 } })
+                }
                 _ => json!({ "stop_reason": "end_turn", "content": [{ "type": "thinking", "thinking": "" }, { "type": "text", "text":
                     r#"{"single_claim": true, "claims": [], "reason": "", "aspects": {"kind": "decision"}, "scopes": ["repo"]}"# }] }),
             }
@@ -405,6 +411,100 @@ fn the_claude_api_judges_a_write() {
     let ev = events(&sb);
     let ev = ev.iter().find(|e| e["cmd"] == "remember").unwrap();
     assert_eq!((&ev["prejudge"], &ev["kind"]), (&json!("accepted"), &json!("decision")), "{ev}");
+}
+
+/// Fly's API socket: a new identity token `eyJ<name><n>.a.b` per request. The requests it got.
+fn fly_socket(path: &std::path::Path, name: &'static str) -> Arc<Mutex<Vec<String>>> {
+    let l = std::os::unix::net::UnixListener::bind(path).unwrap();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let mut buf = [0; 4096];
+            let mut req = String::new();
+            while !req.ends_with('}') {
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0, "cut off: {req}");
+                req.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+            }
+            let mut log = log.lock().unwrap();
+            log.push(req);
+            let jwt = format!("eyJ{name}{}.a.b", log.len());
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{jwt}", jwt.len());
+        }
+    });
+    seen
+}
+
+/// Without a key, the server trades its Fly identity for a Claude token.
+#[test]
+fn a_fly_machine_signs_in_to_claude_without_a_key() {
+    // A token good for ten minutes serves the startup check and both saves; one good for 20
+    // seconds is replaced each time.
+    for (name, trades) in [("long", 1), ("short", 3)] {
+        let sb = Sandbox::new(&format!("mcp-fly-{name}"));
+        let sock = sb.root.join("fly.sock");
+        let fly = fly_socket(&sock, name);
+        let h = hosted(&sb, &[
+            ("MEM_REMEMBER_PREJUDGE", "true"),
+            ("PREJUDGE_MODEL", "anthropic:sonnet"),
+            ("ANTHROPIC_API_KEY", ""),
+            ("ANTHROPIC_FEDERATION_RULE_ID", "fdrl_1"),
+            ("ANTHROPIC_ORGANIZATION_ID", "org-1"),
+            ("ANTHROPIC_SERVICE_ACCOUNT_ID", "svac_1"),
+            ("MEM_FLY_SOCKET", sock.to_str().unwrap()),
+        ]);
+        let t = Instant::now();
+        while !events(&sb).iter().any(|e| e["cmd"] == "claude_signin" && e["ok"] == true) {
+            assert!(t.elapsed() < Duration::from_secs(10), "it never signed in: {:?}", events(&sb));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for claim in ["Dana picked Fly for the widgets.", "The gadget cache expires after an hour."] {
+            let (out, err) = tool(h.srv.1, "sekrit", "remember", json!({ "claim": claim, "repo": "dana/widgets" }));
+            assert!(!err && !out.contains("unavailable"), "{out}");
+        }
+
+        let fly = fly.lock().unwrap();
+        assert_eq!(fly.len(), trades, "{fly:?}");
+        assert!(fly[0].starts_with("POST /v1/tokens/oidc ") && fly[0].ends_with(r#"{"aud":"https://api.anthropic.com"}"#), "{}", fly[0]);
+        let seen = h.fake.seen.lock().unwrap();
+        let to = |path: &str| seen.iter().filter(|(h, _)| h.starts_with(path)).collect::<Vec<_>>();
+        let (head, body) = to("POST /v1/oauth/token")[0];
+        assert!(head.contains("oidc-federation-2026-04-01"), "{head}");
+        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), json!({
+            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": format!("eyJ{name}1.a.b"),
+            "federation_rule_id": "fdrl_1", "organization_id": "org-1", "service_account_id": "svac_1",
+        }));
+        let calls = to("POST /v1/messages");
+        assert_eq!(calls.len(), 2);
+        let head = &calls[1].0;
+        assert!(head.contains(&format!("Authorization: Bearer sk-ant-oat01-eyJ{name}{trades}.a.b")) && head.contains("anthropic-beta: oauth-2025-04-20"), "{head}");
+        assert!(!head.to_lowercase().contains("x-api-key"), "{head}");
+        let stats = sb.cmd(&sb.root).arg("stats").output().unwrap();
+        assert!(String::from_utf8_lossy(&stats.stdout).contains("claude    signed in as the Fly machine at 1 starts · 0 failed"));
+    }
+}
+
+/// With no Fly socket to ask, saves still work, unchecked, and the log says the sign-in failed.
+#[test]
+fn a_failed_claude_sign_in_does_not_stop_saves() {
+    let sb = Sandbox::new("mcp-fly-none");
+    let sock = sb.root.join("missing.sock");
+    let h = hosted(&sb, &[
+        ("MEM_REMEMBER_PREJUDGE", "true"),
+        ("PREJUDGE_MODEL", "anthropic:sonnet"),
+        ("ANTHROPIC_API_KEY", ""),
+        ("ANTHROPIC_FEDERATION_RULE_ID", "fdrl_1"),
+        ("ANTHROPIC_ORGANIZATION_ID", "org-1"),
+        ("MEM_FLY_SOCKET", sock.to_str().unwrap()),
+    ]);
+    let (out, err) = tool(h.srv.1, "sekrit", "remember", json!({ "claim": "Dana picked Fly for the widgets.", "repo": "dana/widgets" }));
+    assert!(!err && out.contains("unavailable"), "{out}");
+    let t = Instant::now();
+    while !events(&sb).iter().any(|e| e["cmd"] == "claude_signin" && e["ok"] == false) {
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", events(&sb));
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// A hosted machine stops itself when nobody asks for anything, but not in the middle of judging,

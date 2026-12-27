@@ -15,6 +15,8 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 // --- instrumentation (process-local; every LLM touch flows through this crate) ----------
 //
@@ -180,7 +182,7 @@ pub enum ChatBackend {
     /// The Claude Code CLI (`claude -p`), tools disabled, custom system prompt, JSON envelope.
     /// `None` model = the CLI's configured default.
     ClaudeCode { model: Option<String> },
-    /// The Claude API itself (`POST /v1/messages`, curl), billed to `ANTHROPIC_API_KEY`. For a
+    /// The Claude API itself (`POST /v1/messages`, curl), signed in by [`anthropic_auth`]. For a
     /// hosted store: no CLI to install or sign in, and API credits apply.
     Anthropic { model: String },
 }
@@ -296,8 +298,16 @@ fn curl_quote(s: &str) -> String {
 /// as a config on stdin, never on the command line, so keys and tokens don't show up in `ps`.
 /// Redirects are not followed. `Err` only when no HTTP answer came back.
 pub fn http_request(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>, secs: u32) -> Result<(u16, String), String> {
+    curl(None, method, url, headers, body, secs)
+}
+
+/// [`http_request`], over a unix socket when one is given.
+fn curl(socket: Option<&str>, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>, secs: u32) -> Result<(u16, String), String> {
     let mut cfg = format!("url = {}\nrequest = {}\nsilent\nshow-error\nmax-time = {secs}\n", curl_quote(url), curl_quote(method));
     cfg.push_str(&format!("write-out = {}\n", curl_quote("\n%{http_code}")));
+    if let Some(s) = socket {
+        cfg.push_str(&format!("unix-socket = {}\nnoproxy = \"*\"\n", curl_quote(s)));
+    }
     for (k, v) in headers {
         cfg.push_str(&format!("header = {}\n", curl_quote(&format!("{k}: {v}"))));
     }
@@ -322,26 +332,131 @@ pub fn http_request(method: &str, url: &str, headers: &[(&str, &str)], body: Opt
     }
 }
 
-/// Chat via the Claude API. `ANTHROPIC_API_KEY` is the key, `ANTHROPIC_BASE_URL` overrides the
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn anthropic_url(path: &str) -> String {
+    let base = env("ANTHROPIC_BASE_URL").unwrap_or_else(|| "https://api.anthropic.com".into());
+    format!("{}{path}", base.trim_end_matches('/'))
+}
+
+/// The message in a Claude API error body.
+fn anthropic_error(text: &str) -> String {
+    let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    v["error"]["message"].as_str().unwrap_or("no message").chars().take(300).collect()
+}
+
+/// The audience of the Fly token traded for a Claude one. The federation rule has to name the same.
+const IDENTITY_AUDIENCE: &str = "https://api.anthropic.com";
+
+/// An access token minted for this process, and when it runs out.
+static ACCESS: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+/// Whether Claude API calls sign in as this Fly machine rather than with a key.
+pub fn anthropic_federated() -> bool {
+    env("ANTHROPIC_API_KEY").is_none() && env("ANTHROPIC_FEDERATION_RULE_ID").is_some()
+}
+
+/// The headers that sign a Claude API call in: `ANTHROPIC_API_KEY` when set (it wins, as in
+/// Anthropic's SDKs), else a short-lived token traded for the Fly machine's own identity.
+fn anthropic_auth() -> Result<Vec<(&'static str, String)>, String> {
+    if let Some(key) = env("ANTHROPIC_API_KEY") {
+        return Ok(vec![("x-api-key", key)]);
+    }
+    if !anthropic_federated() {
+        return Err("neither ANTHROPIC_API_KEY nor ANTHROPIC_FEDERATION_RULE_ID is set".into());
+    }
+    Ok(vec![("Authorization", format!("Bearer {}", access_token()?)), ("anthropic-beta", "oauth-2025-04-20".into())])
+}
+
+/// Sign in as this Fly machine now, so a wrong setup shows at startup and not at the first save.
+pub fn anthropic_sign_in() -> Result<(), String> {
+    access_token().map(|_| ())
+}
+
+/// The current access token, traded again in its last two minutes. If that fails, the old one is
+/// used until 30 seconds before it ends. The lock is held throughout, so calls side by side share a trade.
+fn access_token() -> Result<String, String> {
+    let mut held = ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+    let left = held.as_ref().map_or(Duration::ZERO, |(_, end)| end.saturating_duration_since(Instant::now()));
+    if left <= Duration::from_secs(120) {
+        match exchange() {
+            Ok(fresh) => *held = Some(fresh),
+            Err(e) if left <= Duration::from_secs(30) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    held.as_ref().map(|(t, _)| t.clone()).ok_or_else(|| "no access token".into())
+}
+
+/// Trade a fresh Fly identity token for a Claude access token (workload identity federation, the
+/// RFC 7523 grant). A Fly token carries a `jti` and Anthropic takes each only once, so it is never
+/// kept. Ids come from the variables Anthropic's SDKs read; `MEM_FLY_SOCKET` moves the socket.
+fn exchange() -> Result<(String, Instant), String> {
+    let need = |name: &str| env(name).ok_or_else(|| format!("{name} is not set"));
+    let mut body = json!({
+        "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        "federation_rule_id": need("ANTHROPIC_FEDERATION_RULE_ID")?,
+        "organization_id": need("ANTHROPIC_ORGANIZATION_ID")?,
+    });
+    for (field, name) in [("service_account_id", "ANTHROPIC_SERVICE_ACCOUNT_ID"), ("workspace_id", "ANTHROPIC_WORKSPACE_ID")] {
+        if let Some(v) = env(name) {
+            body[field] = v.into();
+        }
+    }
+    let json_type = ("Content-Type", "application/json");
+    let socket = env("MEM_FLY_SOCKET").unwrap_or_else(|| "/.fly/api".into());
+    let ask = json!({ "aud": IDENTITY_AUDIENCE }).to_string();
+    let (status, text) = curl(Some(&socket), "POST", "http://localhost/v1/tokens/oidc", &[json_type], Some(&ask), 10)
+        .map_err(|e| format!("no Fly identity (is this a Fly machine?): {e}"))?;
+    if status != 200 {
+        return Err(format!("Fly refused an identity token: {status}"));
+    }
+    body["assertion"] = find_jwt(&text).ok_or("Fly's answer held no identity token")?.into();
+
+    let asked = Instant::now();
+    let headers = [json_type, ("anthropic-beta", "oauth-2025-04-20,oidc-federation-2026-04-01")];
+    let (status, text) = http_request("POST", &anthropic_url("/v1/oauth/token"), &headers, Some(&body.to_string()), 30)?;
+    if status != 200 {
+        return Err(format!("Claude sign-in {status}: {} (the reason is in the Claude Console, under Workload identity > History)", anthropic_error(&text)));
+    }
+    let v: Value = serde_json::from_str(&text).map_err(|_| "Claude sign-in: unreadable answer")?;
+    let (token, secs) = (v["access_token"].as_str(), v["expires_in"].as_u64());
+    let (Some(token), Some(secs)) = (token, secs) else { return Err("Claude sign-in: no token in the answer".into()) };
+    Ok((token.to_string(), asked + Duration::from_secs(secs)))
+}
+
+/// The JWT in Fly's answer. Fly documents that one comes back but not whether it is wrapped in JSON,
+/// so this takes it either way.
+fn find_jwt(text: &str) -> Option<&str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c))).find(|w| w.starts_with("eyJ") && w.matches('.').count() == 2)
+}
+
+/// Chat via the Claude API, signed in by [`anthropic_auth`]. `ANTHROPIC_BASE_URL` overrides the
 /// host, `ANTHROPIC_EFFORT` (low…max) sets the effort; unset leaves the model's default.
 fn anthropic_chat_json(model: &str, system: &str, user: &str) -> Result<Value, String> {
-    let key = std::env::var("ANTHROPIC_API_KEY").ok().filter(|k| !k.trim().is_empty()).ok_or("ANTHROPIC_API_KEY is not set")?;
-    let base = std::env::var("ANTHROPIC_BASE_URL").ok().filter(|b| !b.is_empty()).unwrap_or_else(|| "https://api.anthropic.com".into());
+    let auth = anthropic_auth()?;
     let mut body = json!({
         "model": model,
         "max_tokens": 16000, // thinking counts toward it
         "system": system,
         "messages": [{ "role": "user", "content": user }],
     });
-    if let Some(e) = std::env::var("ANTHROPIC_EFFORT").ok().filter(|e| !e.trim().is_empty()) {
-        body["output_config"] = json!({ "effort": e.trim() });
+    if let Some(e) = env("ANTHROPIC_EFFORT") {
+        body["output_config"] = json!({ "effort": e });
     }
-    let headers = [("Content-Type", "application/json"), ("x-api-key", key.trim()), ("anthropic-version", "2026-10-21")];
-    let (status, text) = http_request("POST", &format!("{}/v1/messages", base.trim_end_matches('/')), &headers, Some(&body.to_string()), 120)?;
-    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let mut headers = vec![("Content-Type", "application/json"), ("anthropic-version", "2026-10-21")];
+    headers.extend(auth.iter().map(|(k, v)| (*k, v.as_str())));
+    let (status, text) = http_request("POST", &anthropic_url("/v1/messages"), &headers, Some(&body.to_string()), 120)?;
+    if status == 401 {
+        // Revoked early, or the rule changed: the next call signs in again.
+        *ACCESS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     if status != 200 {
-        return Err(format!("Claude API {status}: {}", v["error"]["message"].as_str().unwrap_or("no message").chars().take(300).collect::<String>()));
+        return Err(format!("Claude API {status}: {}", anthropic_error(&text)));
     }
+    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     anthropic_reply(&v)
 }
 
@@ -472,6 +587,14 @@ fn load_json(path: &Path, model: &str) -> HashMap<String, Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fly_token_is_found_bare_or_in_json() {
+        for text in ["eyJh.eyJz.s-_g\n", r#""eyJh.eyJz.s-_g""#, r#"{"token":"eyJh.eyJz.s-_g"}"#] {
+            assert_eq!(find_jwt(text), Some("eyJh.eyJz.s-_g"), "{text}");
+        }
+        assert_eq!(find_jwt(r#"{"error":"no"}"#), None);
+    }
 
     #[test]
     fn model_refs_route_to_the_right_provider() {
