@@ -154,6 +154,7 @@ pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<Stri
         let s = Arc::clone(&server);
         std::thread::spawn(move || sleep_when_idle(&s, Duration::from_secs(secs)));
     }
+    crate::backlog::start(crate::store_dir());
     for stream in listener.incoming().flatten() {
         let s = Arc::clone(&server);
         s.traffic.lock().unwrap().open += 1;
@@ -203,7 +204,7 @@ fn sleep_when_idle(s: &Server, idle: Duration) {
             }
             (t.last, t.served)
         };
-        if crate::worker::running() {
+        if crate::worker::running() || crate::backlog::busy() {
             continue;
         }
         if checked != Some(last) {
@@ -318,6 +319,7 @@ fn write_resp(mut stream: TcpStream, r: Resp) -> std::io::Result<()> {
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
         422 => "Unprocessable Entity",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let mut head = format!(
@@ -767,8 +769,22 @@ fn api_beliefs(r: &Req) -> Resp {
     )
 }
 
+const NOT_READ: &str = "The memory server is busy and didn't look. This says nothing about what is on file. Try again in a minute.";
+
+/// Too many calls at once: say so while the caller is still listening, and in the log.
+fn busy(ev: Option<&mut analytics::Event>, say: &str) -> Resp {
+    match ev {
+        Some(ev) => ev.set("busy", true),
+        None => analytics::Event::start("busy").set("busy", true),
+    }
+    eprintln!("busy: turned a call away");
+    let mut r = Resp::err(503, say);
+    r.extra.push(("Retry-After".into(), "60".into()));
+    r
+}
+
 fn api_belief(r: &Req, reference: &str) -> Resp {
-    let _turn = crate::turn();
+    let Some(_turn) = crate::backlog::STORE.enter(crate::backlog::PATIENCE) else { return busy(None, NOT_READ) };
     let l = match lens(r) {
         Ok(l) => l,
         Err(e) => return e,
@@ -894,6 +910,7 @@ fn api_recall(r: &Req) -> Resp {
     let scopes = ctx.tags();
     let out = match crate::recall_core(&dir, scopes, &q, limit, clearance(r)) {
         Ok(o) => o,
+        Err(RecallMiss::Busy) => return busy(Some(&mut ev), NOT_READ),
         Err(RecallMiss::NoStore) => return Resp::err(404, "no store yet"),
         Err(RecallMiss::NoScope) => return Resp::json(200, json!({ "hits": [], "dropped": 0, "mode": "semantic", "note": "nothing in scope here" })),
         Err(RecallMiss::NoHits { dropped, lexical }) => {
@@ -1018,6 +1035,7 @@ fn api_ask(r: &Req) -> Resp {
     let scopes = ctx_of(r).tags();
     let out = match crate::ask_core(&crate::store_dir(), &scopes, &q, limit, world.as_deref(), clearance(r)) {
         Ok(o) => o,
+        Err(AskMiss::Busy) => return busy(Some(&mut ev), NOT_READ),
         Err(AskMiss::NoStore) => return Resp::err(404, "no store yet"),
         Err(AskMiss::NoScope) => return Resp::json(200, json!({ "hits": [], "note": "nothing in scope here" })),
         Err(AskMiss::NoHits) => return Resp::json(200, json!({ "hits": [], "note": format!("no memory on \"{q}\"") })),
@@ -1231,12 +1249,14 @@ fn api_remember(s: &Server, r: &Req) -> Resp {
     }
     ev.set("view", view);
     match crate::remember_core(req, &mut ev) {
-        Ok(o) => Resp::json(200, json!({ "id": o.id, "slug": o.slug, "scope": o.tags, "linked": o.linked, "prejudge": o.prejudge, "note": o.note, "aspects": aspects_json(&o.aspects) })),
+        Ok(o) => Resp::json(200, json!({ "id": o.id, "slug": o.slug, "scope": o.tags, "linked": o.linked, "again": o.again, "prejudge": o.prejudge, "note": o.note, "aspects": aspects_json(&o.aspects) })),
         Err(RememberErr::Bundle { claims, reason }) => Resp::json(422, json!({ "error": "bundle", "claims": claims, "reason": reason })),
         Err(RememberErr::Usage(e)) => {
             ev.discard();
             Resp::err(400, &e)
         }
+        Err(RememberErr::Busy) => busy(Some(&mut ev), "This memory was NOT saved: the memory server is busy. Send it again in a minute."),
+        Err(RememberErr::Underway) => busy(Some(&mut ev), "An earlier call is still saving this very memory. Send it again in a minute to hear how that went; it won't be stored twice."),
         Err(RememberErr::Io(e)) => Resp::err(500, &e),
     }
 }

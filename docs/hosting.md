@@ -197,7 +197,9 @@ Calls over MCP are ordinary `recall`, `expand`, `ask`, `remember` and `rate` eve
 in the server's own `.events.jsonl`. `session` is the client's MCP session, or a stand-in made from
 the sign-in, repo and branch when the client's protocol has none. A refused call is an `mcp` event
 (`tool`, `refused`: `repo` or `no_place`); a sign-in is a `signin` event (`ok`, `why`). `mem stats`
-sums them on its `mcp` line. The server's own sign-in to Claude at startup is a `claude_signin` event (`ok`).
+sums them on its `mcp` line. A call turned away because the server was busy has `busy: true`, and
+background embedding is an `embed` event (`embedded`, `failed`); `mem stats` sums both on its `load` line, which
+is where an overload shows first. The server's own sign-in to Claude at startup is a `claude_signin` event (`ok`).
 
 ## Protocol
 

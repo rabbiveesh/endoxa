@@ -32,9 +32,10 @@ pub struct Reader<'a> {
     scopes: &'a [String],
     query: &'a str,
     clearance: u8,
-    /// Indexed stores only: the scope filter, and the query's vector or why there is none.
+    /// Indexed stores only: the scope filter.
     scope: Scope,
-    vector: Result<Vec<f32>, String>,
+    /// The query's vector or why there is none, once asked for.
+    vector: Option<Result<Vec<f32>, String>>,
 }
 
 impl<'a> Reader<'a> {
@@ -47,8 +48,20 @@ impl<'a> Reader<'a> {
             query,
             clearance: clearance.map_or(configured, |c| c.min(configured)),
             scope: Scope::default(),
-            vector: Err("no query embedding".into()),
+            vector: None,
         }
+    }
+
+    /// Get the query's vector now. A server does this before it takes the store into memory: the
+    /// model is the slow part, and it needs no memory of ours.
+    pub fn embed_first(&mut self) {
+        if crate::backlog::on() {
+            self.vector = Some(crate::embed_query(self.query));
+        }
+    }
+
+    fn vector(&self) -> Result<Vec<f32>, String> {
+        self.vector.clone().unwrap_or_else(|| crate::embed_query(self.query))
     }
 
     /// The beliefs in scope that could answer the query.
@@ -57,10 +70,7 @@ impl<'a> Reader<'a> {
             return Ok(Read { g: self.store.load()?, ranks: None, in_scope: None });
         }
         self.scope = context::stored_scope(self.store.scopes()?, self.scopes);
-        self.vector = self.embed_missing(false).and_then(|_| {
-            let oll = memory_embed::Ollama::from_env();
-            oll.embed(&[format!("search_query: {}", self.query)])?.into_iter().next().ok_or_else(|| "no query embedding".into())
-        });
+        self.vector = Some(self.embed_missing(false).and_then(|_| self.vector()));
         let mut k = K.max(limit * 4);
         loop {
             let n = self.gather(false, k)?;
@@ -88,7 +98,7 @@ impl<'a> Reader<'a> {
 
     fn gather(&self, outside: bool, k: usize) -> Result<memory_store::Neighborhood, String> {
         let model = memory_embed::Ollama::from_env().model;
-        let vector = self.vector.as_ref().ok().map(|v| (model.as_str(), v.as_slice()));
+        let vector = self.vector.as_ref().and_then(|v| v.as_ref().ok()).map(|v| (model.as_str(), v.as_slice()));
         self.store.gather(&Query { scope: &self.scope, outside, clearance: self.clearance, text: self.query, vector, k })
     }
 
@@ -98,6 +108,10 @@ impl<'a> Reader<'a> {
         loop {
             let need = self.store.unembedded(&self.scope, outside, &oll.model, 256)?;
             if need.is_empty() {
+                return Ok(());
+            }
+            if crate::backlog::on() {
+                crate::backlog::wake();
                 return Ok(());
             }
             let docs: Vec<String> = need.iter().map(|(_, claim)| format!("search_document: {claim}")).collect();
@@ -111,18 +125,21 @@ impl<'a> Reader<'a> {
     }
 
     /// Best first, with each belief's plain cosine. Err = no embeddings, use `lexical`.
-    pub fn rank(&self, ranks: Option<&Ranks>, current: &[&Belief], keyword: f32) -> Result<(Vec<Hit>, HashMap<String, f32>), String> {
-        let Some(r) = ranks else { return rank(&self.dir, current, self.query, keyword) };
-        if let Err(e) = &self.vector {
+    pub fn rank(&mut self, ranks: Option<&Ranks>, current: &[&Belief], keyword: f32) -> Result<(Vec<Hit>, HashMap<String, f32>), String> {
+        let Some(r) = ranks else {
+            let mut asked = self.vector.take();
+            let out = rank(&self.dir, current, self.query, keyword, || asked.get_or_insert_with(|| crate::embed_query(self.query)).clone());
+            self.vector = asked;
+            return out;
+        };
+        if let Some(Err(e)) = &self.vector {
             return Err(e.clone());
         }
-        let live: Vec<(&Belief, f32)> = current.iter().filter_map(|b| r.cosine.get(&b.id).map(|c| (*b, *c))).collect();
-        let raw = live.iter().map(|(b, c)| (b.id.clone(), *c)).collect();
-        let best = live.iter().filter_map(|(b, _)| r.bm25.get(&b.id)).copied().fold(0.0, f32::max);
-        let share = |id: &str| if best > 0.0 { keyword * r.bm25.get(id).copied().unwrap_or(0.0) / best } else { 0.0 };
-        let mut hits: Vec<Hit> = live.iter().map(|(b, c)| (b.id.clone(), b.slug.clone(), b.claim.clone(), Some(c + share(&b.id)))).collect();
-        hits.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
-        Ok((hits, raw))
+        let raw: HashMap<String, f32> = current.iter().filter_map(|b| Some((b.id.clone(), *r.cosine.get(&b.id)?))).collect();
+        let best = current.iter().filter_map(|b| r.bm25.get(&b.id)).copied().fold(0.0, f32::max);
+        let words = |i: usize| if best > 0.0 { r.bm25.get(&current[i].id).copied().unwrap_or(0.0) / best } else { 0.0 };
+        // A neighbour of the candidates that isn't one itself has neither score, and stays out.
+        Ok((crate::blend(current, &raw, words, keyword), raw))
     }
 }
 

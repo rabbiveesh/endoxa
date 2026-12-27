@@ -208,6 +208,100 @@ fn a_cloud_session_saves_and_recalls() {
     assert!(stats.contains("mcp       1 recalls · 2 expands · 0 asks · 3 memories written · 1 ratings · 2 refused"), "{stats}");
 }
 
+/// How many vectors the store holds, by the count in the sidecar's header.
+fn vectors(sb: &Sandbox) -> usize {
+    let b = std::fs::read(sb.store().join(".embeddings.bin")).unwrap_or_default();
+    let u32_at = |i: usize| b.get(i..i + 4).map_or(0, |x| u32::from_le_bytes(x.try_into().unwrap()) as usize);
+    u32_at(12 + u32_at(8))
+}
+
+/// An embedding model that takes `each` per text, one call at a time, as on a starved machine.
+fn slow_model(each: Duration) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    len = n.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            let _ = r.read_exact(&mut body);
+            let n = serde_json::from_slice::<Value>(&body).map_or(0, |v| v["input"].as_array().map_or(1, Vec::len));
+            std::thread::sleep(each * n as u32);
+            let out = json!({ "embeddings": vec![[0.6, 0.8]; n] }).to_string();
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+        }
+    });
+    url
+}
+
+/// The way it hung on 2026-12-27: the model can't keep up with the saves. Saves and recalls still
+/// answer, a memory is found by its words until it has a vector, and a restart picks up the rest.
+#[test]
+fn a_slow_model_holds_nobody_up() {
+    let sb = Sandbox::new("mcp-slow");
+    let ollama = slow_model(Duration::from_millis(400));
+    let env = [("MEM_SERVE_TOKEN", "sekrit"), ("OLLAMA_URL", ollama.as_str())];
+    let srv = start(&sb, free_port(), &env);
+    let port = srv.1;
+    let t = Instant::now();
+    let saves: Vec<_> = (0..30).map(|i| std::thread::spawn(move || tool(port, "sekrit", "remember", json!({ "claim": format!("Gadget number{i} is blue."), "repo": "dana/widgets" })))).collect();
+    for s in saves {
+        let (out, err) = s.join().unwrap();
+        assert!(!err, "{out}");
+    }
+    assert!(t.elapsed() < Duration::from_secs(5), "30 saves took {:?}, and embedding them takes 12 s", t.elapsed());
+    let t = Instant::now();
+    let (out, err) = tool(port, "sekrit", "recall", json!({ "query": "gadget number17", "repo": "dana/widgets" }));
+    assert!(!err && out.lines().next().unwrap().contains("number17"), "{out}");
+    assert!(t.elapsed() < Duration::from_secs(4), "the recall waited {:?}", t.elapsed());
+    let had = vectors(&sb);
+    assert!(had < 30, "the test is only one while some are left to embed");
+    drop(srv);
+
+    let _srv = start(&sb, free_port(), &env);
+    let t = Instant::now();
+    while vectors(&sb) < 30 {
+        assert!(t.elapsed() < Duration::from_secs(30), "stuck at {} vectors", vectors(&sb));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(events(&sb).iter().any(|e| e["cmd"] == "embed" && e["embedded"].as_u64() > Some(0)));
+}
+
+/// A caller that heard nothing back tries again: the memory is there once, whether the first try is
+/// done or still running, and saving it for another place is another memory.
+#[test]
+fn a_repeated_save_is_stored_once() {
+    let sb = Sandbox::new("mcp-again");
+    let srv = start(&sb, free_port(), &[("MEM_SERVE_TOKEN", "sekrit")]);
+    let port = srv.1;
+    let save = move |repo: &str, evidence: &str| tool(port, "sekrit", "remember", json!({ "claim": "The widget cache expires after an hour.", "evidence": evidence, "repo": repo })).0;
+    let count = || std::fs::read_dir(sb.store()).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "md")).count();
+    let tries: Vec<_> = (0..8).map(|_| std::thread::spawn(move || save("dana/widgets", "Read off the config."))).collect();
+    let said: Vec<String> = tries.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(said.iter().filter(|s| s.starts_with("Saved [")).count(), 1, "{said:?}");
+    assert_eq!(said.iter().filter(|s| s.starts_with("Already on file")).count(), 7, "{said:?}");
+    assert_eq!(count(), 1);
+    let elsewhere = save("dana/gadgets", "Read off the config.");
+    assert!(elsewhere.starts_with("Saved ["), "{elsewhere}");
+    assert!(save("dana/widgets", "Measured it.").starts_with("Saved ["), "new evidence is new");
+    assert_eq!(count(), 3);
+
+    // Once it has been replaced, saying it again is news.
+    let (out, _) = tool(port, "sekrit", "remember", json!({ "claim": "The widget cache expires after a day.", "repo": "dana/gadgets", "supersedes": elsewhere.split(['[', ']']).nth(1).unwrap() }));
+    assert!(out.starts_with("Saved [") && !out.contains("no memory"), "{out}");
+    assert!(save("dana/gadgets", "Read off the config.").starts_with("Saved ["));
+    assert_eq!(events(&sb).iter().filter(|e| e["again"] == true).count(), 7);
+}
+
 /// Threads that all save at once: every memory lands, and so does every vector.
 #[test]
 fn many_saves_at_once_lose_nothing() {
@@ -221,8 +315,11 @@ fn many_saves_at_once_lose_nothing() {
         let (out, err) = s.join().unwrap();
         assert!(!err, "{out}");
     }
-    let cache: Value = serde_json::from_str(&std::fs::read_to_string(sb.store().join(".embeddings.json")).unwrap()).unwrap();
-    assert_eq!(cache["vectors"].as_object().unwrap().len(), 24);
+    let t = Instant::now();
+    while vectors(&sb) < 24 {
+        assert!(t.elapsed() < Duration::from_secs(20), "{} vectors", vectors(&sb));
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert!(events(&sb).iter().filter(|e| e["cmd"] == "remember").all(|e| e["waited"].is_u64()));
 }
 

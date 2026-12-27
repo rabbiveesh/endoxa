@@ -184,3 +184,27 @@ fn a_rejected_bundle_is_still_logged_and_analytics_can_be_off() {
     let out = sb.mem(&[], &["stats", "--by", "arm"]);
     assert!(out.contains("arm=(none)") && out.contains("remember  1"), "{out}");
 }
+
+#[test]
+fn an_overloaded_server_shows_in_its_stats() {
+    let sb = Sandbox::new();
+    sb.mem(&[], &["remember", "the cache is keyed by tenant"]);
+    let log = sb.root.join("store/.events.jsonl");
+    let mut lines = std::fs::read_to_string(&log).unwrap();
+    let t = sb.events()[0]["t"].as_u64().unwrap();
+    for e in [
+        r#""cmd":"recall","busy":true,"ms":2000"#,
+        r#""cmd":"remember","busy":true,"ms":2000"#,
+        r#""cmd":"remember","again":true,"ms":30"#,
+        r#""cmd":"embed","embedded":3,"ms":4000"#,
+        r#""cmd":"embed","failed":true,"ms":0"#,
+    ] {
+        lines += &format!("{{\"at\":\"2026-12-27T00:00:00.000Z\",\"t\":{t},{e}}}\n");
+    }
+    std::fs::write(&log, lines).unwrap();
+    let out = sb.mem(&[], &["stats", "--by", "arm"]);
+    assert!(out.contains("2 call(s) turned away busy · 1 repeated save(s)"), "{out}");
+    assert!(out.contains("3 memories embedded afterwards in 4s · model failed 1 times"), "{out}");
+    // A call that was turned away recalled and saved nothing.
+    assert!(out.contains("remember  1") && !out.contains("recall    1"), "{out}");
+}
