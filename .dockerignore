@@ -1,0 +1,9 @@
+# Only what the hosted image is built from; corpora and local stores never enter the context.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!deploy/start.sh
+crates/endoxa-ui/ui/node_modules
+crates/endoxa-ui/ui/dist
+**/.embeddings.*

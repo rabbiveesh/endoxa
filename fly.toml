@@ -1,0 +1,38 @@
+# The hosted store on Fly. Change `app` and MEM_PUBLIC_URL together (the name is global on Fly).
+# Setup, secrets included: docs/hosting.md.
+app = "endoxa-memory"
+# Claude's connector traffic comes from Anthropic's network in the US, not from your laptop.
+primary_region = "iad"
+
+[env]
+  MEM_PUBLIC_URL = "https://endoxa-memory.fly.dev"
+  # Every model call goes to the Claude API. Swap sonnet for haiku to spend about a twentieth.
+  PREJUDGE_MODEL = "anthropic:sonnet"
+  JUDGE_MODEL = "anthropic:sonnet"
+  SWEEP_MODEL = "anthropic:sonnet"
+  ASK_MODEL = "anthropic:sonnet"
+
+# One machine, always on: the store is files on one volume, and a stopped machine would make the
+# next recall wait for the model.
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/healthz"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "20s"
+
+[[mounts]]
+  source = "memory"
+  destination = "/data"
+  initial_size = "1gb"
+  snapshot_retention = 30
+
+[[vm]]
+  size = "shared-cpu-2x"
+  memory = "1gb"

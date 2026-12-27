@@ -420,7 +420,7 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
         .iter()
         .map(|r| Hint { kind: EdgeKind::Supersedes, target_ref: r.clone() })
         .collect();
-    let mut linked = consolidate(&dir, &id, &scope, &hints);
+    let mut linked = consolidate(&dir, &id, &scope, ctx.tags(), &hints);
     if let Some((kind, object)) = link {
         ev.set("edge", kind.as_str().to_string());
         let p = LinkProposal {
@@ -1514,13 +1514,13 @@ fn contest_str(anchor: &str, edges: &[Relation], slug_of: &dyn Fn(&str) -> Optio
 
 // --- consolidation (on write) ----------------------------------------------------------
 
-fn consolidate(dir: &PathBuf, new_id: &str, scope: &str, hints: &[Hint]) -> usize {
+fn consolidate(dir: &PathBuf, new_id: &str, scope: &str, mut scopes: Vec<String>, hints: &[Hint]) -> usize {
     let g = match Graph::load_dir(dir) {
         Ok(g) => g,
         Err(_) => return 0,
     };
-    // The new belief may be filed under a tag that isn't active here (`--scope toolchain:zig`).
-    let mut scopes = active_scopes();
+    // `scopes` is where the writer is, which for a hosted store isn't where this process runs.
+    // The new belief may be filed under a tag that isn't active there (`--scope toolchain:zig`).
     scopes.push(scope.to_string());
     let sg = scoped_graph(&g, &scopes);
     let Some(new) = sg.by_id(new_id) else {
@@ -1692,7 +1692,7 @@ fn consolidate_pass(dir: &PathBuf, scopes: &[String], limit: usize) -> Result<(u
 /// Judge model: `SWEEP_MODEL` > `JUDGE_MODEL` > `claude:sonnet` (V8: qwen-class judges are why
 /// V7's from-scratch linker failed; sweeping wants the strongest judge available).
 fn cmd_sweep(limit: usize, threshold: f32, dry: bool) {
-    if let Err(e) = sweep_pass(&store_dir(), limit, threshold, dry, true) {
+    if let Err(e) = sweep_pass(&store_dir(), &active_scopes(), limit, threshold, dry, true) {
         println!("{e}"); // benign infos (empty store, tiny scope) — stdout, like every sibling command
     }
 }
@@ -1718,10 +1718,9 @@ pub struct SweepPassResult {
 /// for a deliberate `mem sweep` — the dry-run preview/veto window belongs to the human, so the
 /// background worker must never flush it (review finding: the daily piggyback would otherwise
 /// commit an unreviewed preview, unbounded by its own limit).
-pub fn sweep_pass(dir: &PathBuf, limit: usize, threshold: f32, dry: bool, replay_ledger: bool) -> Result<SweepPassResult, String> {
-    let scopes = active_scopes();
+pub fn sweep_pass(dir: &PathBuf, scopes: &[String], limit: usize, threshold: f32, dry: bool, replay_ledger: bool) -> Result<SweepPassResult, String> {
     let g = Graph::load_dir(dir).map_err(|_| "No memories yet.".to_string())?;
-    let sg = strict_graph(&g, &scopes);
+    let sg = strict_graph(&g, scopes);
     let defeated = sg.defeated();
     let content: Vec<&Belief> = sg.content().collect();
     if content.len() < 2 {
