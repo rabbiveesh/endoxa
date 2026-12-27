@@ -1,0 +1,71 @@
+{
+  "corpus": "composr",
+  "gemma": [
+    "iqhbjuivlagyimiqiii7k2hxjajujkip",
+    "j4h1hbigiclfi1idjcijj0jfhwiai7jd",
+    "jnp8grlfjniyixjijvjok0ixiohkj6ig",
+    "jiiriwk6i6hjhdigi8i0iyj3jaj2i8hr",
+    "iginhgjgicidi3ipkek8j1iei2hpiemb",
+    "hmhkfyiqijh8hmihlhk0ihgthhhvi7k8",
+    "hqi6j8jfizh5i9i9jdhajdi4icj4mcht",
+    "hwhahth6hpfxg8gdgxgci1jwhyhxi4gv",
+    "migqg3ifhzgfhngrhjiai5h6i4h3h7if",
+    "gcgcm1gxieg8gyh4hfgrifgugxkqikgc",
+    "hkgph9h8hcfwh7gygpheh7i1gejnhxhh",
+    "h7g4gqgtgif8g3fhgth5gwgkhch8gkgl",
+    "joheh7i9hkhkhyhyhuikijhkhtj6ilis",
+    "i2hbgqhphgi9huh6hngshlhegsh4hqgn"
+  ],
+  "qwen": [
+    "9r7pal95dg5e8w6t8u7ybq7b9xaqad9a",
+    "9b637w6p71es6l8s7s827ta8897h6j8j",
+    "ehohabisdod5ecf2d3eheed7cj8ofjbx",
+    "7i77778z5f5u4e5c6g5e658f8o785m4d",
+    "aaae7c907p9f9b9tenff8z9x82878uge",
+    "a18p5u7s7c6i7s87i7d98z87948d8xdn",
+    "5x7ma27q7h6p6f718r6t8u7e7d8uck6h",
+    "5f5c5f4u4c3k2r4k523q5h9p51715i3v",
+    "iq895t827k7q7f6e8i977w83947y8lbn",
+    "6973dz7s856w647q7x978t6d86dg8e7q",
+    "6s6s687b566a55595n6w4z6t4k9p5l4s",
+    "6y82547n4e3p525g626n6q7i825p6l4r",
+    "9y855s7l678g6p9c7g768c7o7l847p81",
+    "8l766x6g63855p677m7f637f7g4i6s56"
+  ],
+  "ms": {
+    "gemmaDocs": 1479,
+    "qwenDocs": 1359,
+    "gemma": [
+      988,
+      2622,
+      2305,
+      810,
+      735,
+      2012,
+      3292,
+      1937,
+      1458,
+      1352,
+      1667,
+      2174,
+      2324,
+      2651
+    ],
+    "qwen": [
+      464,
+      339,
+      348,
+      398,
+      426,
+      242,
+      436,
+      322,
+      242,
+      403,
+      455,
+      200,
+      249,
+      420
+    ]
+  }
+}

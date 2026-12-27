@@ -1,0 +1,55 @@
+{
+  "corpus": "zed-perl",
+  "gemma": [
+    "jahvifi2hbgdhxhihihsigh8h4hnhvhnjghbhdhn",
+    "hdi0i4isfvfuh2gwltichthogkiwi1i7ijjqh1hf",
+    "hchshohthih3i5gogth7hqkkgyi9iwiqhwgbi1ik",
+    "g5hsgyi5h3grhghchchwhkgpl9gzgdg7i0glihhc",
+    "h2h4i5jnhkgwhbh0k1nohqh9i0kghejvikg2i0j9",
+    "ioiqhtizkcioj1iri9hwi4jxhkh8hkj5iwiaigjw",
+    "fmh6fzi9h4jli6h5hhgbi8guhcgvgpgmh4iekuhh",
+    "ighmhpiuh0gshzhpirj1i0i2gxhahkhzhti1hoi0",
+    "ibhwhlixhrieiviwici6ilhqijh8i5h4i2icj0ic",
+    "hvgkgphrhshui5h6hghfhkiahyg4gph3hji5hmgq"
+  ],
+  "qwen": [
+    "9q4x5x4m445y4a3x4o6a7c3s3r555j6k7o4r4t4s",
+    "7t56807v7tac8g6qjta98c4y74al8p988lh79v8b",
+    "5f6g6r5g5gb95336574q8pbv5e6a8r8c7k4l567z",
+    "496i5g4w4d5v796n4f3b534ff94l4m4d4h2w6i6a",
+    "6z3x4m9h4u936r4ydkll54326bdl4od86f6x8nab",
+    "9t907o8cei9z7l7l967f9nch7e8kb9b59r858ebj",
+    "47603t5c59bc7t6f6t4883596f645y693o7qcq7x",
+    "7h496a6p60715m5r6v723z374w4n445h66885172",
+    "8s647v6z6o9tav6r917q8r538t796v9e708uaw7g",
+    "4v3c5e4p4i6h4z434r5l66478a40415w3m4a5o45"
+  ],
+  "ms": {
+    "gemmaDocs": 1094,
+    "qwenDocs": 1330,
+    "gemma": [
+      1486,
+      291,
+      427,
+      401,
+      363,
+      513,
+      1106,
+      337,
+      449,
+      315
+    ],
+    "qwen": [
+      245,
+      486,
+      304,
+      410,
+      515,
+      539,
+      427,
+      304,
+      259,
+      246
+    ]
+  }
+}
