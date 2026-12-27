@@ -504,7 +504,7 @@ impl Linker for ProximityLinker {
 // --- Linker 3: LLM judgment (Mid tier, REM cadence) ------------------------------------
 
 /// Candidate-generation → judgment: embedding-kNN finds candidate neighbors, then an LLM
-/// (qwen2.5) classifies the directed relation A→B. Off the write hot path (REM cadence).
+/// (`memory_embed::background_judge`) classifies the directed relation A→B. Off the write hot path (REM cadence).
 pub struct JudgmentLinker {
     pub url: String,
     pub model: String,
@@ -521,7 +521,7 @@ impl JudgmentLinker {
     pub fn from_env() -> JudgmentLinker {
         JudgmentLinker {
             url: std::env::var("OLLAMA_URL").unwrap_or_else(|_| "http://localhost:11434".into()),
-            model: std::env::var("JUDGE_MODEL").unwrap_or_else(|_| "qwen2.5:7b".into()),
+            model: memory_embed::background_judge(),
             depends_model: std::env::var("DEPENDS_MODEL").ok().filter(|s| !s.trim().is_empty()),
             k: 3,
             min_sim: 0.55,
@@ -790,7 +790,7 @@ impl NoveltyDreamer {
     pub fn from_env() -> NoveltyDreamer {
         NoveltyDreamer {
             url: std::env::var("OLLAMA_URL").unwrap_or_else(|_| "http://localhost:11434".into()),
-            model: std::env::var("JUDGE_MODEL").unwrap_or_else(|_| "qwen2.5:7b".into()),
+            model: memory_embed::background_judge(),
             floor: 0.05,
             probes_per_target: 3,
         }
