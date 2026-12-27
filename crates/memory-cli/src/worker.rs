@@ -577,7 +577,11 @@ fn spawn_detached_args(dir: &Path, extra: &[&str]) -> Result<(), String> {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    // `mem serve` outlives its workers: collect each one, or it stays behind as a zombie. A
+    // command that exits first just leaves the worker to init.
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
 
 // --- lock (serialize workers; never pile up) --------------------------------------------
@@ -716,6 +720,86 @@ pub fn run_worker(limit_override: Option<usize>, cli: bool) {
         promoted_writes = written;
         parts.extend(summary);
     }
+    let (mut did_work, mut dreamed, mut swept) = (false, false, false);
+    // Where to work: here, or on a hosted store (which has no "here") every place written to lately.
+    let places = if crate::serve::public_url().is_some() { hosted_places(&dir, limit) } else { vec![(scopes, limit)] };
+    for (scopes, limit) in &places {
+        let done = passes(&dir, &w, trigger, cli, scopes, *limit, claimed, &state, now);
+        did_work |= done.did_work;
+        dreamed |= done.dreamed;
+        swept |= done.swept;
+        let at = if places.len() > 1 { format!("{}: ", scopes.last().map(String::as_str).unwrap_or("")) } else { String::new() };
+        parts.extend(done.parts.into_iter().map(|p| format!("{at}{p}")));
+    }
+
+    let summary = parts.join(" · ");
+    {
+        let _guard = lock_state(&dir);
+        // Re-read state: the foreground may have recorded more writes while we ran — preserve them.
+        let mut fresh = load_state_for_update(&dir);
+        if did_work {
+            // Drain only what a REAL pass covered; a failed or nothing-in-scope pass keeps the
+            // backlog so it retries (or catches up when the user is next active in its scope).
+            fresh.writes_since = fresh.writes_since.saturating_sub(claimed);
+            fresh.runs = fresh.runs.saturating_add(1);
+        }
+        fresh.last_run = now;
+        if dreamed {
+            fresh.last_dream = now;
+        }
+        if swept {
+            fresh.last_sweep = now;
+        }
+        fresh.writes_since += promoted_writes as u64;
+        fresh.last_summary = sanitize(&merge_summary(&fresh, &summary));
+        fresh.summary_at = now;
+        save_state(&dir, &fresh);
+    }
+    println!("[{}] worker: done — {summary}", memory_core::iso_now());
+}
+
+/// What the passes over one place did.
+struct Passes {
+    parts: Vec<String>,
+    did_work: bool,
+    dreamed: bool,
+    swept: bool,
+}
+
+/// On a hosted store writes arrive from many repos, and each must be linked among its own: the
+/// scopes of the newest `limit` beliefs, each distinct set with how many of them it covers.
+fn hosted_places(dir: &Path, limit: usize) -> Vec<(Vec<String>, usize)> {
+    let Ok(g) = memory_core::Graph::load_dir(&dir) else { return Vec::new() };
+    let map = crate::context::ScopeMap::load(dir);
+    let mut newest: Vec<&memory_core::Belief> = g.content().collect();
+    newest.sort_by(|a, b| b.txn_time.cmp(&a.txn_time));
+    let mut places: Vec<(Vec<String>, usize)> = Vec::new();
+    for b in newest.into_iter().take(limit) {
+        let mut tags = vec!["global".to_string()];
+        let mut add = |t: String| {
+            if !tags.contains(&t) {
+                tags.push(t);
+            }
+        };
+        for t in b.also_in.iter().cloned().chain([crate::belief_scope(b).into_owned()]) {
+            if let Some(repo) = t.strip_prefix("repo:").map(|r| r.split('@').next().unwrap_or(r).to_string()) {
+                map.products_of(&repo).into_iter().for_each(|p| add(format!("product:{p}")));
+                add(format!("repo:{repo}"));
+            }
+            add(t);
+        }
+        match places.iter_mut().find(|(p, _)| *p == tags) {
+            Some((_, n)) => *n += 1,
+            None => places.push((tags, 1)),
+        }
+    }
+    places
+}
+
+/// Consolidate one place, and dream and sweep it when those are due.
+#[allow(clippy::too_many_arguments)]
+fn passes(dir: &PathBuf, w: &WorkerSettings, trigger: &str, cli: bool, scopes: &[String], limit: usize, claimed: u64, state: &WorkerState, now: u64) -> Passes {
+    let mut parts: Vec<String> = Vec::new();
     let mut healthy = true;
     let mut did_work = false;
     let mut metric = Metric {
@@ -727,7 +811,7 @@ pub fn run_worker(limit_override: Option<usize>, cli: bool) {
         ..Metric::default()
     };
     let meter = Meter::start();
-    match crate::consolidate_pass(&dir, &scopes, limit) {
+    match crate::consolidate_pass(dir, scopes, limit) {
         Ok((0, _, _)) => parts.push("consolidate: nothing in scope".into()),
         Ok((n, edges, review)) => {
             did_work = true;
@@ -754,7 +838,7 @@ pub fn run_worker(limit_override: Option<usize>, cli: bool) {
         }
     }
     meter.finish(&mut metric);
-    append_metric(&dir, &metric);
+    append_metric(dir, &metric);
 
     // Dream piggybacks on a healthy DUE-CHECK pass at its own (much longer) cadence — no extra
     // forks; a deliberate `mem consolidate` stays consolidate-only.
@@ -768,7 +852,7 @@ pub fn run_worker(limit_override: Option<usize>, cli: bool) {
             ..Metric::default()
         };
         let dmeter = Meter::start();
-        match crate::dream_pass(&dir, &scopes, DREAM_LIMIT) {
+        match crate::dream_pass(dir, scopes, DREAM_LIMIT) {
             Ok(o) => {
                 dreamed = true; // even "too few beliefs" counts as a visit — don't re-check hourly
                 dm.targets = o.targets as u64;
@@ -785,7 +869,7 @@ pub fn run_worker(limit_override: Option<usize>, cli: bool) {
             }
         }
         dmeter.finish(&mut dm);
-        append_metric(&dir, &dm);
+        append_metric(dir, &dm);
     }
 
     // Sweep (V8) piggybacks the same way at its own cadence: catch cross-session staleness the
@@ -804,7 +888,7 @@ pub fn run_worker(limit_override: Option<usize>, cli: bool) {
         let smeter = Meter::start();
         // No replay of a prior --dry-run's confirmed pairs (last arg): the preview/veto window
         // belongs to the human — only a deliberate `mem sweep` commits it (review finding).
-        match crate::sweep_pass(&dir, w.sweep_limit.max(1) as usize, crate::SWEEP_DEFAULT_THRESHOLD, false, false) {
+        match crate::sweep_pass(dir, scopes, w.sweep_limit.max(1) as usize, crate::SWEEP_DEFAULT_THRESHOLD, false, false) {
             Ok(r) => {
                 // Advance the cadence even when judges errored: retry-per-interval (daily), not
                 // retry-per-due-pass — a dead judge must not burn sweep_limit*2 calls every ten
@@ -838,33 +922,9 @@ pub fn run_worker(limit_override: Option<usize>, cli: bool) {
             }
         }
         smeter.finish(&mut sm);
-        append_metric(&dir, &sm);
+        append_metric(dir, &sm);
     }
-
-    let summary = parts.join(" · ");
-    {
-        let _guard = lock_state(&dir);
-        // Re-read state: the foreground may have recorded more writes while we ran — preserve them.
-        let mut fresh = load_state_for_update(&dir);
-        if did_work {
-            // Drain only what a REAL pass covered; a failed or nothing-in-scope pass keeps the
-            // backlog so it retries (or catches up when the user is next active in its scope).
-            fresh.writes_since = fresh.writes_since.saturating_sub(claimed);
-            fresh.runs = fresh.runs.saturating_add(1);
-        }
-        fresh.last_run = now;
-        if dreamed {
-            fresh.last_dream = now;
-        }
-        if swept {
-            fresh.last_sweep = now;
-        }
-        fresh.writes_since += promoted_writes as u64;
-        fresh.last_summary = sanitize(&merge_summary(&fresh, &summary));
-        fresh.summary_at = now;
-        save_state(&dir, &fresh);
-    }
-    println!("[{}] worker: done — {summary}", memory_core::iso_now());
+    Passes { parts, did_work, dreamed, swept }
 }
 
 /// Beliefs to consolidate this pass: the claimed backlog, at least 1 (a forced `--now` pass with
@@ -1225,6 +1285,23 @@ mod tests {
         assert!(load_state(&dir).last_run > 0, "but last_run advances (throttle)");
         finish_foreground_pass(&dir, 5, true);
         assert_eq!(load_state(&dir).writes_since, 0, "worked → claimed backlog drained");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hosted_pass_covers_each_repo_written_to() {
+        let dir = std::env::temp_dir().join(format!("worker-places-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, scope) in ["repo:old", "global", "repo:a", "repo:b@feat/x", "repo:a"].iter().enumerate() {
+            let md = format!("---\nid: b_{i}\nslug: s{i}\nscope: {scope}\nclaim:\n  kind: text\n  text: >-\n    claim {i}\nprovenance:\n  txn_time: 2026-01-0{}T00:00:00.000Z\nedges: []\n---\n\nbody\n", i + 1);
+            std::fs::write(dir.join(format!("b_{i}.md")), md).unwrap();
+        }
+        let tags = |t: &[&str]| t.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // newest first, and `old` is past the limit
+        assert_eq!(
+            hosted_places(&dir, 4),
+            [(tags(&["global", "repo:a"]), 2), (tags(&["global", "repo:b", "repo:b@feat/x"]), 1), (tags(&["global"]), 1)]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

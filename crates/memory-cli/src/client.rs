@@ -18,8 +18,6 @@ use crate::cli::{AspectArgs, Cmd, WorldCmd};
 use crate::{analytics, context};
 use memory_core::Aspects;
 use serde_json::{json, Value};
-use std::io::Write;
-use std::process::{Command, Stdio};
 
 /// The hosted store's base URL, if this `mem` is a client.
 pub fn url() -> Option<String> {
@@ -58,11 +56,6 @@ fn place() -> Value {
     json!({ "repo": c.repo, "branch": c.branch, "machine": c.machine, "toolchains": c.toolchains, "extra": c.extra })
 }
 
-/// A curl config string: quoted, with `\` and `"` escaped (curl's config syntax).
-fn q(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t"))
-}
-
 /// One request; (status, JSON body). Transport failures exit with a clear message.
 fn call(base: &str, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
     match try_call(base, method, path, body, 120) {
@@ -80,31 +73,18 @@ fn call(base: &str, method: &str, path: &str, body: Option<&Value>) -> (u16, Val
 
 /// One request with a time limit; None when the server can't be reached.
 fn try_call(base: &str, method: &str, path: &str, body: Option<&Value>, secs: u32) -> Option<(u16, Value)> {
-    let mut cfg = String::new();
-    cfg.push_str(&format!("url = {}\n", q(&format!("{base}/api/{path}"))));
-    cfg.push_str(&format!("request = {}\n", q(method)));
-    cfg.push_str(&format!("silent\nshow-error\nmax-time = {secs}\n"));
-    cfg.push_str(&format!("write-out = {}\n", q("\n%{http_code}")));
-    if let Ok(t) = std::env::var("MEM_TOKEN") {
-        cfg.push_str(&format!("header = {}\n", q(&format!("Authorization: Bearer {}", t.trim()))));
+    let auth = std::env::var("MEM_TOKEN").ok().map(|t| format!("Bearer {}", t.trim()));
+    let (place, session) = (place().to_string(), analytics::session());
+    let mut headers = vec![("X-Mem-Context", place.as_str()), ("X-Mem-Session", session.as_str()), ("X-Mem-Via", "cli")];
+    if let Some(a) = &auth {
+        headers.push(("Authorization", a));
     }
-    cfg.push_str(&format!("header = {}\n", q(&format!("X-Mem-Context: {}", place()))));
-    cfg.push_str(&format!("header = {}\n", q(&format!("X-Mem-Session: {}", analytics::session()))));
-    cfg.push_str(&format!("header = {}\n", q("X-Mem-Via: cli")));
-    if let Some(b) = body {
-        cfg.push_str(&format!("header = {}\n", q("Content-Type: application/json")));
-        cfg.push_str(&format!("data-binary = {}\n", q(&b.to_string())));
+    let body = body.map(|b| b.to_string());
+    if body.is_some() {
+        headers.push(("Content-Type", "application/json"));
     }
-    let mut child = Command::new("curl").args(["--config", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
-    let _ = child.stdin.take().map(|mut s| s.write_all(cfg.as_bytes()));
-    let out = child.wait_with_output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    let (body, code) = text.rsplit_once('\n').unwrap_or(("", text.as_str()));
-    let status: u16 = code.trim().parse().unwrap_or(0);
-    if status == 0 {
-        return None;
-    }
-    Some((status, serde_json::from_str(body).unwrap_or(Value::Null)))
+    let (status, text) = memory_embed::http_request(method, &format!("{base}/api/{path}"), &headers, body.as_deref(), secs).ok()?;
+    Some((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
 }
 
 fn ok_or_exit((status, v): (u16, Value)) -> Value {
@@ -115,7 +95,7 @@ fn ok_or_exit((status, v): (u16, Value)) -> Value {
     std::process::exit(if status == 400 || status == 404 { 2 } else { 1 });
 }
 
-fn enc(s: &str) -> String {
+pub fn enc(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),

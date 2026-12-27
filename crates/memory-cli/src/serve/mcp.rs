@@ -1,0 +1,469 @@
+//! `/mcp` — the store as MCP tools (Streamable HTTP), for Claude sessions that can't run `mem`:
+//! cloud sessions, claude.ai chats, a phone.
+//!
+//! Five tools: recall, expand, ask, remember, rate. There is no delete: forgetting stays with a
+//! person at the store. Each call is handed to the viewer API's own handler as a request from a
+//! remote client (`X-Mem-Context`, `X-Mem-Via: mcp`), so scoping, the prejudge and the event log
+//! are the ones every other surface gets; this file only speaks the protocol and words the answer.
+//!
+//! Both protocol eras are served: 2026-07-28 (stateless, version and method on every request) and
+//! the `initialize` handshake before it. Answers are always one JSON object, never a stream.
+//!
+//! A cloud session has no checkout to look at from here, so it names its repo. `MEM_ALLOWED_REPOS`
+//! says which ones this store takes, so work that belongs elsewhere can't land in it by accident.
+
+use super::{oauth, Req, Resp, Server};
+use crate::{analytics, client::enc};
+use serde_json::{json, Map, Value};
+
+const MODERN: &str = "2026-07-28";
+const LEGACY: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
+
+const INSTRUCTIONS: &str = "endoxa is the user's long-term memory across sessions: decisions, preferences, findings and dead ends from earlier work. \
+Before starting a task, and whenever you are about to assume, investigate or choose something, call `recall` with a few words on it. \
+Pass `repo` as owner/name and your `branch` when you are working in one. Check a memory against the code before relying on it: it was true when written. \
+When you learn something a later session would need and couldn't read from the code (a decision and why, a preference, a cause you tracked down, something that didn't work), call `remember` with one self-contained claim per call. \
+Don't store secrets, or what the repository already records. If recall asks for a rating, call `rate` once you've used the results.";
+
+/// What a caller is known by: the start of its sign-in's id, for the event log.
+struct Caller(String);
+
+pub fn route(s: &Server, r: &Req) -> Resp {
+    if let Some(o) = r.headers.get("origin") {
+        let own = r.headers.get("host").is_some_and(|h| o.ends_with(&format!("//{h}"))) || s.oauth.as_ref().is_some_and(|a| a.base == *o);
+        if !own && o != "https://claude.ai" {
+            return Resp::err(403, "cross-origin request refused");
+        }
+    }
+    let caller = match authenticate(s, r) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if r.method != "POST" {
+        let mut resp = Resp::err(405, "POST JSON-RPC here");
+        resp.extra.push(("Allow".into(), "POST".into()));
+        return resp;
+    }
+    let Ok(msg) = serde_json::from_slice::<Value>(&r.body) else { return rpc_err(400, &Value::Null, -32700, "not JSON") };
+    let Some(method) = msg["method"].as_str().filter(|_| msg["jsonrpc"] == "2.0") else {
+        return rpc_err(400, &Value::Null, -32600, "send one JSON-RPC 2.0 request");
+    };
+    let Some(id) = msg.get("id").filter(|i| i.is_string() || i.is_number()) else {
+        return Resp { status: 202, ctype: "application/json", body: vec![], extra: vec![] }; // a notification
+    };
+    let params = &msg["params"];
+    // The body or the header can name the version; the modern era needs both, agreeing.
+    let header = r.headers.get("mcp-protocol-version").map(String::as_str);
+    let meta = params["_meta"]["io.modelcontextprotocol/protocolVersion"].as_str();
+    let modern = meta.is_some() || header == Some(MODERN) || method == "server/discover";
+    if modern {
+        if let Err(resp) = check_modern(r, id, method, params, header, meta) {
+            return resp;
+        }
+    } else if let Some(v) = header.filter(|v| method != "initialize" && !LEGACY.contains(v)) {
+        return unsupported(id, v);
+    }
+    let info = json!({ "name": "endoxa", "title": "endoxa memory", "version": env!("CARGO_PKG_VERSION") });
+    let result = match method {
+        "server/discover" => json!({ "supportedVersions": versions(), "capabilities": { "tools": {} }, "instructions": INSTRUCTIONS, "ttlMs": 300_000, "cacheScope": "private" }),
+        "initialize" if !modern => {
+            let asked = params["protocolVersion"].as_str().unwrap_or("");
+            let v = LEGACY.iter().find(|v| **v == asked).unwrap_or(&LEGACY[0]);
+            // Not a session we keep: an id the client echoes, so one conversation's calls can be
+            // told apart in the event log.
+            let mut resp = rpc(id, json!({ "protocolVersion": v, "capabilities": { "tools": {} }, "serverInfo": info, "instructions": INSTRUCTIONS }));
+            resp.extra.push(("Mcp-Session-Id".into(), oauth::random()));
+            return resp;
+        }
+        "ping" if !modern => json!({}),
+        "tools/list" if modern => json!({ "tools": tools(), "ttlMs": 300_000, "cacheScope": "private" }),
+        "tools/list" => json!({ "tools": tools() }),
+        "tools/call" => {
+            let empty = Map::new();
+            let args = match &params["arguments"] {
+                Value::Object(a) => a,
+                Value::Null => &empty,
+                _ => return rpc_err(200, id, -32602, "arguments must be an object"),
+            };
+            let name = params["name"].as_str().unwrap_or("");
+            match call(s, r, &caller, name, args) {
+                Some(Ok(text)) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
+                Some(Err(text)) => json!({ "content": [{ "type": "text", "text": text }], "isError": true }),
+                None => return rpc_err(200, id, -32602, &format!("Unknown tool: {name}")),
+            }
+        }
+        _ => return rpc_err(if modern { 404 } else { 200 }, id, -32601, "Method not found"),
+    };
+    let mut result = result;
+    if modern {
+        result["resultType"] = json!("complete");
+        result["_meta"] = json!({ "io.modelcontextprotocol/serverInfo": info });
+    }
+    rpc(id, result)
+}
+
+fn versions() -> Vec<&'static str> {
+    std::iter::once(MODERN).chain(LEGACY).collect()
+}
+
+fn rpc(id: &Value, result: Value) -> Resp {
+    Resp::json(200, json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+fn rpc_err(status: u16, id: &Value, code: i32, msg: &str) -> Resp {
+    Resp::json(status, json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": msg } }))
+}
+
+fn unsupported(id: &Value, asked: &str) -> Resp {
+    Resp::json(
+        400,
+        json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32022, "message": "Unsupported protocol version", "data": { "supported": versions(), "requested": asked } } }),
+    )
+}
+
+/// 2026-07-28 mirrors the version, method and tool name into headers, and they must agree.
+fn check_modern(r: &Req, id: &Value, method: &str, params: &Value, header: Option<&str>, meta: Option<&str>) -> Result<(), Resp> {
+    let mismatch = |what: &str| Err(rpc_err(400, id, -32020, &format!("Header mismatch: {what} is missing or differs from the body")));
+    if meta.is_none() || header != meta {
+        return mismatch("MCP-Protocol-Version");
+    }
+    if meta != Some(MODERN) {
+        return Err(unsupported(id, meta.unwrap_or("")));
+    }
+    if r.headers.get("mcp-method").map(String::as_str) != Some(method) {
+        return mismatch("Mcp-Method");
+    }
+    if method == "tools/call" {
+        let given = r.headers.get("mcp-name").cloned().unwrap_or_default();
+        let given = match given.strip_prefix("=?base64?").and_then(|x| x.strip_suffix("?=")) {
+            Some(b) => oauth::b64_decode(b).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default(),
+            None => given,
+        };
+        if given.is_empty() || params["name"] != given.as_str() {
+            return mismatch("Mcp-Name");
+        }
+    }
+    Ok(())
+}
+
+/// A signed-in client's access token, or the server's own token. With neither set up (a local
+/// server on loopback) the endpoint is as open as the viewer beside it.
+fn authenticate(s: &Server, r: &Req) -> Result<Caller, Resp> {
+    let bearer = r.headers.get("authorization").and_then(|v| v.split_once(' ')).filter(|(k, _)| k.eq_ignore_ascii_case("bearer")).map(|(_, t)| t.trim());
+    if let (Some(auth), Some(t)) = (&s.oauth, bearer) {
+        if let Some(g) = auth.grant_of(t) {
+            return Ok(Caller(g));
+        }
+    }
+    match (&s.token, bearer) {
+        (None, _) if s.oauth.is_none() => return Ok(Caller("local".into())),
+        (Some(t), Some(b)) if super::same(t, b) => return Ok(Caller("token".into())),
+        _ => {}
+    }
+    Err(match &s.oauth {
+        Some(auth) => auth.challenge(bearer.is_some()),
+        None => Resp::err(401, "send Authorization: Bearer <MEM_SERVE_TOKEN>"),
+    })
+}
+
+// --- tools --------------------------------------------------------------------------------
+
+fn tools() -> Value {
+    let repo = json!({ "type": "string", "description": "The repository you are working in, as owner/name. Leave it out only when the task isn't about one." });
+    let branch = json!({ "type": "string", "description": "The git branch you are on. Leave it out on the default branch." });
+    let toolchains = json!({ "type": "array", "items": { "type": "string" }, "description": "Languages or tools in play, e.g. rust, node: also searches what is remembered about them." });
+    let read = |title: &str| json!({ "title": title, "readOnlyHint": true, "openWorldHint": false });
+    json!([
+        {
+            "name": "recall",
+            "title": "Recall memories",
+            "description": "Search the user's long-term memory. Call it before starting a task and before assuming, investigating or choosing something: earlier sessions may have settled it. Returns ranked claims; expand one to see its evidence and what it replaced.",
+            "inputSchema": { "type": "object", "properties": {
+                "query": { "type": "string", "description": "A few words or a question on one topic." },
+                "repo": repo, "branch": branch, "toolchains": toolchains,
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Most results to return (default 8)." }
+            }, "required": ["query"], "additionalProperties": false },
+            "annotations": read("Recall memories")
+        },
+        {
+            "name": "expand",
+            "title": "Expand a memory",
+            "description": "Show one memory in full: its evidence, whether it still holds and why, and the memories linked to it.",
+            "inputSchema": { "type": "object", "properties": {
+                "ref": { "type": "string", "description": "The slug shown in [brackets] by recall, or an id." },
+                "repo": repo, "branch": branch
+            }, "required": ["ref"], "additionalProperties": false },
+            "annotations": read("Expand a memory")
+        },
+        {
+            "name": "ask",
+            "title": "Ask the memory",
+            "description": "Get one answer reduced from several memories, with sources, conflicts and gaps. Slower than recall, because a model writes it; use it when the memories disagree or the answer is spread over many.",
+            "inputSchema": { "type": "object", "properties": {
+                "question": { "type": "string" },
+                "repo": repo, "branch": branch, "toolchains": toolchains
+            }, "required": ["question"], "additionalProperties": false },
+            "annotations": read("Ask the memory")
+        },
+        {
+            "name": "remember",
+            "title": "Save a memory",
+            "description": "Save one thing a later session would need and couldn't read from the code: a decision and its reason, a preference, a root cause, a dead end. One self-contained claim per call; a claim that packs several is sent back with the split. Never store secrets.",
+            "inputSchema": { "type": "object", "properties": {
+                "claim": { "type": "string", "description": "One sentence that makes sense on its own, with names instead of \"this\" or \"it\"." },
+                "evidence": { "type": "string", "description": "Why it is true or how you know: the detail that doesn't belong in the claim." },
+                "repo": repo,
+                "everywhere": { "type": "boolean", "description": "True when it holds in every repository, like a personal preference. Needed when there is no repo." },
+                "branch": { "type": "string", "description": "Only when the claim is true on this branch and nowhere else yet. Otherwise leave it out." },
+                "toolchains": { "type": "array", "items": { "type": "string" }, "description": "Set when the claim is about a language or tool itself and holds wherever it is used, e.g. rust." },
+                "supersedes": { "type": "string", "description": "Slug of a memory this one replaces because it is no longer true." },
+                "kind": { "type": "string", "description": "Optional: what sort of claim it is. Left out, it is worked out for you.", "enum": memory_core::Aspects::VOCAB[0].1 },
+                "refs": { "type": "array", "items": { "type": "string" }, "description": "Files, commits, PRs or links that back it." }
+            }, "required": ["claim"], "additionalProperties": false },
+            "annotations": { "title": "Save a memory", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        },
+        {
+            "name": "rate",
+            "title": "Rate a recall",
+            "description": "Say how useful a recall was, after using it. This is how the memory's search gets better.",
+            "inputSchema": { "type": "object", "properties": {
+                "recall": { "type": "string", "description": "The recall's id, like r1a2b3c." },
+                "labels": { "type": "array", "items": { "type": "object", "properties": {
+                    "rank": { "type": "integer", "minimum": 1 }, "label": { "type": "string", "enum": analytics::LABELS }
+                }, "required": ["rank", "label"], "additionalProperties": false } },
+                "verdict": { "type": "string", "enum": analytics::VERDICTS }
+            }, "required": ["recall"], "additionalProperties": false },
+            "annotations": { "title": "Rate a recall", "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
+        }
+    ])
+}
+
+/// The bare name a repo is filed under, if `MEM_ALLOWED_REPOS` takes it. Entries are `owner/name`,
+/// `owner/*`, a bare `name` or `*`. Unset, any repo goes (a server you run for yourself).
+fn repo_id(given: &str, allowed: Option<&str>) -> Result<String, String> {
+    let given = given.trim().trim_end_matches('/').trim_end_matches(".git");
+    let given = given.rsplit_once("github.com").map(|(_, p)| p.trim_start_matches(['/', ':'])).unwrap_or(given);
+    let (owner, name) = given.rsplit_once('/').unwrap_or(("", given));
+    let plain = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    if name.is_empty() || !plain(name) || !plain(owner) {
+        return Err(format!("`{given}` isn't a repository; pass owner/name"));
+    }
+    let Some(list) = allowed else { return Ok(name.to_string()) };
+    let ok = list.split(',').map(str::trim).any(|e| match e.rsplit_once('/') {
+        _ if e == "*" => true,
+        Some((o, "*")) => !owner.is_empty() && o.eq_ignore_ascii_case(owner),
+        Some((o, n)) => o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(name),
+        None => e.eq_ignore_ascii_case(name),
+    });
+    if ok {
+        return Ok(name.to_string());
+    }
+    let hint = if owner.is_empty() { " If it should be, pass it as owner/name." } else { "" };
+    Err(format!("{given} isn't one of the repositories this memory keeps, so nothing was read or saved.{hint}"))
+}
+
+/// Run a tool: its text, or what went wrong in words the model can act on. None: no such tool.
+fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>) -> Option<Result<String, String>> {
+    let text = |k: &str| a.get(k).and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty());
+    let list = |k: &str| a.get(k).and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>()).unwrap_or_default();
+    if !["recall", "expand", "ask", "remember", "rate"].contains(&name) {
+        return None;
+    }
+    let refuse = |why: &'static str, msg: String| {
+        let mut ev = analytics::Event::start("mcp");
+        ev.set("via", "mcp");
+        ev.set("tool", name.to_string());
+        ev.set("refused", why);
+        Some(Err(msg))
+    };
+    let allowed = std::env::var("MEM_ALLOWED_REPOS").ok();
+    let repo = match text("repo").map(|x| repo_id(x, allowed.as_deref())).transpose() {
+        Ok(x) => x,
+        Err(e) => return refuse("repo", e),
+    };
+    let branch = text("branch").filter(|b| repo.is_some() && !matches!(*b, "main" | "master"));
+    let session = r.headers.get("mcp-session-id").map(|x| x.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect::<String>()).unwrap_or_else(|| {
+        // No session in the modern protocol: the sign-in and the place stand in for one.
+        memory_core::hash::sha256_hex(format!("{}|{repo:?}|{branch:?}", who.0).as_bytes())[..12].to_string()
+    });
+    let ctx = json!({ "repo": repo, "branch": branch, "toolchains": list("toolchains") });
+    let req = |path: &str, query: &str, body: Option<Value>| Req {
+        method: if body.is_some() { "POST" } else { "GET" }.into(),
+        path: path.into(),
+        query: super::parse_query(query),
+        headers: [("x-mem-context", ctx.to_string()), ("x-mem-session", format!("mcp-{session}")), ("x-mem-via", "mcp".into())].into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+        body: body.map(|b| b.to_string().into_bytes()).unwrap_or_default(),
+    };
+    let needs = |k: &str| Some(Err(format!("{name} needs `{k}`")));
+    Some(match name {
+        "recall" => {
+            let Some(q) = text("query") else { return needs("query") };
+            let limit = a.get("limit").and_then(Value::as_u64).unwrap_or(8).clamp(1, 50);
+            answer(super::api_recall(&req("recall", &format!("q={}&limit={limit}", enc(q)), None))).map(|v| recalled(q, &v))
+        }
+        "expand" => {
+            let Some(x) = text("ref") else { return needs("ref") };
+            // Outside a repo the whole store is in reach, so a hit from elsewhere can be opened too.
+            let there = super::api_belief(&req("beliefs", "", None), x);
+            let resp = if there.status == 404 { super::api_belief(&req("beliefs", "reach=all", None), x) } else { there };
+            answer(resp).map(|v| expanded(&v))
+        }
+        "ask" => {
+            let Some(q) = text("question") else { return needs("question") };
+            answer(super::api_ask(&req("ask", &format!("q={}", enc(q)), None))).map(|v| asked(&v))
+        }
+        "remember" => {
+            let Some(claim) = text("claim") else { return needs("claim") };
+            let everywhere = a.get("everywhere").and_then(Value::as_bool).unwrap_or(false);
+            let toolchains = list("toolchains");
+            if repo.is_none() && !everywhere && toolchains.is_empty() {
+                return refuse("no_place", "Say where this holds: pass `repo` as owner/name, or `everywhere: true` if it holds in every repository. Nothing was saved.".into());
+            }
+            let scope: Vec<String> = toolchains.iter().map(|t| format!("toolchain:{t}")).collect();
+            let body = json!({
+                "claim": claim, "body": text("evidence"), "supersedes": text("supersedes"), "kind": text("kind"), "refs": list("refs"),
+                "global": everywhere, "scope": scope, "view": "mcp",
+                "author": { "kind": "agent", "id": "mcp", "source": "mcp", "session": format!("mcp-{session}") },
+            });
+            let resp = super::api_remember(s, &req("remember", "", Some(body)));
+            if resp.status == 422 {
+                let v: Value = serde_json::from_slice(&resp.body).unwrap_or_default();
+                let claims: Vec<String> = strs(&v["claims"]).iter().map(|c| format!("- {c}")).collect();
+                return Some(Err(format!("Not saved: this packs several claims. {}\nSave each on its own, with detail in `evidence`:\n{}", v["reason"].as_str().unwrap_or(""), claims.join("\n"))));
+            }
+            answer(resp).map(|v| {
+                let mut note = v["note"].as_str().map(|n| format!("\n{n}")).unwrap_or_default();
+                if let Some(old) = text("supersedes").filter(|_| v["linked"] == 0) {
+                    note.push_str(&format!("\nBut there is no memory [{old}] here to replace, so the old one still stands. Check the slug with `recall`."));
+                }
+                format!("Saved [{}] in {}.{note}", v["slug"].as_str().unwrap_or("?"), strs(&v["scope"]).join(" + "))
+            })
+        }
+        _ => {
+            let Some(id) = text("recall") else { return needs("recall") };
+            let body = json!({ "recall": id, "labels": a.get("labels"), "verdict": text("verdict") });
+            answer(super::api_rate(&req("rate", "", Some(body)))).map(|v| format!("Rated {id}: {} label(s).", v["labels"]))
+        }
+    })
+}
+
+/// A handler's JSON, or its error in words.
+fn answer(resp: Resp) -> Result<Value, String> {
+    let v: Value = serde_json::from_slice(&resp.body).unwrap_or_default();
+    if resp.status == 200 { Ok(v) } else { Err(v["error"].as_str().unwrap_or("the memory couldn't do that").to_string()) }
+}
+
+fn strs(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect()
+}
+
+fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or("")
+}
+
+fn recalled(query: &str, v: &Value) -> String {
+    let none = vec![];
+    let hits = v["hits"].as_array().unwrap_or(&none);
+    let away = v["elsewhere"].as_array().unwrap_or(&none);
+    let mut out = Vec::new();
+    if hits.is_empty() {
+        out.push(match v["dropped"].as_u64().unwrap_or(0) {
+            _ if v["below"].is_number() => format!("Nothing on file here is close to \"{query}\". If you expected something, try the words it would have been written in; if you work it out, save it with `remember`."),
+            0 => format!("Nothing on file here for \"{query}\". If you work it out, save it with `remember`."),
+            n => format!("Nothing current for \"{query}\": {n} matching memories were replaced or withdrawn."),
+        });
+    }
+    for h in hits {
+        let a = &h["aspects"];
+        let tags: Vec<&str> = [s(a, "kind"), s(a, "temporality")].into_iter().filter(|t| !t.is_empty()).collect();
+        let tags = if tags.is_empty() { String::new() } else { format!("  ({})", tags.join(", ")) };
+        let branch = h["branch"]["name"].as_str().map(|b| format!("  (from branch {b})")).unwrap_or_default();
+        let flags: Vec<&str> = h["flags"].as_array().into_iter().flatten().filter_map(|f| f["branch"].as_str()).collect();
+        let flag = if flags.is_empty() { String::new() } else { format!("  (changed on branch {}, not merged yet)", flags.join(", ")) };
+        out.push(format!("{}. [{}] {}{tags}{branch}{flag}", h["rank"], s(h, "slug"), s(h, "claim")));
+    }
+    if !away.is_empty() {
+        out.push("\nFrom other places, so they may not apply here:".into());
+        out.extend(away.iter().map(|h| format!("{}. [{}] {}  ({})", h["rank"], s(h, "slug"), s(h, "claim"), s(h, "scope"))));
+    }
+    if v["mode"] == "lexical" {
+        out.push("\n(Matched on words only: the embedding model isn't answering, so other wordings may be missed.)".into());
+    }
+    if v["rate"] == true {
+        out.push(format!("\nOnce you've used these, please rate them: `rate` with recall \"{}\", a label per rank and a verdict.", s(v, "recall")));
+    }
+    out.join("\n")
+}
+
+fn expanded(v: &Value) -> String {
+    let mut out = vec![format!("[{}] {}", s(v, "slug"), s(v, "claim")), s(v, "why").to_string()];
+    out.push(format!("Holds in {}. Written {}.", s(v, "scope"), v["txn_time"].as_str().and_then(|t| t.get(..10)).unwrap_or("?")));
+    if !s(v, "body").trim().is_empty() {
+        out.push(format!("\n{}", s(v, "body").trim()));
+    }
+    let edges: Vec<String> = v["edges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["edge_current"] != false)
+        .map(|e| {
+            let o = &e["other"];
+            let kind = s(e, "kind").replace('_', " ");
+            let dead = if o["status"] == "defeated" { " (no longer holds)" } else { "" };
+            let (slug, claim) = (s(o, "slug"), s(o, "claim"));
+            if e["dir"] == "in" { format!("- [{slug}] {kind} this: {claim}{dead}") } else { format!("- this {kind} [{slug}]: {claim}{dead}") }
+        })
+        .collect();
+    if !edges.is_empty() {
+        out.push(format!("\nLinked:\n{}", edges.join("\n")));
+    }
+    out.join("\n")
+}
+
+fn asked(v: &Value) -> String {
+    if let Some(n) = v["note"].as_str() {
+        return n.to_string();
+    }
+    let mut out = Vec::new();
+    match v["answer"].as_str() {
+        Some(a) => {
+            out.push(a.to_string());
+            let cited = strs(&v["cited"]);
+            if !cited.is_empty() {
+                out.push(format!("\nSources: {}", cited.iter().map(|c| format!("[{c}]")).collect::<Vec<_>>().join(" ")));
+            }
+            out.extend(strs(&v["conflicts"]).iter().map(|c| format!("Conflict: {c}")));
+            if !s(v, "gaps").is_empty() {
+                out.push(format!("Gaps: {}", s(v, "gaps")));
+            }
+        }
+        None => {
+            out.push(format!("No model could write an answer ({}). The memories it would have used:", s(v, "error")));
+            out.extend(v["hits"].as_array().into_iter().flatten().map(|h| format!("- [{}] {}", s(h, "slug"), s(h, "claim"))));
+        }
+    }
+    for c in v["edge_conflicts"].as_array().into_iter().flatten() {
+        out.push(format!("Unsettled: [{}] and [{}] contradict each other, and both still stand.", c[0].as_str().unwrap_or("?"), c[1].as_str().unwrap_or("?")));
+    }
+    out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repos_are_filed_by_name_and_checked_by_owner() {
+        let list = Some("dana/*, acme/site, tools");
+        assert_eq!(repo_id("dana/endoxa", list).unwrap(), "endoxa");
+        assert_eq!(repo_id("https://github.com/Dana/endoxa.git", list).unwrap(), "endoxa");
+        assert_eq!(repo_id("git@github.com:acme/site.git", list).unwrap(), "site");
+        assert_eq!(repo_id("tools", list).unwrap(), "tools");
+        assert!(repo_id("acme/other", list).is_err());
+        assert!(repo_id("endoxa", list).unwrap_err().contains("owner/name"));
+        assert!(repo_id("evil/dana/x", list).is_err());
+        assert!(repo_id("a b", None).is_err());
+        assert_eq!(repo_id("any/thing", None).unwrap(), "thing");
+        assert!(repo_id("any/thing", Some("")).is_err(), "an empty list takes nothing");
+    }
+}
