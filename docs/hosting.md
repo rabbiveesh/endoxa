@@ -1,0 +1,131 @@
+# Hosting the store for Claude (`/mcp`)
+
+`mem` keeps memories on one machine. Hosted, the same store serves Claude sessions that can't run
+`mem`: cloud sessions, claude.ai, a phone. They reach it as a **custom connector**, over MCP, after
+you sign in with Google. Laptops can share it through the thin client (`MEM_URL`, see
+[viewer.md](design/viewer.md)).
+
+One small machine runs everything: `mem serve`, the embedding model (nomic, on the CPU) and the
+background worker. Judging goes to the Claude API.
+
+## What Claude gets
+
+| Tool | |
+|---|---|
+| `recall` | ranked memories for a few words, scoped to the repo and branch it names |
+| `expand` | one memory in full: evidence, whether it still holds, what it links to |
+| `ask` | one answer reduced from several memories, with sources, conflicts and gaps |
+| `remember` | saves one claim, through the same one-claim check as `mem remember` |
+| `rate` | says how useful a recall was |
+
+There is no delete. A memory can be superseded over MCP, and the old one stays on disk; forgetting
+(`mem forget`) needs the store itself.
+
+- **Place.** A cloud session has no checkout the server can see, so it passes `repo` as
+  `owner/name`, and `branch` when it is on one. Memories are filed under the repo's bare name, as
+  they are locally. A save goes to the repo unless the session names a branch, because cloud
+  branches come and go. With no repo it must say `everywhere: true`.
+- **Which repos.** `MEM_ALLOWED_REPOS` lists what this store takes: `owner/*`, `owner/name`, a bare
+  `name`, or `*`. A call that names any other repo is refused, and nothing is read or saved. It
+  can't catch a session that leaves the repo out, or misstates it.
+
+## Sign-in
+
+`/mcp` takes an access token this server issued, or `MEM_SERVE_TOKEN`. To get a token, Claude
+opens `/authorize`; you see which app is asking, continue to Google, and only an address in
+`MEM_ALLOWED_EMAILS` gets further.
+
+- Access tokens last an hour, refresh tokens rotate, and a sign-in unused for 60 days ends.
+- Grants are in `.oauth.json` beside the memories (hashes only). Delete it and restart to sign
+  everything out. Taking an address off the list ends its sign-ins at the next start.
+- Only apps whose client metadata is on `claude.ai` or `claude.com` can ask
+  (`MEM_OAUTH_CLIENTS`, comma-separated origins, changes that). There is no open registration.
+- A sign-in opens `/mcp` only. The viewer and its API still need `MEM_SERVE_TOKEN`.
+
+## Settings
+
+| | |
+|---|---|
+| `MEM_PUBLIC_URL` | the https origin the server is reached at. Setting it turns hosting on, and the server won't start until the rest are set |
+| `MEM_ALLOWED_EMAILS` | who may sign in, comma-separated |
+| `MEM_ALLOWED_REPOS` | which repos it takes |
+| `MEM_GOOGLE_CLIENT_ID`, `MEM_GOOGLE_CLIENT_SECRET` | the Google OAuth client |
+| `MEM_SERVE_TOKEN` | a long random string for the viewer, the API and `mem` clients |
+| `ANTHROPIC_API_KEY` | for judging. `fly.toml` uses `anthropic:sonnet` for the check on each save (`PREJUDGE_MODEL`) and for `ask` (`ASK_MODEL`), and `anthropic:haiku` for the background passes (`JUDGE_MODEL`, `SWEEP_MODEL`); `opus` or a full model id works too. `ANTHROPIC_EFFORT` sets the effort |
+
+A save costs about one cent in model calls with that split ($0.007 to $0.011, measured through
+Claude Code rather than this server), so $200 covers roughly 600 to 900 saves a day.
+
+If the key is missing or out of credit, saves still work: they skip the one-claim check and say so.
+
+## Deploying to Fly
+
+1. **Google.** In the [Google Cloud console](https://console.cloud.google.com/auth/clients), create
+   an OAuth client of type *Web application* with the redirect URI
+   `https://<app>.fly.dev/oauth/callback`. While the app's audience is in *Testing*, add your
+   address as a test user.
+2. **Name.** Pick an app name and change it in both places in `fly.toml`.
+3. **Create and set secrets.** Run these yourself, so the values stay out of any chat:
+
+   ```
+   fly apps create <app>
+   fly secrets set --stage MEM_GOOGLE_CLIENT_ID=… MEM_GOOGLE_CLIENT_SECRET=… \
+     MEM_ALLOWED_EMAILS=… 'MEM_ALLOWED_REPOS=<you>/*' \
+     MEM_SERVE_TOKEN=$(openssl rand -hex 32) ANTHROPIC_API_KEY=…
+   fly deploy --ha=false
+   ```
+
+   `--ha=false` matters: two machines would be two separate stores.
+4. **Bring your memories** (optional). Leave out the event logs, which stay on the machine they
+   describe. The embedding cache goes along, so the server doesn't have to rebuild it:
+
+   ```
+   tar -C ~/.local/share/agentic-memory --exclude='.events.jsonl' --exclude='.analytics-state.json' \
+     --exclude='.recent-recalls.json' --exclude='.worker*' --exclude='.hook-state.json' -czf store.tgz beliefs
+   fly ssh sftp put store.tgz /data/store.tgz
+   fly ssh console -C "sh -c 'tar -xzf /data/store.tgz -C /data && rm /data/store.tgz'"
+   ```
+
+   This is a copy. From then on the two stores drift apart, unless the laptop uses the hosted one
+   (`MEM_URL=https://<app>.fly.dev` and `MEM_TOKEN`).
+5. **Connect Claude.** On claude.ai, Customize > Connectors > Add custom connector, with
+   `https://<app>.fly.dev/mcp`. Sign in when it asks.
+
+Fly snapshots the volume daily and `fly.toml` keeps 30 days of them.
+
+## Speed and size
+
+Measured with nomic (F16) in ollama 0.40.26 on a 2.8 GHz Xeon, not on Fly:
+
+| | 1 core | 2 cores | CPU time |
+|---|---|---|---|
+| a recall's query | 73 ms | 42 ms | 73–84 ms |
+| a saved claim (about 50 tokens) | 178 ms | 96 ms | 178–191 ms |
+
+ollama and the model hold about 350 MB. Fly's shared CPUs burst to full speed and are throttled to
+[6.25% per vCPU](https://docs.fly.io/machines/cpu-performance) once a burst balance runs out. On
+`shared-cpu-2x` that makes a recall's embedding about 0.7 s at worst, and it takes more than 5,000
+recalls an hour to stay there.
+
+## Trying it locally
+
+```
+MEM_SERVE_TOKEN=x mem serve
+claude mcp add --transport http endoxa http://127.0.0.1:7316/mcp --header "Authorization: Bearer x"
+```
+
+Without `MEM_SERVE_TOKEN` a loopback server's `/mcp` is open, like the viewer beside it.
+
+## What is logged
+
+Calls over MCP are ordinary `recall`, `expand`, `ask`, `remember` and `rate` events with `via: mcp`,
+in the server's own `.events.jsonl`. `session` is the client's MCP session, or a stand-in made from
+the sign-in, repo and branch when the client's protocol has none. A refused call is an `mcp` event
+(`tool`, `refused`: `repo` or `no_place`); a sign-in is a `signin` event (`ok`, `why`). `mem stats`
+sums them on its `mcp` line.
+
+## Protocol
+
+`/mcp` is Streamable HTTP answering with single JSON objects. It serves the stateless 2026-07-28
+revision and the `initialize` revisions before it (2025-03-26 to 2025-11-25). OAuth is
+`crates/memory-cli/src/serve/oauth.rs`, the tools are `serve/mcp.rs`.

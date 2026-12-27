@@ -232,8 +232,12 @@ fn save_state(dir: &Path, s: &mut State) {
 /// A recall just printed these hits (in rank order). Records them on the event and in the
 /// session state, and returns the rating line to print when this recall is one to be rated.
 pub fn note_recall(ev: &mut Event, query: &str, hits: &[String]) -> Option<String> {
+    note_recall_in(ev, session(), query, hits)
+}
+
+/// [`note_recall`] for a caller whose session isn't this process's (an MCP client of `mem serve`).
+pub fn note_recall_in(ev: &mut Event, session: String, query: &str, hits: &[String]) -> Option<String> {
     let s = settings();
-    let session = session();
     let id = format!("r{:06x}", fnv(&format!("{session}|{query}|{}", crate::iso_now())) & 0xff_ffff);
     ev.set("recall", id.clone());
     ev.set("hits", hits.to_vec());
@@ -282,6 +286,10 @@ pub fn rate_every() -> u32 {
 /// from a recall hit (depth 1, with its rank), from the previous expand's neighbors (depth + 1),
 /// or cold (not reached from anything this session showed).
 pub fn note_expand(ev: &mut Event, id: &str, neighbors: &[String]) {
+    note_expand_in(ev, session(), id, neighbors)
+}
+
+pub fn note_expand_in(ev: &mut Event, session: String, id: &str, neighbors: &[String]) {
     ev.set("id", id);
     ev.set("neighbors", neighbors.len());
     let s = settings();
@@ -290,7 +298,7 @@ pub fn note_expand(ev: &mut Event, id: &str, neighbors: &[String]) {
     }
     let dir = crate::store_dir();
     let mut st = load_state(&dir);
-    let ss = st.sessions.entry(session()).or_default();
+    let ss = st.sessions.entry(session).or_default();
     let (from, depth) = if ss.expand_neighbors.iter().any(|n| n == id) {
         ("neighbor", ss.depth + 1)
     } else if let Some(rank) = ss.recall_hits.iter().position(|h| h == id) {
@@ -448,6 +456,7 @@ struct Group {
     fired: BTreeMap<String, usize>,
     held: usize,
     viewer: [usize; 6], // page loads, recalls, memories written, of those with an edge, ratings, asks
+    mcp: [usize; 7], // over MCP: recalls, expands, asks, memories written, ratings, refused calls, sign-ins
     floor_on: usize,     // recalls that ran with a score floor
     floor_empty: usize,  // ... and came back "nothing on file"
     floored: usize,      // hits the floor left out
@@ -595,6 +604,13 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 "rate" => g.viewer[4] += 1,
                 "ask" => g.viewer[5] += 1,
                 _ => {}
+            }
+        }
+        if e["via"] == "mcp" {
+            let i = ["recall", "expand", "ask", "remember", "rate", "mcp", "signin"].iter().position(|c| e["cmd"] == *c);
+            // `mcp` is a call turned away before it reached a tool, `signin` only counts when it worked
+            if let Some(i) = i.filter(|i| *i != 6 || e["ok"] == true) {
+                g.mcp[i] += 1;
             }
         }
         match e["cmd"].as_str().unwrap_or("") {
@@ -795,6 +811,10 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
         if g.viewer.iter().any(|n| *n > 0) {
             let v = g.viewer;
             println!("  viewer    {} page reads · {} recalls · {} asks · {} memories written ({} with an edge) · {} ratings", v[0], v[1], v[5], v[2], v[3], v[4]);
+        }
+        if g.mcp.iter().any(|n| *n > 0) {
+            let m = g.mcp;
+            println!("  mcp       {} recalls · {} expands · {} asks · {} memories written · {} ratings · {} refused · {} sign-ins", m[0], m[1], m[2], m[3], m[4], m[5], m[6]);
         }
         println!("  other     ask {} · forget {}\n", g.asks, g.forgets);
     }

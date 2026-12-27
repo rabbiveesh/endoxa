@@ -87,6 +87,11 @@ a hosted `mem serve` (`src/client.rs`): `remember`, `recall`, `expand`, `ask`, `
   the server too (`GET /api/quick`, a 4 s budget, silent on failure); the session-end judge and
   the cwd-scope prompt still use local state.
 
+## MCP
+
+`/mcp` offers the same reads and writes to Claude as tools, and with `MEM_PUBLIC_URL` set it takes
+sign-ins with Google. See [hosting.md](../hosting.md).
+
 ## Safety
 
 - It binds to 127.0.0.1 by default. Any other host needs `MEM_SERVE_TOKEN`, sent as
