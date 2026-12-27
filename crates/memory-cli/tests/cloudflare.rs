@@ -153,7 +153,7 @@ impl Drop for Server {
 }
 
 fn start(sb: &Sandbox) -> Server {
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
     let s = Server(sb.cmd(&sb.root).args(["serve", "--port", &port.to_string()]).env("MEM_SERVE_TOKEN", "t").stdout(std::process::Stdio::null()).spawn().unwrap(), port);
     let t = Instant::now();
     while TcpStream::connect(("127.0.0.1", port)).is_err() {

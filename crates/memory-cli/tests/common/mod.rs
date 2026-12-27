@@ -124,6 +124,20 @@ pub fn bash_fail(session: &str, command: &str, error: &str) -> Value {
     json!({"session_id": session, "hook_event_name": "PostToolUseFailure", "tool_name": "Bash", "tool_input": {"command": command}, "error": error})
 }
 
+/// A port for a server under test. Not one the system hands out (those start at 32768 on Linux): between
+/// asking for one and the server listening on it, another test's stand-in or connection could be given the
+/// same, and the test would then talk to that.
+pub fn free_port() -> u16 {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let from = std::process::id() as usize * 50;
+    loop {
+        let p = 10_000 + ((from + NEXT.fetch_add(1, Ordering::Relaxed)) % 20_000) as u16;
+        if TcpListener::bind(("127.0.0.1", p)).is_ok() {
+            return p;
+        }
+    }
+}
+
 /// A stand-in for ollama's /api/embed, with `embed` as the model.
 pub fn fake_ollama(embed: fn(&str) -> Vec<f32>) -> String {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
