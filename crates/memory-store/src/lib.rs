@@ -221,7 +221,7 @@ impl Store for Files {
         }
     }
     fn vectors(&self, model: &str) -> HashMap<Id, Vec<f32>> {
-        let now = || [stamp(&self.0.join(".embeddings.bin")), stamp(&self.0.join(".embeddings.json"))];
+        let now = || memory_embed::cache_paths(&self.0, model).map(|p| stamp(&p));
         let mut k = kept(&self.0);
         match &k.vectors {
             Some((m, then, v)) if m == model && *then == now() => v.clone(),

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 /// with "try again later"; it can do nothing with silence.
 pub const PATIENCE: Duration = Duration::from_secs(2);
 /// How long a recall on a server waits for its query's vector before it matches on words.
-pub const QUERY_SECS: u32 = 3;
+pub const QUERY_WAIT: Duration = Duration::from_secs(3);
 
 /// At most `max` at a time.
 pub struct Gate {
@@ -65,6 +65,8 @@ pub static STORE: Gate = Gate::new(2);
 /// Recalls waiting for the embedding model. It does one text at a time, so more would only be work for
 /// callers who have stopped waiting for it.
 pub static MODEL: Gate = Gate::new(2);
+/// The same when the model runs elsewhere: each is a `curl` waiting on it.
+pub static REMOTE: Gate = Gate::new(32);
 /// Saves being judged. Each is a `curl` waiting on the Claude API.
 pub static JUDGE: Gate = Gate::new(48);
 
@@ -140,6 +142,7 @@ pub fn start(dir: PathBuf) {
         return;
     }
     wake();
+    let mut tries = 0;
     std::thread::spawn(move || loop {
         {
             let w = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -151,8 +154,18 @@ pub fn start(dir: PathBuf) {
         BUSY.store(false, SeqCst);
         // Background judging embeds too, so it waits until this is done.
         crate::worker::kick_if_due(&dir);
-        if failed {
-            std::thread::sleep(Duration::from_secs(10)); // the model is down or loading
+        match failed {
+            // It is down, loading or swamped: again by itself, a few times and ever later, so that the last
+            // save of a burst doesn't wait for the next call to come in.
+            Some("busy" | "down") => {
+                std::thread::sleep(Duration::from_secs(10 << tries.min(3)));
+                tries += 1;
+                if tries < 5 {
+                    wake();
+                }
+            }
+            Some(_) => std::thread::sleep(Duration::from_secs(10)),
+            None => tries = 0,
         }
     });
 }
@@ -246,13 +259,18 @@ fn run(q: &dyn Queue, job: &Job, dir: &std::path::Path) -> Result<(), String> {
         "split" => crate::serve::saves::split(q, job),
         "embed" => {
             let store = memory_store::open(dir);
-            let oll = memory_embed::Ollama::from_env();
+            let emb = memory_embed::Embedder::from_env();
             let g = store.around(&[&job.target])?;
-            if let Some(b) = g.by_id(&job.target) {
-                let v = oll.embed(&[format!("search_document: {}", b.claim)])?.into_iter().next().ok_or("no vector came back")?;
-                store.save_vectors(&oll.model, &[(b.id.clone(), v)].into(), &[b.id.clone()])?;
+            let Some(b) = g.by_id(&job.target) else { return q.done(job, None, &[]) };
+            let limit = if emb.remote() { DOCS_WAIT } else { memory_embed::PATIENT };
+            match emb.docs(&[&b.claim], limit).map_err(|e| e.to_string())?.into_iter().next().flatten() {
+                Some(v) => {
+                    store.save_vectors(emb.model(), &[(b.id.clone(), v)].into(), &[b.id.clone()])?;
+                    q.done(job, None, &[("link", job.target.clone(), 0.0)])
+                }
+                // The model won't take this text. The memory is found by its words.
+                None => q.done(job, None, &[]),
             }
-            q.done(job, None, &[("link", job.target.clone(), 0.0)])
         }
         "link" => {
             let mut ev = analytics::Event::start("link");
@@ -267,8 +285,8 @@ fn run(q: &dyn Queue, job: &Job, dir: &std::path::Path) -> Result<(), String> {
             }
         }
         _ => {
-            if embed_missing(dir) {
-                return Err("the embedding model didn't answer".into());
+            if let Some(why) = embed_missing(dir) {
+                return Err(format!("embedding stopped: {why}"));
             }
             q.done(job, None, &[])
         }
@@ -312,52 +330,98 @@ pub fn decided(q: &dyn Queue, id: i64, patience: Duration) -> Option<Save> {
     }
 }
 
-/// Embed everything in the store without a vector, newest first. Says whether the model failed.
-pub fn embed_missing(dir: &std::path::Path) -> bool {
-    let oll = memory_embed::Ollama::from_env();
+/// How long a server gives one request for memories' vectors.
+const DOCS_WAIT: Duration = Duration::from_secs(20);
+
+/// Embed everything in the store without a vector, newest first. Says why it stopped short, if it did.
+pub fn embed_missing(dir: &std::path::Path) -> Option<&'static str> {
+    /// What the model won't take, so that it isn't asked again until a restart.
+    static REFUSED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let emb = memory_embed::Embedder::from_env();
     let store = memory_store::open(dir);
     let mut ev = analytics::Event::start("embed");
-    let (mut done, mut failed) = (0usize, false);
-    'all: loop {
-        // Few at a time, so that what is saved meanwhile gets its turn, newest first.
-        let need = store.missing(&oll.model, 8).unwrap_or_default();
+    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    let refused = refused.get_or_insert_with(HashSet::new);
+    let (mut done, mut skipped, mut failed) = (0usize, 0usize, None);
+    while failed.is_none() {
+        // Few at a time, so that what is saved meanwhile gets its turn, newest first. On this machine's
+        // CPU, one by one, with recalls in between; elsewhere, together.
+        let (few, each) = if emb.remote() { (emb.batch(), emb.batch()) } else { (8, 1) };
+        let mut need = store.missing(emb.model(), few + refused.len()).unwrap_or_default();
+        need.retain(|(id, _)| !refused.contains(id));
         if need.is_empty() {
             break;
         }
         let mut new = HashMap::new();
-        for (id, claim) in need {
+        for some in need.chunks(each) {
             // Recalls first, but not forever: a memory without a vector is only found by its words.
             let t = Instant::now();
-            while ASKING.load(SeqCst) > 0 && t.elapsed() < Duration::from_secs(20) {
+            while !emb.remote() && ASKING.load(SeqCst) > 0 && t.elapsed() < Duration::from_secs(20) {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            match oll.embed(&[format!("search_document: {claim}")]).map(|v| v.into_iter().next()) {
-                Ok(Some(v)) => {
-                    new.insert(id, v);
+            let claims: Vec<&str> = some.iter().map(|(_, claim)| claim.as_str()).collect();
+            match emb.docs(&claims, if emb.remote() { DOCS_WAIT } else { memory_embed::PATIENT }) {
+                Ok(vs) => {
+                    for ((id, _), v) in some.iter().zip(vs) {
+                        match v {
+                            Some(v) => {
+                                new.insert(id.clone(), v);
+                            }
+                            None => {
+                                refused.insert(id.clone());
+                                skipped += 1;
+                            }
+                        }
+                    }
                 }
-                _ => {
-                    failed = true;
+                Err(e) => {
+                    eprintln!("(couldn't embed: {e})");
+                    failed = Some(e.kind());
                     break;
                 }
             }
         }
         let ids: Vec<String> = new.keys().cloned().collect();
         done += ids.len();
-        if let Err(e) = store.save_vectors(&oll.model, &new, &ids) {
+        if let Err(e) = store.save_vectors(emb.model(), &new, &ids) {
             eprintln!("(couldn't save vectors: {e})");
-            failed = true;
-        }
-        if failed {
-            break 'all;
+            failed = Some("store");
         }
     }
-    if done == 0 && !failed {
+    if done + skipped == 0 && failed.is_none() {
         ev.discard();
     } else {
+        ev.set("embedder", emb.model());
         ev.set("embedded", done);
-        ev.set("failed", failed);
+        ev.set("refused", skipped);
+        ev.set("failed", failed.is_some());
+        if let Some(why) = failed {
+            ev.set("why", why);
+        }
     }
     failed
+}
+
+/// `mem embed`: give every memory a vector from `EMBED_MODEL`. Vectors are kept per model, so this can run
+/// beside a server that uses another one, and the switch then finds everything ready.
+pub fn cmd_embed() {
+    let dir = crate::store_dir();
+    let (emb, store) = (memory_embed::Embedder::from_env(), memory_store::open(&dir));
+    let missing = || store.missing(emb.model(), 1 << 30).map(|m| m.len());
+    let before = match missing() {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("can't read the store: {e}");
+            std::process::exit(1);
+        }
+    };
+    let t = Instant::now();
+    let failed = embed_missing(&dir);
+    let left = missing().unwrap_or(before);
+    println!("{}: {} embedded in {:.1}s, {left} without a vector", emb.model(), before - left.min(before), t.elapsed().as_secs_f64());
+    if failed.is_some() || left > 0 {
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]

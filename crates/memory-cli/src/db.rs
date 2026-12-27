@@ -32,7 +32,7 @@ fn run(action: DbCmd, ev: &mut crate::analytics::Event) -> Result<(), String> {
     use memory_store::{pg, Files, Store};
     let url = memory_store::url().ok_or_else(|| format!("set {} to the database first", memory_store::URL_ENV))?;
     let db = pg::shared(&url)?;
-    let model = memory_embed::Ollama::from_env().model;
+    let model = memory_embed::Embedder::from_env().model().to_string();
     match action {
         DbCmd::Status => {
             for (table, rows, bytes) in db.status()? {

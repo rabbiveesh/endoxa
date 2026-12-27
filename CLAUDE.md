@@ -90,7 +90,8 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
 - **Load on a server** (`src/backlog.rs`): a call that can't get a turn in 2 s is told the server is busy and
   whether its save was stored; saves are embedded after the answer; a repeated save stores nothing new.
   `scripts/load-hosted.py <mem>` replays 44 sessions under Fly's CPU quota (needs root): run it before and after
-  any change to how a server saves or recalls.
+  any change to how a server saves or recalls. `--cloudflare '{…}'` takes embeddings from
+  `scripts/cloudflare-standin.py` (slow calls, rate limits, a used-up allowance).
 - **`crates/endoxa-ui`** — the viewer's Svelte 5 + Vite SPA in `ui/`, embedded by `build.rs`: it runs
   `npm run build` when `ui/node_modules` exists (`npm ci` once), else embeds a prebuilt `ui/dist` or
   a "UI not built" placeholder. Never fetches. `ENDOXA_UI_SKIP_BUILD=1` skips npm; `MEM_UI_DIR=<dist>`
@@ -101,10 +102,13 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   graph; `gather`/`around` = a query's or a belief's neighbourhood, on which `defeated()` gives the same answers
   (`memory-cli/src/gather.rs` is the caller). `mem db status|import|export|reindex`. Changing the tokenizer
   or edge semantics means bumping `DERIVED` in `pg.rs`. See `docs/design/postgres.md`.
-- **`crates/memory-embed`** — ollama-backed embeddings (shells to `curl`, no HTTP crate) + on-disk
-  vector cache + **the pluggable chat-provider seam**. `Ollama::from_env()`, `.embed()`,
-  `chat_json(url,model,system,user)`, `load_cache(dir,model)` / `save_cache`. Embed model
-  `nomic-embed-text` (asymmetric: docs prefixed `search_document: `, queries `search_query: `).
+- **`crates/memory-embed`** — embeddings (shells to `curl`, no HTTP crate) + on-disk
+  vector cache (per model) + **the pluggable chat-provider seam**. `chat_json(url,model,system,user)`,
+  `load_cache(dir,model)` / `save_cache`. **`Embedder::from_env()`** (`src/embed.rs`): `.docs(texts, limit)`,
+  `.query(text, limit)`, `EmbedError` by what a caller can do about it, and `.tuning()`. `EMBED_MODEL` picks:
+  ollama (default `nomic-embed-text`) or `cloudflare:@cf/qwen/qwen3-embedding-0.6b` (a server; `docs/hosting.md`).
+  Never write a prefix like `search_document: ` or a cosine threshold at a call site: both belong to the model,
+  and every threshold is in its `Tuning`. `mem embed` fills in a new model's vectors before switching to it.
   **Chat providers dispatch on the model ref** (`parse_model_ref`): `claude:sonnet` /
   `claude-code[:m]` → the Claude Code CLI (`claude -p`, tools off, neutral cwd, `CLAUDE_BIN`/
   `CLAUDE_CHAT_ARGS` env); `anthropic:sonnet|haiku|opus|<id>` → the Claude API (for servers: `ANTHROPIC_API_KEY`, else
@@ -112,7 +116,7 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   `ollama:<m>` or any bare ref (e.g. `qwen2.5:7b`) → ollama. Since every
   LLM call goes through `chat_json` and every caller reads its model from env, a provider switch
   is just e.g. `JUDGE_MODEL=claude:sonnet` / `ASK_MODEL=claude:opus` — no code changes. Embeddings
-  stay ollama-only (Claude Code has no embedding endpoint). `claude -p` runs in `--safe-mode`, or
+  don't go through it. `claude -p` runs in `--safe-mode`, or
   every connector on the account rides along with each call. Defaults: saves are judged by
   `claude:sonnet` (`PREJUDGE_MODEL`), background passes by `claude:haiku` (`background_judge()`,
   `JUDGE_MODEL`); why is in `docs/design/judges.md`.
@@ -156,7 +160,7 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
 - LLM evals need a chat provider: **ollama** (`qwen2.5:7b` better ~seconds/call on CPU,
   `qwen2.5:3b` faster) or **Claude Code** via provider-prefixed model refs (`claude:sonnet`,
   `claude:haiku`, bare `claude` = CLI default). `JUDGE_MODEL`/`ASK_MODEL`/`TIER2_MODEL`/
-  `GRADE_MODEL` env take either form. Embeddings always need ollama (`nomic-embed-text`).
+  `GRADE_MODEL` env take either form. Embeddings need ollama (`nomic-embed-text`) unless `EMBED_MODEL` says Cloudflare.
 - CI: `cargo test` on push/PR (`.github/workflows/ci.yml`), with a pgvector service. The Postgres tests need
   `--features memory-cli/postgres,memory-store/postgres` and `MEM_TEST_DATABASE_URL`; without the URL they skip.
 
@@ -173,14 +177,16 @@ better instead of guessing, so **anything a change does that could matter must b
     (hits cut because even the top was under the floor), `below` (that top's score), `elsewhere`
     (ids shown from scopes not active here), `keyword` (the BM25 share the ranking ran with, 0 = off
     or lexical), `lifted` (shown in-scope ids that embeddings alone would have left out of the list).
-    `top` is the first hit's plain cosine.
+    `top` is the first hit's plain cosine. `embedder` = the embedding model; `no_vector` = why the query got none
+    (busy|spent|down|refused|setup).
   - expand: `id`, `neighbors`, `from` (hit|neighbor|cold), `rank`, `depth`, `recall`.
     These chain into drill-downs.
   - remember: `scope`, `kind`, `prejudge` (accepted|rejected|unavailable), `linked`, `supersedes`,
     `waited` (ms in line for its turns), `again` (the same memory was already on file, so nothing was written).
   - `busy` on a recall, remember or ask: a server turned it away (`backlog.rs`). `mem stats` counts it as neither
     a recall nor a memory written.
-  - embed (a server's vectors for saved memories, made after the answer): `embedded`, `failed`.
+  - embed (a server's vectors for saved memories, made after the answer, or `mem embed`): `embedder`, `embedded`,
+    `refused` (texts the model won't take), `failed`, `why` (as `no_vector`, or store).
   - rate: `recall`, `labels` [{rank,id,label}], `verdict`, `note`.
   - hook: `event`, `fired`, `held`, `chars`, plus per feature; the plan hook adds `leads` (lead ids
     filed by this call) and `asked` (lead ids whose closing asked what came of it).
@@ -215,6 +221,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - mcp: calls by tool, refused calls, sign-ins
   - server: times it slept, hours awake
   - load: calls turned away busy, repeated saves, recalls by words only, memories embedded afterwards, model failures
+  - embedder: recalls whose query got no vector, by why
   - claude: startup sign-ins as the Fly machine, failures
   - ask and forget counts
 

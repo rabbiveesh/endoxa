@@ -515,6 +515,7 @@ struct Group {
     busy: usize,         // calls a server turned away, too many at once
     again: usize,        // saves of what was already on file
     by_words: usize,     // recalls over MCP that had no vector for the query
+    no_vector: BTreeMap<String, usize>, // recalls whose query got no vector, by why
     embedded: u64,       // memories a server embedded after answering
     embed_ms: u64,
     embed_failed: usize, // times the model didn't answer it
@@ -678,6 +679,9 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
         g.busy += usize::from(e["busy"] == true);
         g.again += usize::from(e["again"] == true);
         g.by_words += usize::from(e["cmd"] == "recall" && e["mode"] == "lexical" && e["via"] == "mcp");
+        if let Some(why) = e["no_vector"].as_str() {
+            *g.no_vector.entry(why.to_string()).or_default() += 1;
+        }
         match e["cmd"].as_str().unwrap_or("") {
             "embed" => {
                 g.embedded += e["embedded"].as_u64().unwrap_or(0);
@@ -905,6 +909,10 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 "  load      {} call(s) turned away busy · {} repeated save(s) · {} recall(s) by words only · {} memories embedded afterwards in {:.0}s · model failed {} times",
                 g.busy, g.again, g.by_words, g.embedded, g.embed_ms as f64 / 1000.0, g.embed_failed
             );
+        }
+        if !g.no_vector.is_empty() {
+            let why: Vec<String> = g.no_vector.iter().map(|(w, n)| format!("{w} {n}")).collect();
+            println!("  embedder  {} recall(s) without the embedding model: {}", g.no_vector.values().sum::<usize>(), why.join(", "));
         }
         if g.claude_signins[0] > 0 {
             println!("  claude    signed in as the Fly machine at {} starts · {} failed", g.claude_signins[0] - g.claude_signins[1], g.claude_signins[1]);

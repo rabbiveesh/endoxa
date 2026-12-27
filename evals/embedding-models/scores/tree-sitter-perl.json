@@ -1,0 +1,27 @@
+{
+  "corpus": "tree-sitter-perl",
+  "gemma": [
+    "h0kih9hlm6h6",
+    "lfi9mejehoid",
+    "h9hmhfhmhogt"
+  ],
+  "qwen": [
+    "6ffg646ggt69",
+    "g19circe93bb",
+    "698g6x5t9s6r"
+  ],
+  "ms": {
+    "gemmaDocs": 569,
+    "qwenDocs": 901,
+    "gemma": [
+      326,
+      391,
+      424
+    ],
+    "qwen": [
+      412,
+      215,
+      450
+    ]
+  }
+}

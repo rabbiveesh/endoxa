@@ -108,8 +108,8 @@ fn clean(q: &dyn Queue, dir: &Path, did: &mut Did) -> Result<(), String> {
     while q.backlog()?.open > 0 && start.elapsed() < Duration::from_secs(600) {
         std::thread::sleep(Duration::from_millis(500));
     }
-    if backlog::embed_missing(dir) {
-        return Err("the embedding model didn't answer".into());
+    if let Some(why) = backlog::embed_missing(dir) {
+        return Err(format!("embedding stopped: {why}"));
     }
 
     let mut at: Value = side.read(NOTE)?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
@@ -167,17 +167,17 @@ fn scope_of(store: &dyn Store, dir: &Path, id: &str) -> Result<Option<(Vec<Strin
 
 /// Has anything near `id` made it stale, or it them? False when the judge didn't answer.
 fn sweep(store: &dyn Store, side: &dyn Side, dir: &Path, id: &str, did: &mut Did) -> Result<bool, String> {
-    let model = memory_embed::Ollama::from_env();
+    let emb = memory_embed::Embedder::from_env();
     let Some((g, vectors, scopes)) = gently(did, || {
         let Some((scopes, scope)) = scope_of(store, dir, id)? else { return Ok(None) };
-        let (g, v) = store.near(&scope, &model.model, id, NEAR)?;
+        let (g, v) = store.near(&scope, emb.model(), id, NEAR)?;
         Ok(Some((g, v, scopes)))
     })?
     else {
         return Ok(true);
     };
     let sg = strict_graph(&g, &scopes);
-    let sweeper = Sweeper { threshold: crate::SWEEP_DEFAULT_THRESHOLD };
+    let sweeper = Sweeper { threshold: emb.tuning().near };
     let mut pairs = sweeper.candidates(&sg, &sg.defeated(), &vectors, &HashSet::new(), None);
     pairs.retain(|c| c.older == id || c.newer == id);
     // A pair judged once is never judged again, so an edge someone took back stays taken back.
@@ -195,8 +195,8 @@ fn sweep(store: &dyn Store, side: &dyn Side, dir: &Path, id: &str, did: &mut Did
     let (props, st) = sweeper.run(
         &sg,
         &new,
-        &mut |o, n| crate::sweep_propose(&model.url, &proposer, o, n),
-        &mut |o, n| crate::sweep_refute(&model.url, &refuter, o, n),
+        &mut |o, n| crate::sweep_propose(&proposer, o, n),
+        &mut |o, n| crate::sweep_refute(&refuter, o, n),
         &mut |key, verdict, why| {
             // A confirmed pair goes on record once its edge exists: cut off in between, it is judged again.
             if verdict != "confirmed" {
@@ -228,10 +228,10 @@ fn ledger(older: &str, newer: &str) -> String {
 
 /// Look for a connection between `id` and the memories least like it.
 fn dream(store: &dyn Store, dir: &Path, id: &str, did: &mut Did) -> Result<(), String> {
-    let model = memory_embed::Ollama::from_env().model;
+    let emb = memory_embed::Embedder::from_env();
     let Some((g, vectors, scopes)) = gently(did, || {
         let Some((scopes, scope)) = scope_of(store, dir, id)? else { return Ok(None) };
-        let (g, v) = store.far(&scope, &model, id, NEAR)?;
+        let (g, v) = store.far(&scope, emb.model(), id, NEAR)?;
         Ok(Some((g, v, scopes)))
     })?
     else {

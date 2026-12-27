@@ -1,0 +1,3399 @@
+{
+"docs": [
+{
+"id": "d0",
+"corpus": "composr",
+"slug": "composr-doc-defects",
+"cur": true,
+"text": "Smaller objective README defect: the README shows the git-hook templates and says they're 'exactly what install-hooks writes', but the shown templates omit the `# managed by composr install-hooks` marker line that the real constants (src/main.rs, HOOK_MARKER) write as line 2 \u2014 the marker is load-bearing (it's how re-running install-hooks recognizes and overwrites its own hooks)."
+},
+{
+"id": "d1",
+"corpus": "composr",
+"slug": "content-hash-is-plain",
+"cur": false,
+"text": "The composer.lock content-hash is a straightforward hash of composer.json bytes that composr can recompute directly."
+},
+{
+"id": "d2",
+"corpus": "composr",
+"slug": "content-hash-needs-php-shape",
+"cur": true,
+"text": "VERDICT: the content hash must match composer's PHP-specific key normalization + serialization to be compatible \u2014 a plain byte hash mismatched. composr had to implement a PHP-compatible composer.json content hash."
+},
+{
+"id": "d3",
+"corpus": "composr",
+"slug": "delegate-all-post-autoload",
+"cur": false,
+"text": "The whole post-autoload-dump lifecycle event (including Laravel's package:discover) is handled by delegating to a `composer run-script` subprocess."
+},
+{
+"id": "d4",
+"corpus": "composr",
+"slug": "doc-strict-plugins-default-inert",
+"cur": false,
+"text": "Per the README's flag reference, the default plugin behavior is to 'install plugins as inert files and warn' (and `--strict-plugins` aborts instead)."
+},
+{
+"id": "d5",
+"corpus": "composr",
+"slug": "extraction-is-bottleneck",
+"cur": true,
+"text": "After the first run, zip extraction (~14s, parallelized via rayon) DOMINATES cold-cold wall-clock \u2014 bound by disk metadata throughput and the largest single archive. Classmap walking is off the critical path once the cache is warm."
+},
+{
+"id": "d6",
+"corpus": "composr",
+"slug": "goal-byte-equivalence",
+"cur": true,
+"text": "HARD correctness bar: composr's output (vendor tree, autoload bootstrap, packages.php, plugin artifacts) must be BYTE-EQUIVALENT to composer's, verified by golden tests against a real composer in the integration suite."
+},
+{
+"id": "d7",
+"corpus": "composr",
+"slug": "goal-cold-start-path",
+"cur": true,
+"text": "composr deliberately targets the COLD-START install path \u2014 the dist-download + autoload- bootstrap + Laravel package:discover that composer spends ~30-70s on \u2014 not a general composer reimplementation. It speeds up the slow parts and defers the rest."
+},
+{
+"id": "d8",
+"corpus": "composr",
+"slug": "hybrid-mode-philosophy",
+"cur": true,
+"text": "Hybrid mode: composr does NOT reimplement composer's EventDispatcher. When a script event contains a class-method handler (Foo\\Bar::baz), it shells out to `composer run- script <event>` for that one event \u2014 correctness over coverage."
+},
+{
+"id": "d9",
+"corpus": "composr",
+"slug": "lpt-partition-extract",
+"cur": false,
+"text": "Zip extraction partitions archives into huge/small buckets and schedules them separately for balanced parallelism."
+},
+{
+"id": "d10",
+"corpus": "composr",
+"slug": "native-autoload-bootstrap",
+"cur": true,
+"text": "composr generates the full autoload bootstrap natively when missing (autoload.php, ClassLoader.php, autoload_real.php, autoload_static.php, the four data files, platform_check.php, LICENSE), and bundles composer/composer's InstalledVersions.php (MIT). When the bootstrap is already in place it fast-paths and just patches the classmap."
+},
+{
+"id": "d11",
+"corpus": "composr",
+"slug": "native-post-autoload",
+"cur": true,
+"text": "Two narrowing exceptions handle Laravel natively: ComposerScripts::postAutoloadDump (the known clearCompiled handler) is skipped, and `@php artisan package:discover` is replaced by native `composr discover`. When those fire and the rest are plain shell/php, post- autoload-dump runs with ZERO composer subprocesses."
+},
+{
+"id": "d12",
+"corpus": "composr",
+"slug": "pest-plugin-is-inert",
+"cur": false,
+"text": "pest-plugin is an INERT composer-plugin \u2014 installing its files is enough; its composer- side install hook has no observable install-time effect, so composr can skip it."
+},
+{
+"id": "d13",
+"corpus": "composr",
+"slug": "pest-plugin-not-inert",
+"cur": true,
+"text": "VERDICT: pest-plugin is NOT inert. Without writing vendor/pest-plugins.json, Pest's runtime Loader returns [] and EVERY Pest plugin (Coverage, Bail, Cache, Retry, Snapshot, Parallel, pest-plugin-arch, \u2026) SILENTLY no-ops. composr had to natively replicate the codegen."
+},
+{
+"id": "d14",
+"corpus": "composr",
+"slug": "plugin-policy-three-tier",
+"cur": true,
+"text": "composr classifies composer-plugins three ways: NATIVELY-REPLICATED (pest-plugin, tbachert/spi \u2014 byte-equal codegen ported to Rust, gated on config.allow-plugins), INERT (install files only \u2014 php-http/discovery, pest sub-plugins, phpstan/extension- installer), and UNKNOWN (force a per-event `composer run-script` delegation). `--strict- plugins` refuses any plugin in the lock."
+},
+{
+"id": "d15",
+"corpus": "composr",
+"slug": "plugins-all-delegated",
+"cur": false,
+"text": "Every composer-plugin is handled by delegating to `composer run-script`; composr natively replicates none of them."
+},
+{
+"id": "d16",
+"corpus": "composr",
+"slug": "r-composr-trajectory",
+"cur": true,
+"text": "composr's trajectory: a one-shot `dump-autoload -o` speedup -> a full lock-driven `composer install` replacement (native autoload + Laravel discover) -> native plugin replication -> a published 1.0 crate. The unchanging throughline: kill cold-start composer subprocess calls while staying byte-equivalent to composer."
+},
+{
+"id": "d17",
+"corpus": "composr",
+"slug": "rename-dumpr-to-composr",
+"cur": true,
+"text": "When it grew past dump-autoload the tool was renamed autoload-dumpr -> composr ('vowels not included'); the bare `composr` command stays an alias for `dump-autoload` for back- compat, and the autoload-dumpr binary alias was dropped at 0.3.0."
+},
+{
+"id": "d18",
+"corpus": "composr",
+"slug": "scope-dumpr",
+"cur": false,
+"text": "composr was born (as 'autoload-dumpr') with a tiny scope: a Rust replacement for ONLY `composer dump-autoload -o` \u2014 rewrite vendor/composer/autoload_classmap.php and patch autoload_static.php, byte-equivalent to composer. Nothing else."
+},
+{
+"id": "d19",
+"corpus": "composr",
+"slug": "scope-installer",
+"cur": false,
+"text": "Scope EXPLODED in a single day (2026-05-07) into a full `composer install` replacement: lock-driven parallel download -> extract -> native autoload bootstrap -> scripts, with path-type packages, hybrid mode, and native Laravel package:discover. Renamed autoload- dumpr -> composr."
+},
+{
+"id": "d20",
+"corpus": "composr",
+"slug": "scope-plugin-replication",
+"cur": false,
+"text": "Scope expanded to NATIVE PLUGIN REPLICATION: rather than always delegating composer- plugin hooks, composr ports specific plugins to Rust with byte-equal output (pest- plugin, tbachert/spi), and adds a `composr git-hook` subcommand plus an extraction perf- tuning pass."
+},
+{
+"id": "d21",
+"corpus": "composr",
+"slug": "scope-released",
+"cur": true,
+"text": "Current scope: a PUBLISHED 1.0 crate on crates.io with publish-on-tag CI \u2014 a production tool that installs two real production-shape Laravel codebases byte-equivalently to composer, with 0 composer subprocess calls on a cold install."
+},
+{
+"id": "d22",
+"corpus": "composr",
+"slug": "single-par-iter-extract",
+"cur": true,
+"text": "Extraction dropped the huge/small partition for a single LPT par_iter, and further trims overhead: dedup parent mkdirs, skip chmod for 0o644 entries, async-trash old install dirs in a detached child."
+},
+{
+"id": "d23",
+"corpus": "composr",
+"slug": "two-layer-classmap-cache",
+"cur": true,
+"text": "Two classmap caches stack: a PER-PACKAGE shared cache keyed (package_name, dist.reference) at $XDG_CACHE_HOME/composr/classmap/... that survives `rm -rf vendor`, and a PER-FILE mtime cache (vendor/composer/.classmap-cache.bin) for the root + uncacheable (path/no-reference) packages. Together a changed-one-file install is sub- second."
+},
+{
+"id": "d24",
+"corpus": "composr",
+"slug": "unknown-plugins-delegate-not-inert",
+"cur": true,
+"text": "VERDICT: FALSE. The default for UNKNOWN plugins is to DELEGATE each lifecycle event to `composer run-script` (so their subscribers fire) \u2014 not to install them as inert files. The README's own 'Plugin policy' section says exactly this; the parenthetical on the `--strict-plugins` line contradicts it and the code (src/install.rs unknown-plugin delegation path)."
+},
+{
+"id": "d25",
+"corpus": "helix",
+"slug": "assoc-word-variants",
+"cur": true,
+"text": "The Assoc enum (used to map cursor positions through ChangeSet edits) has special AfterWord and BeforeWord variants that snap to word boundaries during insertions, in addition to the plain Before/After/Sticky variants."
+},
+{
+"id": "d26",
+"corpus": "helix",
+"slug": "binary-name-hx",
+"cur": true,
+"text": "The compiled binary is named `hx`, not `helix`."
+},
+{
+"id": "d27",
+"corpus": "helix",
+"slug": "calver-versioning",
+"cur": true,
+"text": "The project uses CalVer (YY.MM.0) since at least version 23.03. The workspace version at HEAD is 24.7.0."
+},
+{
+"id": "d28",
+"corpus": "helix",
+"slug": "changeset-ops",
+"cur": true,
+"text": "A ChangeSet is a sequence of three operations: Retain(n), Delete(n), and Insert(Tendril). It tracks both the required input length and the resulting output length."
+},
+{
+"id": "d29",
+"corpus": "helix",
+"slug": "ci-github-actions",
+"cur": true,
+"text": "CI runs on GitHub Actions; workflows are defined in .github/workflows/."
+},
+{
+"id": "d30",
+"corpus": "helix",
+"slug": "compositor-component-trait",
+"cur": true,
+"text": "The Compositor is a layered UI system where each UI element implements the Component trait (handle_event, render, cursor, required_size). EventResult can carry a deferred Callback closure."
+},
+{
+"id": "d31",
+"corpus": "helix",
+"slug": "config-dir-location",
+"cur": true,
+"text": "User configuration is loaded from a platform-specific config directory via `helix_loader::initialize_config_file`; there is no hard-coded path like `~/.config/helix` in main.rs."
+},
+{
+"id": "d32",
+"corpus": "helix",
+"slug": "default-indent-tabs",
+"cur": true,
+"text": "New documents default to tab-based indentation; the constant DEFAULT_INDENT is IndentStyle::Tabs."
+},
+{
+"id": "d33",
+"corpus": "helix",
+"slug": "editor-documents-btreemap",
+"cur": true,
+"text": "The Editor stores all open Documents in a BTreeMap keyed by DocumentId, and the layout tree in a separate Tree struct."
+},
+{
+"id": "d34",
+"corpus": "helix",
+"slug": "event-system-sync-hooks",
+"cur": true,
+"text": "Synchronous hooks in helix-event run immediately on the calling thread and can modify editor state in-place. They cannot store their own state. For stateful or async needs, AsyncHook is required."
+},
+{
+"id": "d35",
+"corpus": "helix",
+"slug": "find-completion-range-fixed",
+"cur": true,
+"text": "The correct `find_completion_range` in replace mode extends `end` by counting word chars starting from the cursor position without any skip or +1 adjustment."
+},
+{
+"id": "d36",
+"corpus": "helix",
+"slug": "find-completion-range-off-by-one-old",
+"cur": false,
+"text": "Before July 2024, `find_completion_range` in helix-lsp overcounted the end position in replace mode by one: it did `.skip(1)` before `.take_while(char_is_word)` and then added +1, producing a range end that was one character too far."
+},
+{
+"id": "d37",
+"corpus": "helix",
+"slug": "helix-lsp-types-extracted",
+"cur": true,
+"text": "Since July 2024 helix-lsp uses its own helix-lsp-types crate instead of the third-party lsp-types crate, giving the project control over LSP type definitions."
+},
+{
+"id": "d38",
+"corpus": "helix",
+"slug": "helix-stdx-created-jan-2024",
+"cur": true,
+"text": "The helix-stdx crate (stdlib extensions for rope, path, and env utilities) was carved out from helix-core in January 2024."
+},
+{
+"id": "d39",
+"corpus": "helix",
+"slug": "history-tree-not-linear",
+"cur": true,
+"text": "Undo history is a branching tree of Revisions, not a flat stack. Each Revision has a parent index and a `last_child` pointer, enabling `:earlier`/`:later` time-travel navigation."
+},
+{
+"id": "d40",
+"corpus": "helix",
+"slug": "hunch-mode-tristate",
+"cur": true,
+"text": "The Mode enum in helix-view has exactly three variants (Normal, Select, Insert); there is no separate Command or Pending mode unlike some other modal editors."
+},
+{
+"id": "d41",
+"corpus": "helix",
+"slug": "hunch-ts-injection-costly",
+"cur": true,
+"text": "Injection layer computation is likely the dominant cost during incremental re-parse of large files with many embedded languages (e.g. HTML with embedded JS and CSS)."
+},
+{
+"id": "d42",
+"corpus": "helix",
+"slug": "jumplist-backward-bug-fixed",
+"cur": true,
+"text": "The jumplist backward-at-capacity bug was confirmed by a code review fix: `push_impl` now returns the number of entries removed from the front, and `backward` applies `saturating_sub` to keep `self.current` aligned."
+},
+{
+"id": "d43",
+"corpus": "helix",
+"slug": "jumplist-backward-bug-old",
+"cur": false,
+"text": "Before June 2024, jumping backward through the jumplist when the list was at capacity would produce incorrect positions because `self.current` was not adjusted when entries were dropped from the front."
+},
+{
+"id": "d44",
+"corpus": "helix",
+"slug": "jumplist-capacity-30",
+"cur": true,
+"text": "Each View's JumpList has a fixed capacity of 30 entries. When full and a new jump is pushed, the oldest entry is silently discarded."
+},
+{
+"id": "d45",
+"corpus": "helix",
+"slug": "language-config-deny-unknown",
+"cur": true,
+"text": "LanguageConfiguration structs are deserialized with `deny_unknown_fields`, so adding an unrecognized key to a `[[language]]` block in languages.toml causes a hard config parse error."
+},
+{
+"id": "d46",
+"corpus": "helix",
+"slug": "license-mpl2",
+"cur": true,
+"text": "Helix is licensed under the Mozilla Public License 2.0, not MIT or Apache-2."
+},
+{
+"id": "d47",
+"corpus": "helix",
+"slug": "lsp-default-offset-utf16",
+"cur": true,
+"text": "The default LSP offset encoding is UTF-16, as mandated by the LSP specification base. The OffsetEncoding enum defaults to Utf16."
+},
+{
+"id": "d48",
+"corpus": "helix",
+"slug": "lsp-edits-sorted-stable",
+"cur": true,
+"text": "LSP text edits are stable-sorted by start position before being applied, because some servers (notably Omnisharp) send them in reverse order and stable sort preserves equal- position edit ordering."
+},
+{
+"id": "d49",
+"corpus": "helix",
+"slug": "nucleo-fuzzy-picker",
+"cur": true,
+"text": "The file/symbol picker uses the nucleo crate (v0.5.0) for fuzzy matching, not a home- grown algorithm or the older skim library."
+},
+{
+"id": "d50",
+"corpus": "helix",
+"slug": "per-view-selection",
+"cur": true,
+"text": "Each Document stores a separate Selection per ViewId, not one global selection. A document open in two splits can have independent cursor positions."
+},
+{
+"id": "d51",
+"corpus": "helix",
+"slug": "r3-backspace-original",
+"cur": true,
+"text": "Backspace on an empty command-prompt line should only delete (no-op at empty), never abort the prompt"
+},
+{
+"id": "d52",
+"corpus": "helix",
+"slug": "r3-backspace-verdict1",
+"cur": false,
+"text": "Backspace on an empty prompt should abort the prompt, matching muscle-memory for shell- like inputs"
+},
+{
+"id": "d53",
+"corpus": "helix",
+"slug": "r3-backspace-verdict2",
+"cur": true,
+"text": "The backspace-aborts-empty-prompt change was wrong: the old no-op behaviour was less surprising, and Ctrl-C / Esc are sufficient abort paths"
+},
+{
+"id": "d54",
+"corpus": "helix",
+"slug": "r3-corrob-workspace-merged",
+"cur": true,
+"text": "Corroborated by two independent observations (Cargo.toml [workspace] + the helix-* directory layout): Helix is a multi-crate Cargo workspace (helix-core / -view / -term / -lsp / -tui / ...)."
+},
+{
+"id": "d55",
+"corpus": "helix",
+"slug": "r3-corrob-workspace-via-cargo",
+"cur": true,
+"text": "Helix is a Cargo workspace; its members are declared in the root Cargo.toml [workspace] list (helix-core, helix-view, helix-term, helix-lsp, helix-tui, and more)."
+},
+{
+"id": "d56",
+"corpus": "helix",
+"slug": "r3-corrob-workspace-via-dirs",
+"cur": true,
+"text": "Helix's code is split across multiple crates: the helix-* directories at the repo root (helix-core, helix-view, helix-term, helix-lsp, helix-tui, ...) are the workspace's member crates."
+},
+{
+"id": "d57",
+"corpus": "helix",
+"slug": "r3-diagnostics-global-handler-a",
+"cur": true,
+"text": "Diagnostics display should use a single global handler; non-focused views should simply not apply cursor-line-specific rendering"
+},
+{
+"id": "d58",
+"corpus": "helix",
+"slug": "r3-diagnostics-per-view-handler-b",
+"cur": true,
+"text": "Each View currently carries its own DiagnosticsHandler because a global handler would require an entity-component refactor of View and Document that is too large to do now"
+},
+{
+"id": "d59",
+"corpus": "helix",
+"slug": "r3-lsp-spec-compliance-a",
+"cur": true,
+"text": "Helix should fully comply with the LSP spec for line terminators (\\n, \\r\\n, \\r only), mapping positions correctly for all LSP servers"
+},
+{
+"id": "d60",
+"corpus": "helix",
+"slug": "r3-lsp-spec-compliance-b",
+"cur": true,
+"text": "Helix does not fully comply with the LSP spec for line terminators because its unicode- linebreak feature recognises additional line-break characters beyond \\n/\\r\\n/\\r"
+},
+{
+"id": "d61",
+"corpus": "helix",
+"slug": "r3-survivor-lsp-async-subprocess",
+"cur": true,
+"text": "Helix communicates with language servers by spawning each server as a child process and driving the JSON-RPC protocol asynchronously over the process stdin/stdout pipes"
+},
+{
+"id": "d62",
+"corpus": "helix",
+"slug": "r3-survivor-ropey-text",
+"cur": true,
+"text": "Helix uses the ropey crate as its sole text-storage data structure; text is never stored as a plain String or byte Vec during editing"
+},
+{
+"id": "d63",
+"corpus": "helix",
+"slug": "r3-survivor-selection-model",
+"cur": true,
+"text": "Selections are the primary editing construct in helix: even a single cursor is an empty single-range Selection with anchor and head positions"
+},
+{
+"id": "d64",
+"corpus": "helix",
+"slug": "r3-survivor-ts-incremental",
+"cur": true,
+"text": "Helix uses tree-sitter with incremental re-parsing on every edit: edits are translated to InputEdit structs and the tree is updated in-place rather than re-parsed from scratch"
+},
+{
+"id": "d65",
+"corpus": "helix",
+"slug": "reduced-core-data-model",
+"cur": true,
+"text": "The helix-core data model is: documents are Ropes; edits are ChangeSets composed of Retain/Delete/Insert operations; the Selection is a non-empty list of (anchor,head) Ranges with gap indexing; and all three are unified into Transactions for atomic application."
+},
+{
+"id": "d66",
+"corpus": "helix",
+"slug": "reduced-lsp-integration-design",
+"cur": true,
+"text": "Helix's LSP integration sorts server edits into start-position order (stable since 2024-07), uses UTF-16 offset encoding by default, and owns its own lsp-types crate (helix-lsp-types) since July 2024 for long-term LSP protocol control."
+},
+{
+"id": "d67",
+"corpus": "helix",
+"slug": "rope-starts-with-fixed",
+"cur": true,
+"text": "The correct implementation of `RopeSliceExt::starts_with` slices the first `text.len()` bytes (not `len - text.len()`) and compares to the input `text`."
+},
+{
+"id": "d68",
+"corpus": "helix",
+"slug": "rope-starts-with-wrong-slice",
+"cur": false,
+"text": "Before September 2024, `RopeSliceExt::starts_with` was silently wrong: it sliced `len - text.len()` bytes from the front instead of the first `text.len()` bytes, so it was actually testing the wrong region of the rope."
+},
+{
+"id": "d69",
+"corpus": "helix",
+"slug": "rope-text-storage",
+"cur": true,
+"text": "Text content is stored as a ropey::Rope with SIMD acceleration enabled. helix-core re- exports it directly: `pub use ropey::{Rope, RopeBuilder, RopeSlice}`."
+},
+{
+"id": "d70",
+"corpus": "helix",
+"slug": "scope-async-hook-system",
+"cur": true,
+"text": "Since December 2023 the project has a formal async hook/event system in the helix-event crate, replacing ad-hoc polling patterns for LSP completion, signature help, etc."
+},
+{
+"id": "d71",
+"corpus": "helix",
+"slug": "scope-initial-single-file",
+"cur": false,
+"text": "At inception (2020-05-20) the project was a single-crate prototype with a CodeMirror- inspired ChangeSet core and crossterm-based terminal I/O."
+},
+{
+"id": "d72",
+"corpus": "helix",
+"slug": "scope-lsp-compositor-added",
+"cur": false,
+"text": "By December 2020 the project had gained a Compositor abstraction for layered UI, basic LSP lifecycle support, and the Document/Editor split."
+},
+{
+"id": "d73",
+"corpus": "helix",
+"slug": "selection-gap-indexing",
+"cur": true,
+"text": "Range anchor and head positions use gap (between-char) indexing: index 0 is before the first char, index N is after the last char. Ranges are inclusive-left, exclusive-right."
+},
+{
+"id": "d74",
+"corpus": "helix",
+"slug": "selection-never-empty",
+"cur": true,
+"text": "A Selection always contains at least one Range (the primary). The SmallVec is allocated inline for the common single-selection case."
+},
+{
+"id": "d75",
+"corpus": "helix",
+"slug": "syntax-uses-hop-slotmap-layers",
+"cur": true,
+"text": "The Syntax struct stores injection layers in a HopSlotMap keyed by LayerId. The root layer is always present; child injection layers are added for embedded languages."
+},
+{
+"id": "d76",
+"corpus": "helix",
+"slug": "tendril-is-smartstring",
+"cur": true,
+"text": "The Tendril type used in ChangeSet Inserts is SmartString<LazyCompact>, not the tendril crate. This provides inline small-string optimization."
+},
+{
+"id": "d77",
+"corpus": "helix",
+"slug": "transaction-wraps-changeset",
+"cur": true,
+"text": "A Transaction combines a ChangeSet with an optional explicit Selection override. Applying a Transaction only changes the Rope content; it does NOT automatically update the Selection."
+},
+{
+"id": "d78",
+"corpus": "helix",
+"slug": "ts-match-limit",
+"cur": true,
+"text": "Query cursors are limited to 256 matches (`TREE_SITTER_MATCH_LIMIT = 256`) to prevent catastrophic backtracking in complex queries on large files."
+},
+{
+"id": "d79",
+"corpus": "helix",
+"slug": "ts-parse-timeout-500ms",
+"cur": true,
+"text": "Tree-sitter parses are capped at 500ms (500,000 microseconds). If the timeout fires, the parse aborts and the syntax tree is left in a partial state."
+},
+{
+"id": "d80",
+"corpus": "helix",
+"slug": "ts-parser-thread-local",
+"cur": true,
+"text": "The tree-sitter Parser is stored as a thread-local RefCell (PARSER), not in any shared state. This avoids locks but means the parser is single-use per thread."
+},
+{
+"id": "d81",
+"corpus": "perl-lsp",
+"slug": "arch-four-layers",
+"cur": true,
+"text": "perl-lsp is four layers, data flows DOWN only: LSP adapter (symbols.rs/backend.rs) -> cross-file (module_index/_resolver/_cache) -> builder (builder.rs) -> data model (file_analysis.rs)."
+},
+{
+"id": "d82",
+"corpus": "perl-lsp",
+"slug": "builder-infer-expression-type",
+"cur": false,
+"text": "Type inference is performed by Builder::infer_expression_type plus Builder.resolved_returns, walking expressions at build time and storing materialized InferredTypes."
+},
+{
+"id": "d83",
+"corpus": "perl-lsp",
+"slug": "coarse-memo-key-unsound-diamond",
+"cur": true,
+"text": "VERDICT (soundness review, fixed 2026-06-03): the coarse memo key was UNSOUND. ReturnExpr::Receiver substitutes the FULL receiver, so one shared MethodOnClass{Parent, m} attachment reached with ClassName('Foo') then ClassName('Bar') served Foo's memoized answer to Bar \u2014 a SILENT wrong type. The cycle-guard could share the coarse key (collision\u2192None, conservative) but a memo returning a substantive value on it could not. Fix: key the receiver on full structural identity."
+},
+{
+"id": "d84",
+"corpus": "perl-lsp",
+"slug": "coderef-return-edge",
+"cur": true,
+"text": "CodeRef carries a return_edge so sub-literal callable types survive variable rebinding; `\\&foo` and `$cb->()` are first-class typed expressions."
+},
+{
+"id": "d85",
+"corpus": "perl-lsp",
+"slug": "dedup-normalizes-keys",
+"cur": true,
+"text": "VERDICT: FALSE \u2014 no such bug. key_for_sort normalizes BOTH FileKey::Path(p) and FileKey::Url(u) to the same PathBuf (u.to_file_path(), falling back to PathBuf::from(u.as_str())), so Url/Path for one file sort ADJACENTLY and file_key_eq (also via key_for_sort) treats them equal; dedup_by removes them correctly."
+},
+{
+"id": "d86",
+"corpus": "perl-lsp",
+"slug": "dispatch-always-resolvable",
+"cur": false,
+"text": "Given an invocant type, a method call's dispatch target can essentially always be resolved; when unsure, a best-effort guess at the target is fine."
+},
+{
+"id": "d87",
+"corpus": "perl-lsp",
+"slug": "doc-max-fold-debug-only",
+"cur": false,
+"text": "Per CLAUDE.md, `MAX_FOLD_ITERATIONS = 64` is a DEBUG-ONLY safety net for the type- inference fold."
+},
+{
+"id": "d88",
+"corpus": "perl-lsp",
+"slug": "doc-parse-stdin-double-dash",
+"cur": false,
+"text": "To pipe a snippet to the parser you run `perl-lsp --parse --` \u2014 per CLAUDE.md, `--` reads from stdin (`echo '...' | perl-lsp --parse --`)."
+},
+{
+"id": "d89",
+"corpus": "perl-lsp",
+"slug": "doc-test-count-stale",
+"cur": true,
+"text": "README.md states `cargo test  # 317 unit tests`, but the figure is stale: `cargo test -- --list` enumerates far more (~801 reported by a sweep). A hardcoded count in prose drifts the moment a test is added \u2014 a TRUE observation that the documented number is wrong."
+},
+{
+"id": "d90",
+"corpus": "perl-lsp",
+"slug": "edges-not-values",
+"cur": true,
+"text": "Bag invariant: mirror facts between attachments via Edge(target), NEVER re-push a materialized InferredType onto an edge-reachable attachment as a 'cache' \u2014 the registry's edge-chase IS the canonical flow; a parallel materialized store drifts."
+},
+{
+"id": "d91",
+"corpus": "perl-lsp",
+"slug": "error-recovery-stable-outline",
+"cur": true,
+"text": "perl-lsp degrades gracefully on broken parses: it recovers structural declarations from tree-sitter ERROR nodes and keeps a STABLE outline across parse degradation \u2014 because mid-typing you routinely bork the tree."
+},
+{
+"id": "d92",
+"corpus": "perl-lsp",
+"slug": "frameworks-are-rhai-plugins",
+"cur": true,
+"text": "Framework intelligence ships as bundled Rhai plugins with EMIT hooks (on_use / on_function_call / on_method_call \u2014 parse-time, declarative, return Vec<EmitAction>) and QUERY hooks (on_signature_help / on_completion \u2014 cursor-time, imperative). Plugin sources are fingerprinted, so editing one invalidates the cross-file cache."
+},
+{
+"id": "d93",
+"corpus": "perl-lsp",
+"slug": "frameworks-were-hardcoded",
+"cur": false,
+"text": "Framework intelligence (Moo/Moose/Mojo::Base/DBIC accessor synthesis) is implemented as hardcoded Rust logic inside the builder."
+},
+{
+"id": "d94",
+"corpus": "perl-lsp",
+"slug": "haiku-dedup-fails-mixed-key",
+"cur": false,
+"text": "refs_to's dedup_by does NOT remove duplicates when the same file appears as both FileKey::Url and FileKey::Path, because key_for_sort differentiates them so they sort non-adjacently and dedup_by only drops consecutive equals \u2014 i.e. duplicate refs survive (a bug)."
+},
+{
+"id": "d95",
+"corpus": "perl-lsp",
+"slug": "haiku-refs-nonopen-single-scan",
+"cur": false,
+"text": "In refs_to with RoleMask::VISIBLE, a workspace module that is NOT open has collect_from_analysis called exactly once (the DEPENDENCY phase only)."
+},
+{
+"id": "d96",
+"corpus": "perl-lsp",
+"slug": "haiku-transitive-parents-break-guard",
+"cur": false,
+"text": "In transitive_parents, with 21 direct parents and no grandparents, exactly 21 parents appear and the loop terminates via the `if depth > 20 { break; }` guard firing on iteration 22."
+},
+{
+"id": "d97",
+"corpus": "perl-lsp",
+"slug": "honest-miss-over-guessing",
+"cur": true,
+"text": "VERDICT: guessing a dispatch target when the invocant is unresolved produced WRONG go- to-definition jumps. NAV now records an HONEST-MISS instead \u2014 a wrong jump is worse than no jump, so 'best-effort guess' was actively harmful."
+},
+{
+"id": "d98",
+"corpus": "perl-lsp",
+"slug": "max-fold-runs-in-release",
+"cur": true,
+"text": "VERDICT: FALSE. The fold has a `debug_assert!` (dev-only) AND a separate unconditional `if iters >= MAX_FOLD_ITERATIONS { eprintln!(\"...bailing out...\"); break; }` that runs in RELEASE too \u2014 the code's own comment even calls it 'the all-builds safety net'. CLAUDE.md's 'debug-only' contradicts the code and the code's comment."
+},
+{
+"id": "d99",
+"corpus": "perl-lsp",
+"slug": "memo-coarse-receiver-key-sound",
+"cur": false,
+"text": "The cold-start type-query memo can key its receiver slot by InferredType VARIANT only (collapsing every ClassName(_) to one tag) and stay sound \u2014 the existing cycle-guard already shares that coarse key safely, so the result memo can reuse it."
+},
+{
+"id": "d100",
+"corpus": "perl-lsp",
+"slug": "nav-dispatch-target-edge",
+"cur": true,
+"text": "Navigation stores a resolved dispatch-target edge on MethodCall refs (invocant->target) and records an HONEST-MISS when it cannot resolve \u2014 it does not guess a target."
+},
+{
+"id": "d101",
+"corpus": "perl-lsp",
+"slug": "parametric-types-resultset",
+"cur": true,
+"text": "DBIC ResultSet column completion resolves through resultset_class discovery + RowOf projection emission \u2014 and the rule lives on InferredType::hash_key_class() (a property of the type), NOT a method-name allowlist like {search, find}."
+},
+{
+"id": "d102",
+"corpus": "perl-lsp",
+"slug": "parse-cli-debug",
+"cur": true,
+"text": "Standing rule for tree-sitter-perl work: inspect the CST with `perl-lsp --parse <file|-->` (reads stdin with --) instead of guessing node kinds/fields."
+},
+{
+"id": "d103",
+"corpus": "perl-lsp",
+"slug": "parse-stdin-is-single-dash",
+"cur": true,
+"text": "VERDICT: FALSE. The stdin sentinel is a SINGLE dash: `cli_parse` does `if path == \"-\"` (src/main.rs:1105), and the binary's own usage help even prints \"(`-` reads from stdin)\" (line 150). `--parse --` would try to open a file literally named `--`. CLAUDE.md is wrong about its own debugging command."
+},
+{
+"id": "d104",
+"corpus": "perl-lsp",
+"slug": "perl-gen-importbase",
+"cur": true,
+"text": "perl-gen/ reads an Import::Base kit's @IMPORT_MODULES / %IMPORT_BUNDLES tables and emits a ready-to-commit Rhai plugin, so the LSP understands shop-specific `use Co::Base -Class` import boilerplate."
+},
+{
+"id": "d105",
+"corpus": "perl-lsp",
+"slug": "plugin-namespace-ownership",
+"cur": true,
+"text": "Plugin-synthesized content is owned by PluginNamespace, NOT Perl classes; cross-file lookup goes through ModuleIndex::for_each_entity_bridged_to(class, ...) \u2014 no parallel reverse indexes (the retired class_content_index / modules_with_class_content were exactly that mistake)."
+},
+{
+"id": "d106",
+"corpus": "perl-lsp",
+"slug": "r-adversarial-harvest-finding",
+"cur": true,
+"text": "Adversarial-harvest finding (18 snippets, 36 claims, both perl-lsp and tree-sitter- perl): the underpowered model was CORRECT ~83% even on deliberately tricky code. Its errors clustered not in local reasoning but where the trap needed knowledge OUTSIDE the snippet \u2014 a skip in a different phase, a normalization in a different fn, tree-sitter's GLR conflict semantics. Failure modes seen: right-answer-wrong-mechanism (0.99 conf), under-counting work, and TWO invented-bugs-that-don't-exist (0.98/0.95 conf)."
+},
+{
+"id": "d107",
+"corpus": "perl-lsp",
+"slug": "r-perl-lsp-trajectory",
+"cur": true,
+"text": "perl-lsp's trajectory: single-file LSP -> cross-file -> typed -> framework-aware -> extensible Rhai-plugin platform -> navigation/graph-walking platform. Each era strictly expanded scope, while a few hard rules (single tree-sitter consumer, witness-bag- canonical, no special-casing) kept the core from sprawling as features piled on."
+},
+{
+"id": "d108",
+"corpus": "perl-lsp",
+"slug": "refs-nonopen-scans-twice",
+"cur": true,
+"text": "VERDICT: FALSE. A not-open workspace module is scanned TWICE \u2014 once in the WORKSPACE phase (covered_paths only excludes OPEN files) and again in the DEPENDENCY phase, which has no covered_paths skip. Both phases run collect_from_analysis independently."
+},
+{
+"id": "d109",
+"corpus": "perl-lsp",
+"slug": "rule-builder-sole-ts-consumer",
+"cur": true,
+"text": "HARD RULE: all tree-sitter CST traversal happens inside build() \u2014 builder.rs is the ONLY tree-sitter consumer. Nothing else walks nodes, calls child_by_field_name, or uses TreeCursor; everyone else queries FileAnalysis."
+},
+{
+"id": "d110",
+"corpus": "perl-lsp",
+"slug": "rule-comment-why-not-history",
+"cur": true,
+"text": "Comment discipline (Veesh's, in CLAUDE.md): comments explain WHY \u2014 invariants, ordering constraints, trade-offs, ADR pointers \u2014 and NEVER narrate history ('used to be X', 'D3 added', 'the staircase deleted'). Git remembers; describe what is, not what changed."
+},
+{
+"id": "d111",
+"corpus": "perl-lsp",
+"slug": "rule-no-special-casing",
+"cur": true,
+"text": "HARD-WON RULE: never special-case for a particular shape \u2014 method-name allowlists, base- class equality checks, real-vs-synthetic branches, per-name lookup tables in core \u2014 you are ALWAYS wrong, because the enumerated list is always incomplete. Encode the 'wants behavior X' property on the type/value/witness itself so consumers ask the value, never the shape."
+},
+{
+"id": "d112",
+"corpus": "perl-lsp",
+"slug": "scope-crossfile",
+"cur": false,
+"text": "Scope expanded to CROSS-FILE: module resolution via a background resolver thread (@INC + cpanfile), a per-project SQLite cache, unresolved-function diagnostics and auto-import code actions. Still no real type inference."
+},
+{
+"id": "d113",
+"corpus": "perl-lsp",
+"slug": "scope-frameworks",
+"cur": false,
+"text": "Scope expanded to FRAMEWORK INTELLIGENCE + INHERITANCE: Moo/Moose/Mojo::Base/DBIC/perl-5.38-`class` accessor synthesis, inheritance/role/mixin/component chain walking, constant folding + dynamic dispatch, POD via tree-sitter-pod, workspace indexing, CLI analysis tools (`--check`), 10-type semantic tokens. Frameworks are hardcoded in Rust."
+},
+{
+"id": "d114",
+"corpus": "perl-lsp",
+"slug": "scope-mvp",
+"cur": false,
+"text": "perl-lsp is a SINGLE-FILE Perl language server on tree-sitter-perl + tower-lsp: scope- aware rename, completion, goto-def, hover, hash-key intelligence and signature help, all within one open file. No cross-file resolution, no type inference."
+},
+{
+"id": "d115",
+"corpus": "perl-lsp",
+"slug": "scope-nav-platform",
+"cur": true,
+"text": "Current scope: a NAVIGATION / graph-walking platform \u2014 unified role-tagged FileStore + `refs_to` resolution, stored dispatch-target edges on method calls, export-surface folding (%EXPORT_TAGS), and perl-gen for Import::Base kit plugins \u2014 on top of the CLI analysis toolkit and editor distribution (VS Code auto-download)."
+},
+{
+"id": "d116",
+"corpus": "perl-lsp",
+"slug": "scope-plugin-platform",
+"cur": false,
+"text": "Scope SHIFTED from 'an LSP with hardcoded frameworks' to 'an extensible analysis PLATFORM': framework intelligence became Rhai plugins (fingerprinted, user-droppable into $PERL_LSP_PLUGIN_DIR), and type inference was reorganized around a single canonical witness bag."
+},
+{
+"id": "d117",
+"corpus": "perl-lsp",
+"slug": "scope-typed",
+"cur": false,
+"text": "Scope expanded to TYPE INFERENCE: an InferredType lattice from literals/operators/constructors/return values, cross-file return-type and hash-key propagation, hover + inlay type display. No annotations needed \u2014 types are inferred from use."
+},
+{
+"id": "d118",
+"corpus": "perl-lsp",
+"slug": "sqlite-module-cache",
+"cur": true,
+"text": "Cross-file resolution is backed by a per-project SQLite cache at ~/.cache/perl- lsp/<hash>/modules.db (bincode+zstd FileAnalysis blobs, schema v9). An EXTRACT_VERSION bump triggers priority re-resolution without dropping the table; nuke it via `perl-lsp --clear-cache [<root>]`, never rm -rf."
+},
+{
+"id": "d119",
+"corpus": "perl-lsp",
+"slug": "subprocess-isolation-needed",
+"cur": false,
+"text": "Module parsing MUST run in isolated subprocesses so a parser crash or a pathological file can't take down the language server."
+},
+{
+"id": "d120",
+"corpus": "perl-lsp",
+"slug": "subprocess-isolation-removed",
+"cur": true,
+"text": "VERDICT: subprocess isolation was REMOVED (#14). The IPC + serialization overhead was real and the crash-isolation worry never materialized; in-process parsing with Rayon (274-file Mojolicious in 204ms) is both faster and simpler."
+},
+{
+"id": "d121",
+"corpus": "perl-lsp",
+"slug": "transitive-parents-ends-on-empty-stack",
+"cur": true,
+"text": "VERDICT: partly wrong \u2014 the COUNT is right (21 out, depth=21) but the MECHANISM is wrong: with no grandparents the stack empties after 21 pops, so `while let Some(p) = stack.pop()` ends normally; the `if depth > 20 { break; }` guard NEVER fires here. Right answer, wrong reason \u2014 at 0.99 confidence."
+},
+{
+"id": "d122",
+"corpus": "perl-lsp",
+"slug": "witness-bag-canonical",
+"cur": true,
+"text": "Type inference has ONE source of truth: the witness bag. Production is bag.push(...); consumption is a ReducerRegistry query. There is no second source. Adding type behavior = adding a reducer; never write InferredType directly or build a parallel query helper."
+},
+{
+"id": "d123",
+"corpus": "perl-openapi-client",
+"slug": "after-build-tx-event",
+"cur": true,
+"text": "The after_build_tx event fires after request construction and validation; the $tx at that point may be a synthetic error tx or a real one. The operationId is stored in $tx->req->env->{operationId}."
+},
+{
+"id": "d124",
+"corpus": "perl-openapi-client",
+"slug": "autogenerated-op-verdict",
+"cur": true,
+"text": "As of commit 7f2b011 (1.08/1.09), routes without operationId are no longer skipped; they get an autogenerated method name derived from the HTTP method and path, making all routes accessible."
+},
+{
+"id": "d125",
+"corpus": "perl-openapi-client",
+"slug": "autogenerated-operation-id",
+"cur": true,
+"text": "Since 1.08, when an OpenAPI path lacks an operationId, a method is autogenerated using the pattern {method}_{path} with path template params replaced by underscore and all non-word chars converted to underscore."
+},
+{
+"id": "d126",
+"corpus": "perl-openapi-client",
+"slug": "base-url-current-delegate",
+"cur": true,
+"text": "Since 1.01, base_url delegates to validator->base_url->clone if the validator supports it, falling back to defaults of http://localhost; this correctly handles both v2 and v3 specs."
+},
+{
+"id": "d127",
+"corpus": "perl-openapi-client",
+"slug": "base-url-old-v2-manual",
+"cur": false,
+"text": "Before 1.01, base_url was computed by manually reading /schemes, /host, /basePath from the validator \u2014 this broke silently for OpenAPI v3 specs which use 'servers' instead."
+},
+{
+"id": "d128",
+"corpus": "perl-openapi-client",
+"slug": "bnb-returns-client-on-async",
+"cur": true,
+"text": "Generated non-blocking (callback) methods return $self (the client), not the transaction, so chaining is possible. Blocking calls return the $tx directly."
+},
+{
+"id": "d129",
+"corpus": "perl-openapi-client",
+"slug": "call-croaks-no-such-operation",
+"cur": true,
+"text": "call() croaks with '[OpenAPI::Client] No such operationId' for unknown operation IDs; call_p() rejects the promise instead of croaking."
+},
+{
+"id": "d130",
+"corpus": "perl-openapi-client",
+"slug": "ci-github-actions",
+"cur": true,
+"text": "CI runs via GitHub Actions on ubuntu-latest and windows-latest for Perl 5.16, 5.26, and 5.32."
+},
+{
+"id": "d131",
+"corpus": "perl-openapi-client",
+"slug": "client-side-error-detection",
+"cur": true,
+"text": "Callers can distinguish whether an error came from the client-side validator or from the server by checking $tx->remote_address; it is set only for genuine HTTP responses."
+},
+{
+"id": "d132",
+"corpus": "perl-openapi-client",
+"slug": "coerce-default-booleans-numbers-strings",
+"cur": true,
+"text": "The default coerce setting is 'booleans,numbers,strings', applied via JSON::Validator's coerce() at class-generation time."
+},
+{
+"id": "d133",
+"corpus": "perl-openapi-client",
+"slug": "collection-format-type-check-bug",
+"cur": true,
+"text": "The initial collectionFormat implementation in 1.05 would die with 'Use of uninitialized value' when a param had no 'type' key, because it used $param->{type} eq 'array' without a defined check."
+},
+{
+"id": "d134",
+"corpus": "perl-openapi-client",
+"slug": "deepobject-name-undef-protocol",
+"cur": true,
+"text": "JSON::Validator passes an undefined $name to the query callback when it wants the entire params hash to reconstruct a deepObject or form/explode object parameter; failing to handle this caused dropped query params and an uninitialized-value warning."
+},
+{
+"id": "d135",
+"corpus": "perl-openapi-client",
+"slug": "dynamic-subclass-per-spec",
+"cur": true,
+"text": "Each distinct specification URL causes a unique dynamically-generated subclass of OpenAPI::Client to be created via eval and Mojo::Util::monkey_patch; these subclasses are cached so repeated new() calls with the same URL reuse them."
+},
+{
+"id": "d136",
+"corpus": "perl-openapi-client",
+"slug": "entry-point-client-pm",
+"cur": true,
+"text": "The single entry-point source file for the library is lib/OpenAPI/Client.pm; there is also lib/Mojolicious/Command/openapi.pm for the CLI."
+},
+{
+"id": "d137",
+"corpus": "perl-openapi-client",
+"slug": "hunch-no-response-validation",
+"cur": true,
+"text": "The client probably does not validate HTTP responses against the OpenAPI spec's response schemas \u2014 only request parameters are validated."
+},
+{
+"id": "d138",
+"corpus": "perl-openapi-client",
+"slug": "license-artistic-2",
+"cur": true,
+"text": "The project is licensed under the Artistic License version 2.0."
+},
+{
+"id": "d139",
+"corpus": "perl-openapi-client",
+"slug": "module-name-openapi-client",
+"cur": true,
+"text": "The CPAN distribution is named OpenAPI-Client and the main package is OpenAPI::Client."
+},
+{
+"id": "d140",
+"corpus": "perl-openapi-client",
+"slug": "prereqs-json-validator-mojolicious-plugin",
+"cur": true,
+"text": "Runtime dependencies are JSON::Validator >= 5.09 and Mojolicious::Plugin::OpenAPI >= 5.05; the plugin is required even for client-only use because it provides the validate_request() implementation on the schema object."
+},
+{
+"id": "d141",
+"corpus": "perl-openapi-client",
+"slug": "promise-error-with-code-resolves",
+"cur": true,
+"text": "In the _p (promise) methods, if validation fails and the synthetic error tx has an HTTP code (i.e., code 400), the promise RESOLVES with the tx rather than rejecting \u2014 only errors without an HTTP code cause rejection."
+},
+{
+"id": "d142",
+"corpus": "perl-openapi-client",
+"slug": "r3-baseurl-doc-original",
+"cur": true,
+"text": "The 'Custom server URL' POD originally showed only the in-place mutation style: $client->base_url->host('other.server.com') with no constructor-time string form."
+},
+{
+"id": "d143",
+"corpus": "perl-openapi-client",
+"slug": "r3-baseurl-doc-verdict1",
+"cur": false,
+"text": "PR #33 (commit 0d648f7) corrected the POD by replacing the mutation-only example with a constructor-first pattern: my $client = OpenAPI::Client->new(...); $client->base_url(Mojo::URL->new(...));"
+},
+{
+"id": "d144",
+"corpus": "perl-openapi-client",
+"slug": "r3-baseurl-doc-verdict2",
+"cur": true,
+"text": "Commit 590d721 reverted PR #33's change outright, then commit 200c2d5 re-wrote the docs to show all three patterns (Mojo::URL constructor arg, string constructor arg, and post- construction mutation) and actually wired up string-to-Mojo::URL coercion in new()."
+},
+{
+"id": "d145",
+"corpus": "perl-openapi-client",
+"slug": "r3-body-content-key-wins",
+"cur": true,
+"text": "When the body param name is NOT in $params, the %content hash generators take precedence \u2014 meaning body data can legitimately flow through %content (e.g., json =>, body =>, xml =>) bypassing the $params hash entirely."
+},
+{
+"id": "d146",
+"corpus": "perl-openapi-client",
+"slug": "r3-body-param-key-wins",
+"cur": true,
+"text": "When a body parameter name matches a key in $params, that value wins unconditionally and is promoted to $content{json}, even if the caller also passes an explicit json=> or body=> in %content."
+},
+{
+"id": "d147",
+"corpus": "perl-openapi-client",
+"slug": "r3-generated-class-cached",
+"cur": true,
+"text": "Generated subclasses are cached: calling new() with the same spec URL twice reuses the already-generated class rather than regenerating it."
+},
+{
+"id": "d148",
+"corpus": "perl-openapi-client",
+"slug": "r3-transactor-name-set-once",
+"cur": true,
+"text": "The Mojo::UserAgent transactor name is set to 'Mojo-OpenAPI (Perl)' exactly once in new(), and only when the caller did not inject a pre-built ua instance."
+},
+{
+"id": "d149",
+"corpus": "perl-openapi-client",
+"slug": "r3-ua-lazy-singleton",
+"cur": true,
+"text": "The `ua` attribute has been a lazy singleton (one Mojo::UserAgent per client instance, created on first access) since the initial 2017-08-18 conversion commit."
+},
+{
+"id": "d150",
+"corpus": "perl-openapi-client",
+"slug": "r3-url-to-class-md5-threshold",
+"cur": true,
+"text": "The URL\u2192class-name conversion uses an MD5 hash only for spec URLs longer than 110 characters; shorter URLs are sanitized directly to Perl identifier form."
+},
+{
+"id": "d151",
+"corpus": "perl-openapi-client",
+"slug": "reducer-core-design",
+"cur": true,
+"text": "The fundamental design is: one class per spec URL (cached), methods generated by monkey- patching, all request validation done client-side before any HTTP call, with a symmetric blocking/non-blocking/promise API."
+},
+{
+"id": "d152",
+"corpus": "perl-openapi-client",
+"slug": "reducer-evolution-pattern",
+"cur": true,
+"text": "The project's evolution follows a consistent pattern: a feature is added for v2 only, then breaks or silently fails for v3, then a fix commit addresses the v3 case."
+},
+{
+"id": "d153",
+"corpus": "perl-openapi-client",
+"slug": "scope-swagger-only",
+"cur": false,
+"text": "The project started as a Swagger 2.0-only client; OpenAPI v3 was not supported."
+},
+{
+"id": "d154",
+"corpus": "perl-openapi-client",
+"slug": "scope-v2-and-v3",
+"cur": true,
+"text": "The project supports both OpenAPI v2 and v3 via JSON::Validator::Schema::OpenAPIv2 and ::OpenAPIv3; the validator() method returns the appropriate subclass."
+},
+{
+"id": "d155",
+"corpus": "perl-openapi-client",
+"slug": "scope-v2-only-api",
+"cur": false,
+"text": "The project supports OpenAPI v2 only; the JSON::Validator API is used directly without schema-type dispatch."
+},
+{
+"id": "d156",
+"corpus": "perl-openapi-client",
+"slug": "subclass-fixed-parent-ref",
+"cur": true,
+"text": "Since 1.04, new() receives $parent (the calling class) and passes it to _generate_class(); generated packages inherit from $parent, enabling proper subclassing and Moo/Moose role application."
+},
+{
+"id": "d157",
+"corpus": "perl-openapi-client",
+"slug": "subclass-hardwired-to-base",
+"cur": false,
+"text": "Before 1.04, dynamically-generated subclasses were hardwired to inherit from OpenAPI::Client itself (via a $BASE constant), making it impossible to subclass OpenAPI::Client and have the generated methods belong to the subclass."
+},
+{
+"id": "d158",
+"corpus": "perl-openapi-client",
+"slug": "transactor-fix-verdict",
+"cur": true,
+"text": "The correct method name is add_generator() (singular); the earlier doc used add_generators() (plural) which was wrong and fixed in commit ce23aa2."
+},
+{
+"id": "d159",
+"corpus": "perl-openapi-client",
+"slug": "validation-errors-return-400-tx",
+"cur": true,
+"text": "When client-side validation of request parameters fails, no HTTP request is sent; instead _build_tx() synthesizes a fake Mojo::Transaction::HTTP with a 400 status code and a JSON body containing the errors."
+},
+{
+"id": "d160",
+"corpus": "perl-openapi-client",
+"slug": "validator-is-class-global",
+"cur": true,
+"text": "The JSON::Validator::Schema object returned by validator() is per-class (shared among all instances constructed from the same spec), not per-instance."
+},
+{
+"id": "d161",
+"corpus": "perl-openapi-client",
+"slug": "version-current-108",
+"cur": true,
+"text": "The current released version in the codebase is 1.08; version 1.09 is in progress (not yet released)."
+},
+{
+"id": "d162",
+"corpus": "perl-openapi-client",
+"slug": "wrong-missing-operation-skip",
+"cur": false,
+"text": "Routes without an operationId are silently skipped and no client method is generated for them, meaning you cannot call such endpoints."
+},
+{
+"id": "d163",
+"corpus": "perl-openapi-client",
+"slug": "wrong-transactor-method-name",
+"cur": false,
+"text": "The documentation for the custom content generator example used add_generators() (plural) which does not exist on Mojo::UserAgent::Transactor."
+},
+{
+"id": "d164",
+"corpus": "robot-game",
+"slug": "all-randomness-seeded",
+"cur": true,
+"text": "All randomness in domain functions is seeded. Domain functions take `&mut impl Rng`; tests use `SmallRng::seed_from_u64(42)`. There is no global RNG state."
+},
+{
+"id": "d165",
+"corpus": "robot-game",
+"slug": "band-blending-adr",
+"cur": true,
+"text": "Band progression uses a weighted probability distribution (ADR-001), not hard levels. `math_band` is a center of a bell-curve spread, not a wall."
+},
+{
+"id": "d166",
+"corpus": "robot-game",
+"slug": "binary-name",
+"cur": true,
+"text": "The WASM binary is named robot-buddy-game.wasm."
+},
+{
+"id": "d167",
+"corpus": "robot-game",
+"slug": "blob-url-leak-on-rapid-advance",
+"cur": true,
+"text": "In the JS prototype, ElevenLabs audio blob URLs were only revoked in `onended`, not when audio was interrupted by rapid dialogue advancement, causing a memory leak over long sessions."
+},
+{
+"id": "d168",
+"corpus": "robot-game",
+"slug": "boredom-min-2-entries",
+"cur": true,
+"text": "VERDICT: FALSE. The guard is `if entries.len() < 2 { return false; }`, so it proceeds with as few as 2 entries: prev1=entries[1], prev2=entries[0]. Two prior corrects is enough to return true; the minimum is 2, not 3."
+},
+{
+"id": "d169",
+"corpus": "robot-game",
+"slug": "ci-github-actions",
+"cur": true,
+"text": "CI runs on GitHub Actions: `cargo test`, WASM build, and deploy to GitHub Pages. No Node, no npm in CI."
+},
+{
+"id": "d170",
+"corpus": "robot-game",
+"slug": "cra-per-operation",
+"cur": true,
+"text": "CRA stage (Concrete/Representational/Abstract) is tracked independently per `Operation`, so a child can be Abstract for addition but still Concrete for division."
+},
+{
+"id": "d171",
+"corpus": "robot-game",
+"slug": "cra-promotes-after-3-consecutive",
+"cur": true,
+"text": "CRA stage advances after 3 consecutive no-hint, no-told-me correct answers at the same CRA stage for the same operation."
+},
+{
+"id": "d172",
+"corpus": "robot-game",
+"slug": "entry-point-main-rs",
+"cur": true,
+"text": "The game entry point is `robot-buddy-game/src/main.rs`, a thin macroquad shim that captures `FrameInput`, calls `Game::step`, then `Game::render`, and awaits `next_frame`."
+},
+{
+"id": "d173",
+"corpus": "robot-game",
+"slug": "follower-phases-through-entities",
+"cur": true,
+"text": "Player followers (Sparky, companion NPC) have `phase_through_entities: true`, letting them retrace the player's path through wandering NPCs without getting wedged. Walls still block them."
+},
+{
+"id": "d174",
+"corpus": "robot-game",
+"slug": "frustration-high-drops-band",
+"cur": true,
+"text": "A `FrustrationDetected { level: \"high\" }` event handled by `learner_reducer` drops `math_band` by 1, sets `wrongs_before_teach` to 1, reduces pace by 0.2, and tightens `spread_width`."
+},
+{
+"id": "d175",
+"corpus": "robot-game",
+"slug": "frustration-high-on-3-consecutive-wrong",
+"cur": true,
+"text": "Three or more consecutive wrong answers triggers `FrustrationLevel::High` with a `drop_band` recommendation, regardless of overall accuracy."
+},
+{
+"id": "d176",
+"corpus": "robot-game",
+"slug": "haiku-boredom-needs-3-entries",
+"cur": false,
+"text": "is_boredom_wrong requires at least 3 entries in the window (two prior corrects plus the current wrong) before it can return true."
+},
+{
+"id": "d177",
+"corpus": "robot-game",
+"slug": "haiku-resolve-yields-2",
+"cur": false,
+"text": "resolve_moves returns exactly 2 resolutions for the push scenario; the pushee's Stay intent is a no-op that adds no entry."
+},
+{
+"id": "d178",
+"corpus": "robot-game",
+"slug": "hunch-legacy-js-still-deployed",
+"cur": true,
+"text": "The vanilla-JS prototype is likely still deployed at rabbiveesh.github.io/robot-game even after the macroquad migration, since the CI workflow deploys from `main` and the migration is on a separate branch."
+},
+{
+"id": "d179",
+"corpus": "robot-game",
+"slug": "hunch-save-migration-incomplete",
+"cur": true,
+"text": "The `migrate_legacy` method for saves might not handle all old field shapes \u2014 the `math_band` migration only runs if the saved band differs from 1, which would silently fail to upgrade a player who legitimately has math_band=1."
+},
+{
+"id": "d180",
+"corpus": "robot-game",
+"slug": "kenken-confidence-resets-on-promotion",
+"cur": true,
+"text": "When a child is promoted to a larger KenKen grid size, `logic_confidence` resets to 0.5 to keep difficulty fair at the new level."
+},
+{
+"id": "d181",
+"corpus": "robot-game",
+"slug": "miniquad-pinned-commit",
+"cur": true,
+"text": "The workspace pins `miniquad` to a specific git commit (350cb91b6f13) that includes a macOS focus bug fix not yet in any tagged release, bypassing crates.io."
+},
+{
+"id": "d182",
+"corpus": "robot-game",
+"slug": "move-resolver-intent-order-priority",
+"cur": true,
+"text": "The `resolve_moves` function gives priority to the first intent when two entities target the same tile. The caller should pass intents in (Player, Sparky, NPCs) order so the player has frame-priority."
+},
+{
+"id": "d183",
+"corpus": "robot-game",
+"slug": "no-labels-shown-to-kids",
+"cur": true,
+"text": "The child never sees labels like 'Easy', 'Band 3', or skill levels. The adaptive system is invisible to children; only the parent dashboard exposes it."
+},
+{
+"id": "d184",
+"corpus": "robot-game",
+"slug": "no-timer-on-challenges",
+"cur": true,
+"text": "Children never see a countdown timer on math challenges. Response time is measured silently for the adaptive system but never displayed."
+},
+{
+"id": "d185",
+"corpus": "robot-game",
+"slug": "old-op-stats-was-flat",
+"cur": false,
+"text": "An agent working on the Rust+WASM bridge incorrectly assumed `OperationStats` could be serialized as a flat map using `#[serde(flatten)]`."
+},
+{
+"id": "d186",
+"corpus": "robot-game",
+"slug": "op-stats-nested-coarse-fine",
+"cur": true,
+"text": "The correct `OperationStats` serialization shape is `{ coarse: { add: {...}, ... }, fine: { add_single: {...}, ... } }` \u2014 a nested struct, not a flat map."
+},
+{
+"id": "d187",
+"corpus": "robot-game",
+"slug": "phonics-then-removed",
+"cur": true,
+"text": "Phonics challenges existed from day 1 of the project but were removed entirely on 2026-03-26 because text was deemed the wrong medium for that skill."
+},
+{
+"id": "d188",
+"corpus": "robot-game",
+"slug": "project-scope-v1-js-prototype",
+"cur": false,
+"text": "From project inception through 2026-03-28, the game was a vanilla-JS prototype: flat file structure, global mutable state, math plus phonics challenges, no build step."
+},
+{
+"id": "d189",
+"corpus": "robot-game",
+"slug": "project-scope-v2-rust-wasm-hybrid",
+"cur": false,
+"text": "From 2026-03-29 through 2026-04-25, the project was a Rust+WASM hybrid: domain logic in Rust compiled to WASM, presentation still in JS via an adapter bridge."
+},
+{
+"id": "d190",
+"corpus": "robot-game",
+"slug": "project-scope-v3-pure-rust",
+"cur": true,
+"text": "From 2026-04-26 onward, the project is pure Rust: domain crate + macroquad game crate, single WASM binary, no JS, no adapter, no JSON boundary at runtime."
+},
+{
+"id": "d191",
+"corpus": "robot-game",
+"slug": "promote-needs-4-attempts",
+"cur": true,
+"text": "Band promotion requires at least 4 attempts at the center band in the rolling window, not just hitting the accuracy threshold."
+},
+{
+"id": "d192",
+"corpus": "robot-game",
+"slug": "push-results-order",
+"cur": true,
+"text": "When a push succeeds, the pushee's `Granted` resolution is appended to `resolutions` BEFORE the pusher's `Granted`. The pushee's own `Stay` intent later collapses to `Stayed`."
+},
+{
+"id": "d193",
+"corpus": "robot-game",
+"slug": "pushable-mid-step-blocks",
+"cur": true,
+"text": "A pushable NPC that is mid-step (moving_to is Some) cannot be pushed even when pressure threshold is met. The pusher is blocked until the pushee settles."
+},
+{
+"id": "d194",
+"corpus": "robot-game",
+"slug": "r3-accuracy-promotion",
+"cur": true,
+"text": "Band promotion is accuracy-only; streak is a display counter with zero mechanical effect on promotion or demotion"
+},
+{
+"id": "d195",
+"corpus": "robot-game",
+"slug": "r3-band-blending",
+"cur": true,
+"text": "Difficulty is a weighted probability distribution centered on mathBand, not a hard level \u2014 the center is a magnet, not a wall"
+},
+{
+"id": "d196",
+"corpus": "robot-game",
+"slug": "r3-domain-pure",
+"cur": true,
+"text": "The domain crate is and will remain browser-agnostic: pure reducers, no IO, no macroquad, no extern C"
+},
+{
+"id": "d197",
+"corpus": "robot-game",
+"slug": "r3-hints-original",
+"cur": true,
+"text": "Dot-counting visuals on 2-wrong trigger are sufficient to teach addition/subtraction at any band"
+},
+{
+"id": "d198",
+"corpus": "robot-game",
+"slug": "r3-hints-verdict1",
+"cur": false,
+"text": "Dot-counting hints are broken and must be disabled \u2014 they do not scale past band 3"
+},
+{
+"id": "d199",
+"corpus": "robot-game",
+"slug": "r3-hints-verdict2",
+"cur": true,
+"text": "The disable of the hint system was itself wrong \u2014 the correct response was a proper CRA- aware re-implementation, not removal"
+},
+{
+"id": "d200",
+"corpus": "robot-game",
+"slug": "r3-save-backend-no-crosstest",
+"cur": true,
+"text": "LocalStorageBackend and InMemoryBackend share no automated cross-implementation contract test, relying on behavioral simplicity instead"
+},
+{
+"id": "d201",
+"corpus": "robot-game",
+"slug": "r3-seed-fragile",
+"cur": true,
+"text": "Hand-picked seeds break silently if any rng.gen() call is re-ordered before the tested path, hanging tests in wait_until"
+},
+{
+"id": "d202",
+"corpus": "robot-game",
+"slug": "r3-seed-stable",
+"cur": true,
+"text": "Hand-picked integer seeds give story tests deterministic, readable, and fast determinism without extra infrastructure"
+},
+{
+"id": "d203",
+"corpus": "robot-game",
+"slug": "race-condition-portal-entry",
+"cur": true,
+"text": "The JS prototype had a race condition on secret area entry: `GAME.state` was only set to `DIALOGUE` inside a 300ms `setTimeout`, leaving a window where the player could move and exit the map before the speech box appeared."
+},
+{
+"id": "d204",
+"corpus": "robot-game",
+"slug": "reducer-consensus-adaptive-invisible",
+"cur": true,
+"text": "The adaptive learning system is architecturally invisible to the child: assessment happens through gameplay, difficulty adjusts silently, and nothing in the UI exposes bands, CRA stages, or frustration levels to the player."
+},
+{
+"id": "d205",
+"corpus": "robot-game",
+"slug": "reducer-consensus-immutable-domain",
+"cur": true,
+"text": "All game domain state is immutable and event-sourced: every change produces a new state value rather than mutating the old one. This is enforced by Rust ownership, not discipline."
+},
+{
+"id": "d206",
+"corpus": "robot-game",
+"slug": "resolve-yields-3-stayed",
+"cur": true,
+"text": "VERDICT: FALSE. resolve_moves returns 3 resolutions \u2014 the test pushable_grants_pushee_and_pusher_when_destination_is_free asserts len==3. The pushed_this_frame check does NOT skip appending: it pushes MoveResolution::Stayed for the pushee's own intent and then continues, so a third entry r[2]=Stayed{Npc(1)} always appears."
+},
+{
+"id": "d207",
+"corpus": "robot-game",
+"slug": "rolling-window-size-20",
+"cur": true,
+"text": "The `RollingWindow` is fixed at `max_size = 20` entries for a new `LearnerProfile`."
+},
+{
+"id": "d208",
+"corpus": "robot-game",
+"slug": "save-backend-trait",
+"cur": true,
+"text": "Save persistence is abstracted behind a `SaveBackend` trait with two implementations: `LocalStorageBackend` (browser localStorage in WASM, /tmp files in native) and `InMemoryBackend` for tests."
+},
+{
+"id": "d209",
+"corpus": "robot-game",
+"slug": "storage-key",
+"cur": true,
+"text": "Save data is stored in browser localStorage under the key `robotBuddySaves`."
+},
+{
+"id": "d210",
+"corpus": "robot-game",
+"slug": "streak-display-only",
+"cur": true,
+"text": "The `streak` field in `LearnerProfile` is display-only \u2014 it has zero mechanical effect on band promotion or demotion."
+},
+{
+"id": "d211",
+"corpus": "robot-game",
+"slug": "test-count-62-plus-7",
+"cur": true,
+"text": "The test suite has 62 domain unit tests and 7 game integration tests, running as plain `cargo test` with no window or browser."
+},
+{
+"id": "d212",
+"corpus": "robot-game",
+"slug": "three-save-slots",
+"cur": true,
+"text": "The game has exactly 3 save slots, typed as `[Option<SaveData>; 3]`."
+},
+{
+"id": "d213",
+"corpus": "robot-game",
+"slug": "voice-answers-bypassed-reducer",
+"cur": false,
+"text": "An agent initially implemented voice answer submission by calling `recordResult` directly, bypassing the adapter's reducer and making voice practice invisible to the adaptive system."
+},
+{
+"id": "d214",
+"corpus": "robot-game",
+"slug": "voice-answers-must-go-through-adapter",
+"cur": true,
+"text": "Voice answer submission must go through the adapter reducer (`_submitVoiceAnswer`), not `recordResult` directly, so the adaptive system sees voice attempts as enriched events."
+},
+{
+"id": "d215",
+"corpus": "robot-game",
+"slug": "workspace-two-crates",
+"cur": true,
+"text": "The Cargo workspace has exactly two members: `robot-buddy-domain` (pure Rust library) and `robot-buddy-game` (macroquad binary)."
+},
+{
+"id": "d216",
+"corpus": "robot-game",
+"slug": "wrong-answers-natural-consequence",
+"cur": true,
+"text": "Wrong answers produce natural in-game consequences (Sparky's battery drains, door doesn't open) \u2014 never a red X or the word 'WRONG!'."
+},
+{
+"id": "d217",
+"corpus": "sql-abstract",
+"slug": "array-datatypes-option",
+"cur": true,
+"text": "The `array_datatypes => 1` constructor option changes the meaning of arrayrefs in INSERT/UPDATE: they are passed directly to DBI as array-type bind values instead of being interpreted as `[$sql, @bind]` literal SQL."
+},
+{
+"id": "d218",
+"corpus": "sql-abstract",
+"slug": "arrayref-first-element-modifier",
+"cur": true,
+"text": "If the first element of an arrayref value is `-and` or `-or`, it overrides the logic for that list: `{ col => ['-and', {'>'=>1}, {'<'=>5}] }` generates `col > ? AND col < ?`."
+},
+{
+"id": "d219",
+"corpus": "sql-abstract",
+"slug": "arrayref-means-or",
+"cur": true,
+"text": "Passing an arrayref as the value of a WHERE hash key generates OR-joined conditions: `{ col => ['a','b'] }` yields `col = ? OR col = ?`."
+},
+{
+"id": "d220",
+"corpus": "sql-abstract",
+"slug": "belch-puke-now-methods",
+"cur": true,
+"text": "Since August 2024 (commit be2ee60), `belch` and `puke` are method-style calls (`$self->belch(...)`) not plain function calls. Old code calling them as `belch(...)` still works due to the blessed-object check at the start."
+},
+{
+"id": "d221",
+"corpus": "sql-abstract",
+"slug": "between-requires-two-defined",
+"cur": true,
+"text": "`-between` requires exactly an arrayref of two defined values, or a single scalar/arrayref literal. Any other combination (one value, three values, undef in the pair) throws a fatal error."
+},
+{
+"id": "d222",
+"corpus": "sql-abstract",
+"slug": "dbic-compat-special-handling",
+"cur": true,
+"text": "SQL::Abstract has multiple DBIx::Class-specific compatibility shims: detecting `$class->isa('DBIx::Class::SQLMaker')` to set special flags like `warn_once_on_nest`, `disable_old_special_ops`, and a custom `select.where` clause renderer."
+},
+{
+"id": "d223",
+"corpus": "sql-abstract",
+"slug": "double-ref-literal-with-bind",
+"cur": true,
+"text": "A reference-to-arrayref (\\[\\$sql, @bind]) embeds literal SQL with placeholders: `{ col => \\[\"= func(?)\", $val] }` yields `col = func(?)` with $val bound."
+},
+{
+"id": "d224",
+"corpus": "sql-abstract",
+"slug": "empty-arrayref-sqlfalse",
+"cur": true,
+"text": "An empty arrayref value `{ col => [] }` generates the SQL false literal (default `0=1`), not broken SQL or an error."
+},
+{
+"id": "d225",
+"corpus": "sql-abstract",
+"slug": "empty-ne-is-true",
+"cur": true,
+"text": "VERDICT: inverted. _dwim_op_to_is() returns 0 for an inequality op, and the ternary is `... ? sqlfalse : sqltrue`, so 0 selects sqltrue \u2014 an empty `!=` array generates SQL TRUE (1=1), not FALSE. (The result is unintuitive, but the opposite of the claim.)"
+},
+{
+"id": "d226",
+"corpus": "sql-abstract",
+"slug": "entry-point-is-sqla-pm",
+"cur": true,
+"text": "The sole public API entry point is lib/SQL/Abstract.pm; all other files under lib/ are helpers, formatters, or test utilities."
+},
+{
+"id": "d227",
+"corpus": "sql-abstract",
+"slug": "expander-renderer-extension",
+"cur": true,
+"text": "The v2 extension system allows registering custom expanders (expr->AQT) and renderers (AQT->SQL) per node type, op, or clause via `expander()`, `op_expander()`, `clause_expander()`, and their wrap_ variants."
+},
+{
+"id": "d228",
+"corpus": "sql-abstract",
+"slug": "haiku-empty-ne-is-false",
+"cur": false,
+"text": "An empty-array inequality, `{ col => { '!=' => [] } }`, generates SQL FALSE (0=1)."
+},
+{
+"id": "d229",
+"corpus": "sql-abstract",
+"slug": "haiku-open-paren-adds",
+"cur": false,
+"text": "_open_outer_paren adds or ensures outer parentheses around the SQL string (it never strips them)."
+},
+{
+"id": "d230",
+"corpus": "sql-abstract",
+"slug": "hashref-multi-key-and",
+"cur": true,
+"text": "A hashref with more than one key in the WHERE position is always treated as AND regardless of the `logic` constructor option."
+},
+{
+"id": "d231",
+"corpus": "sql-abstract",
+"slug": "hunch-case-option-case-insensitive",
+"cur": true,
+"text": "The `case => 'lower'` constructor option likely causes ALL SQL keywords to be lowercased, not just a subset."
+},
+{
+"id": "d232",
+"corpus": "sql-abstract",
+"slug": "hunch-convert-wraps-both-sides",
+"cur": true,
+"text": "The `convert` option wraps both the column identifier AND the bind value in the specified SQL function, enabling symmetric case-insensitive comparisons."
+},
+{
+"id": "d233",
+"corpus": "sql-abstract",
+"slug": "in-operator-arrayref",
+"cur": true,
+"text": "The `-in` operator takes an arrayref: `{ col => { -in => [1,2,3] } }` yields `col IN (?,?,?)`. An empty arrayref generates sqlfalse (0=1); `-not_in => []` generates sqltrue (1=1)."
+},
+{
+"id": "d234",
+"corpus": "sql-abstract",
+"slug": "in-undef-was-wrong-pre-1-75",
+"cur": true,
+"text": "Before v1.75, SQL::Abstract silently generated incorrect SQL when an -in list contained undef. This was a known incorrect behavior."
+},
+{
+"id": "d235",
+"corpus": "sql-abstract",
+"slug": "inequality-op-or-array-warning",
+"cur": true,
+"text": "Using a multi-element arrayref with an inequality operator (!=, <>) without `-and` generates a warning because it produces an always-true 1=1."
+},
+{
+"id": "d236",
+"corpus": "sql-abstract",
+"slug": "injection-guard-checks",
+"cur": true,
+"text": "SQL::Abstract has an injection_guard check that throws an exception if a function name or unquoted column name matches a regex containing semicolons or `GO` keywords."
+},
+{
+"id": "d237",
+"corpus": "sql-abstract",
+"slug": "insert-sorts-hash-keys",
+"cur": true,
+"text": "When insert() or update() is given a hashref, keys are sorted alphabetically to produce deterministic SQL and bind order. The `values()` method returns binds in the same sorted order."
+},
+{
+"id": "d238",
+"corpus": "sql-abstract",
+"slug": "license-perl-artistic",
+"cur": true,
+"text": "The module is dual-licensed under the same terms as Perl itself (Artistic License or GPL), as declared in Makefile.PL."
+},
+{
+"id": "d239",
+"corpus": "sql-abstract",
+"slug": "module-name-sqlabstract",
+"cur": true,
+"text": "The Perl package is SQL::Abstract, version 2.000001 as of the latest release."
+},
+{
+"id": "d240",
+"corpus": "sql-abstract",
+"slug": "nest-deprecated",
+"cur": true,
+"text": "The `-nest` operator is deprecated and should not be used in new code. It was undocumented in 2010 and emits a warning when used."
+},
+{
+"id": "d241",
+"corpus": "sql-abstract",
+"slug": "open-outer-paren-for-sqlite",
+"cur": true,
+"text": "When a scalar-ref (literal SQL) is passed to `-in`, the module strips outer parentheses before re-wrapping them to avoid double-parens that confuse SQLite (`col IN ( (SELECT ...) )` vs `col IN (SELECT ...)`)."
+},
+{
+"id": "d242",
+"corpus": "sql-abstract",
+"slug": "open-paren-strips",
+"cur": true,
+"text": "VERDICT: FALSE \u2014 it does the OPPOSITE. _open_outer_paren iteratively STRIPS outer parens: it matches `^\\s*\\((.*)\\)\\s*$` and sets sql=inner, repeating until no full wrapper remains, so `(SELECT id FROM t)` becomes `SELECT id FROM t`. The name means 'opening up' (unwrapping), never adding."
+},
+{
+"id": "d243",
+"corpus": "sql-abstract",
+"slug": "project-scope-v1-hash-and",
+"cur": false,
+"text": "Since at least v1.50 (2008), hashrefs in WHERE clauses are ANDed by default (the `logic` option still defaults to OR for arrays, but hashref keys are always ANDed)."
+},
+{
+"id": "d244",
+"corpus": "sql-abstract",
+"slug": "project-scope-v1-hashref-or",
+"cur": true,
+"text": "In SQL::Abstract v1.x, hashrefs in WHERE clauses used OR as the default inter-key logic (matching the constructor default `logic => 'OR'`)."
+},
+{
+"id": "d245",
+"corpus": "sql-abstract",
+"slug": "project-scope-v2-aqt-arch",
+"cur": true,
+"text": "From 2019 onward, SQL::Abstract adopted an internal expr->AQT (Abstract Query Tree) two- phase architecture: expand_expr() produces a normalized AQT, render_aqt() turns it into SQL+bind."
+},
+{
+"id": "d246",
+"corpus": "sql-abstract",
+"slug": "quote-char-array-for-different-delimiters",
+"cur": true,
+"text": "The `quote_char` option accepts either a single character (used on both sides) or an arrayref of two characters [left, right] for databases like SQL Server that use `[column]` style quoting."
+},
+{
+"id": "d247",
+"corpus": "sql-abstract",
+"slug": "r3-array-or-default",
+"cur": true,
+"text": "Arrayref values in WHERE clauses are joined with OR by default."
+},
+{
+"id": "d248",
+"corpus": "sql-abstract",
+"slug": "r3-equality-quickfix-stale",
+"cur": true,
+"text": "The `equality_op`/`inequality_op` regex pair is a temporary quickfix introduced in 2007/2008 that should eventually be replaced by a more seasoned API, but has not been."
+},
+{
+"id": "d249",
+"corpus": "sql-abstract",
+"slug": "r3-inject-guard-compat",
+"cur": true,
+"text": "Guarding against parentheses in column names inside injection_guard would break many existing user hacks and is therefore not safe to add."
+},
+{
+"id": "d250",
+"corpus": "sql-abstract",
+"slug": "r3-inject-guard-complete",
+"cur": true,
+"text": "The injection_guard should detect parentheses in column names to prevent SQL injection via crafted column-name strings."
+},
+{
+"id": "d251",
+"corpus": "sql-abstract",
+"slug": "r3-nulls-original",
+"cur": true,
+"text": "SQL::Abstract ORDER BY only supports -asc/-desc; no NULLS placement control is provided."
+},
+{
+"id": "d252",
+"corpus": "sql-abstract",
+"slug": "r3-nulls-verdict1",
+"cur": false,
+"text": "NULLS FIRST/LAST is standard SQL (ISO/ANSI) and should be supported via -nulls => 'first'|'last' alongside -asc/-desc."
+},
+{
+"id": "d253",
+"corpus": "sql-abstract",
+"slug": "r3-nulls-verdict2",
+"cur": true,
+"text": "Despite being ISO/ANSI SQL, NULLS FIRST/LAST is not supported by enough databases to include in the default SQLA behavior; the feature should be reverted."
+},
+{
+"id": "d254",
+"corpus": "sql-abstract",
+"slug": "r3-sqlcase-inverted",
+"cur": true,
+"text": "The `case` option uses an inverted boolean: a truthy `case` means lowercase SQL, and the absence of `case` (or any non-'lower' value) means uppercase SQL."
+},
+{
+"id": "d255",
+"corpus": "sql-abstract",
+"slug": "r3-sqltrue-constants",
+"cur": true,
+"text": "The SQL literals for boolean true and false default to '1=1' and '0=1' respectively, and are configurable but unlikely to change in typical usage."
+},
+{
+"id": "d256",
+"corpus": "sql-abstract",
+"slug": "r3-unroll-blocks-roundtrip",
+"cur": true,
+"text": "Unconditional parenthesis unrolling in unparse() makes exact roundtrip testing impossible without monkey-patching, representing accumulated technical debt."
+},
+{
+"id": "d257",
+"corpus": "sql-abstract",
+"slug": "r3-unroll-useful",
+"cur": true,
+"text": "Automatic parenthesis unrolling in SQL::Abstract::Tree's unparse() is necessary for pretty-printing and should run unconditionally."
+},
+{
+"id": "d258",
+"corpus": "sql-abstract",
+"slug": "recurse-where-scalar-context-deprecated",
+"cur": true,
+"text": "Calling `_recurse_where` in scalar context is deprecated and emits a warning. DBIx::Class historically did this; the behavior is preserved but discouraged."
+},
+{
+"id": "d259",
+"corpus": "sql-abstract",
+"slug": "reduced-arrayref-or-semantics",
+"cur": true,
+"text": "The consistent rule throughout SQL::Abstract is: arrayrefs = OR, hashrefs = AND. This is the single mental model that explains all WHERE clause behavior, with `-and`/`-or` modifiers as the escape hatch."
+},
+{
+"id": "d260",
+"corpus": "sql-abstract",
+"slug": "reduced-literal-sql-forms",
+"cur": true,
+"text": "There are two forms of literal SQL: bare scalarref `\\$sql` (no bind, no injection protection) and ref-to-arrayref `\\[$sql, @bind]` (with bind values). Both bypass the injection_guard. The `-value` and `-ident` operators are the safe alternatives for column comparisons."
+},
+{
+"id": "d261",
+"corpus": "sql-abstract",
+"slug": "repo-on-github",
+"cur": true,
+"text": "The canonical upstream repository is at https://github.com/dbsrgits/sql-abstract.git (GitHub mirror of shadowcat.co.uk git)."
+},
+{
+"id": "d262",
+"corpus": "sql-abstract",
+"slug": "scalarref-literal-sql",
+"cur": true,
+"text": "A scalar reference (\\$sql) in a value position injects literal SQL without placeholders: `{ col => \\\"NOW()\" }` yields `col = NOW()`."
+},
+{
+"id": "d263",
+"corpus": "sql-abstract",
+"slug": "singular-reader-methods-broken-before-oct-2019",
+"cur": true,
+"text": "Before October 2019, calling `$sqla->expander('name')` (singular, one arg) as a read operation silently fell through to the plural setter path and did nothing useful instead of returning the current value."
+},
+{
+"id": "d264",
+"corpus": "sql-abstract",
+"slug": "subclass-comparison-ne-was-wrong",
+"cur": true,
+"text": "The coderef comparison using `ne` in subclass detection was buggy \u2014 commit de47ae7 fixed subsequent errors caused by the f8769bf refactor, revealing the ne comparison was fragile and led to mistakes."
+},
+{
+"id": "d265",
+"corpus": "sql-abstract",
+"slug": "undef-becomes-is-null",
+"cur": true,
+"text": "A hashref value of undef generates `IS NULL`: `{ col => undef }` yields `col IS NULL`. Similarly `{ col => {'!=', undef} }` yields `col IS NOT NULL`."
+},
+{
+"id": "d266",
+"corpus": "sql-abstract",
+"slug": "wrong-hunch-subclass-comparison-was-string-ne",
+"cur": false,
+"text": "Subclass override detection in `__maybe_setup_subclass_overrides` compared coderefs using string `ne`, which is safe because Perl coderef stringification is stable."
+},
+{
+"id": "d267",
+"corpus": "tree-sitter-perl",
+"slug": "grammar-glr-conflicts-not-structural",
+"cur": true,
+"text": "Genuine grammar ambiguities (e.g. preinc vs postinc, both prec 24) are resolved at PARSE TIME via declared GLR conflicts, not by structural exclusion: because `_term` includes `preinc_expression`, the parser DOES attempt `++$x` as a postinc whose operand is the preinc, and that branch just fails when no trailing `++` arrives. tree-sitter has NO rule-order tiebreaker \u2014 a same-precedence conflict with conflicting associativity is a build error, not a silently-ordered choice."
+},
+{
+"id": "d268",
+"corpus": "tree-sitter-perl",
+"slug": "haiku-heredoc-overflow-is-bug",
+"cur": false,
+"text": "The heredoc overflow path is a BUG: when the queue is full it overwrites the last slot without re-arming HEREDOC_START, violating the FSM initialization invariant."
+},
+{
+"id": "d269",
+"corpus": "tree-sitter-perl",
+"slug": "haiku-postinc-structurally-impossible",
+"cur": false,
+"text": "When parsing `++$x`, the parser picks preinc_expression because the prefix-operator- before-term structure matches only that rule; `++` cannot follow a term here, so postinc_expression is STRUCTURALLY IMPOSSIBLE and the declared conflict is essentially redundant."
+},
+{
+"id": "d270",
+"corpus": "tree-sitter-perl",
+"slug": "haiku-prec-rule-order-tiebreaker",
+"cur": false,
+"text": "Mixing prec.left and prec.right at the same numeric level inside one choice() is fine: the active alternative's associativity resolves the conflict, with RULE ORDER as the tiebreaker when both are active."
+},
+{
+"id": "d271",
+"corpus": "tree-sitter-perl",
+"slug": "heredoc-overflow-is-intentional",
+"cur": true,
+"text": "VERDICT: FALSE \u2014 not a bug. The 23-line comment at scanner.c:240 documents the overwrite as INTENTIONAL graceful degradation. HEREDOC_START needs no re-arming because the FSM is already in heredoc mode (START was set when count first hit 1); overflow just retargets the final terminator. Bounded-but-wrong by design, no desync."
+},
+{
+"id": "d272",
+"corpus": "tree-sitter-perl",
+"slug": "no-rule-order-tiebreaker",
+"cur": true,
+"text": "VERDICT: FALSE on the tiebreaker. tree-sitter has NO rule-order tiebreaker anywhere. A single active reduce's associativity resolves a shift/reduce cleanly, but if two same- precedence alternatives with conflicting associativity are both active reduces, the `_ => {}` arm in build_parse_table.rs fires (does nothing) and the conflict is left UNRESOLVED \u2014 a grammar build error, not an order-decided pick."
+},
+{
+"id": "d273",
+"corpus": "tree-sitter-perl",
+"slug": "postinc-is-glr-attempted",
+"cur": true,
+"text": "VERDICT: the conclusion is right but the reasoning is FALSE. postinc_expression is NOT structurally impossible for `++$x`: since `_term` includes `preinc_expression`, the GLR parser actively pursues a postinc whose operand is the whole preinc `++$x`, waiting for a trailing `++`/`--`; it fails only because none arrives. The conflict declaration at line 197 exists precisely because the ambiguity is real and must be resolved at runtime."
+},
+{
+"id": "d274",
+"corpus": "tree-sitter-perl",
+"slug": "scanner-heredoc-fifo-bounded",
+"cur": true,
+"text": "The external scanner queues pending heredocs in a bounded FIFO (HEREDOC_QUEUE_MAX = 8). On overflow it deliberately OVERWRITES the last slot rather than dropping \u2014 a DOCUMENTED graceful degradation: the first MAX-1 bodies parse correctly, the last greedily swallows the overflow (wrong but BOUNDED), and code after the block stays in sync. HEREDOC_START is primed only when the first heredoc is enqueued (count==1)."
+},
+{
+"id": "d275",
+"corpus": "tree-sitter-perl",
+"slug": "ts-perl-identity",
+"cur": true,
+"text": "tree-sitter-perl is the tree-sitter grammar for Perl: a generated parser from grammar.js plus a hand-written C external scanner (src/scanner.c) for the context-sensitive bits (heredocs, POD, quote-like, regex). perl-lsp is built on it (via the ts-parser-perl crate)."
+},
+{
+"id": "d276",
+"corpus": "tree-sitter-pod",
+"slug": "advance-c-side-effects-c",
+"cur": true,
+"text": "The ADVANCE_C macro both calls lexer->advance and updates the local variable 'c' to lexer->lookahead as a side effect."
+},
+{
+"id": "d277",
+"corpus": "tree-sitter-pod",
+"slug": "data-section-checked-before-start-command",
+"cur": true,
+"text": "TOKEN_DATA_SECTION must be checked before TOKEN_START_COMMAND in the scanner because inside a begin_paragraph the grammar expects _data_section first, and '=end' at column 0 would otherwise be consumed as a new command paragraph."
+},
+{
+"id": "d278",
+"corpus": "tree-sitter-pod",
+"slug": "entry-is-grammar-js",
+"cur": true,
+"text": "The grammar entry point is grammar.js; it defines all rules and declares the 10 external tokens consumed by scanner.c."
+},
+{
+"id": "d279",
+"corpus": "tree-sitter-pod",
+"slug": "escape-sequence-distinct-node",
+"cur": true,
+"text": "E<...> is parsed as a distinct escape_sequence node (not interior_sequence) because its content is a plain entity name or number, not nested POD markup."
+},
+{
+"id": "d280",
+"corpus": "tree-sitter-pod",
+"slug": "escape-treated-as-generic-intseq",
+"cur": false,
+"text": "Before v1.1.0, E<lt> was parsed as a generic interior_sequence with content that could contain nested markup, which was incorrect because E<...> content is always a plain entity reference."
+},
+{
+"id": "d281",
+"corpus": "tree-sitter-pod",
+"slug": "generated-c-not-in-git",
+"cur": true,
+"text": "The generated C parser (src/parser.c and src/grammar.json) is .gitignored; developers must run 'npx tree-sitter generate' after grammar changes."
+},
+{
+"id": "d282",
+"corpus": "tree-sitter-pod",
+"slug": "hunch-chevron-stack-overflow-implied-one",
+"cur": true,
+"text": "Nesting interior sequences beyond 8 levels is silently mishandled: chevron_count_top returns 1 (not the actual opening count) for depth >= MAX_NESTED_CHEVRONS."
+},
+{
+"id": "d283",
+"corpus": "tree-sitter-pod",
+"slug": "hunch-cut-is-soft-stop",
+"cur": true,
+"text": "=cut probably causes the parser to stop consuming POD nodes when embedded in a Perl source file, but the grammar comment says 'we don't really stop at =cut'."
+},
+{
+"id": "d284",
+"corpus": "tree-sitter-pod",
+"slug": "hunch-end-command-peek-destructive",
+"cur": true,
+"text": "at_end_command() peeks forward using lexer->advance without calling mark_end first, which means the consumed characters are not rolled back; callers must have already called mark_end if they care about the token boundary."
+},
+{
+"id": "d285",
+"corpus": "tree-sitter-pod",
+"slug": "license-artistic-2",
+"cur": true,
+"text": "The project is licensed under Artistic-2.0 (not MIT); it was originally started without any formal license file."
+},
+{
+"id": "d286",
+"corpus": "tree-sitter-pod",
+"slug": "license-was-missing",
+"cur": false,
+"text": "Before November 2023 the repo had no LICENSE file at all."
+},
+{
+"id": "d287",
+"corpus": "tree-sitter-pod",
+"slug": "multi-chevron-intseq",
+"cur": true,
+"text": "Interior sequences support multiple opening chevrons (e.g. C<< inner->arrows >>) where the closing delimiter must be the same number of '>' chars."
+},
+{
+"id": "d288",
+"corpus": "tree-sitter-pod",
+"slug": "over-item-back-flat",
+"cur": true,
+"text": "=over/=item/=back are NOT nested into a list sub-tree; they appear as sibling command_paragraph nodes at the top level of the pod tree."
+},
+{
+"id": "d289",
+"corpus": "tree-sitter-pod",
+"slug": "plain-para-tolerates-missing-blank-line",
+"cur": true,
+"text": "The scanner intentionally allows a =cmd directive to follow a plain paragraph without an intervening blank line, even though the POD spec requires one."
+},
+{
+"id": "d290",
+"corpus": "tree-sitter-pod",
+"slug": "r3-blank-line-lax",
+"cur": true,
+"text": "The scanner deliberately accepts commands that are not preceded by a blank line because so many real-world POD documents omit the blank line"
+},
+{
+"id": "d291",
+"corpus": "tree-sitter-pod",
+"slug": "r3-blank-line-spec",
+"cur": true,
+"text": "Per the POD specification, a blank line is required before a command paragraph (=head1, =over, etc.) that follows a plain paragraph"
+},
+{
+"id": "d292",
+"corpus": "tree-sitter-pod",
+"slug": "r3-content-repeat1",
+"cur": true,
+"text": "The `_content` rule uses `repeat1` (not `repeat`) to guarantee at least one content token; empty content is structurally absent, not an empty node"
+},
+{
+"id": "d293",
+"corpus": "tree-sitter-pod",
+"slug": "r3-external-scanner-design",
+"cur": true,
+"text": "POD parsing requires an external scanner (not pure grammar rules) for line-level disambiguation of paragraph types"
+},
+{
+"id": "d294",
+"corpus": "tree-sitter-pod",
+"slug": "r3-indented-block-original",
+"cur": true,
+"text": "=over/=item/=back can be structured as a nested indented_block sub-tree in the grammar"
+},
+{
+"id": "d295",
+"corpus": "tree-sitter-pod",
+"slug": "r3-indented-block-verdict1",
+"cur": false,
+"text": "Nesting =over/=item/=back in an indented_block sub-tree is the correct grammar structure"
+},
+{
+"id": "d296",
+"corpus": "tree-sitter-pod",
+"slug": "r3-indented-block-verdict2",
+"cur": true,
+"text": "Nesting =over/=item/=back in a sub-tree is wrong because POD can split these directives across sections when embedded in a Perl file"
+},
+{
+"id": "d297",
+"corpus": "tree-sitter-pod",
+"slug": "r3-max-nested-chevrons-8",
+"cur": true,
+"text": "The maximum tracked nesting depth for multiple-chevron interior sequences is exactly 8, stored as a fixed-size stack in LexerState"
+},
+{
+"id": "d298",
+"corpus": "tree-sitter-pod",
+"slug": "reducer-zero-width-guard-pattern",
+"cur": true,
+"text": "This scanner uses a recurring pattern to prevent infinite loops: whenever it might emit a zero-width token, it either returns false or sets a guard flag (did_zw_data) to refuse the second emission."
+},
+{
+"id": "d299",
+"corpus": "tree-sitter-pod",
+"slug": "repo-is-tree-sitter-pod",
+"cur": true,
+"text": "The repository is named tree-sitter-pod and lives under the tree-sitter-perl GitHub org."
+},
+{
+"id": "d300",
+"corpus": "tree-sitter-pod",
+"slug": "rust-crate-name",
+"cur": true,
+"text": "The Rust crate is named ts-parser-pod, not tree-sitter-pod."
+},
+{
+"id": "d301",
+"corpus": "tree-sitter-pod",
+"slug": "scope-begin-end-supported",
+"cur": false,
+"text": "Since 2026-03-22 the grammar models =begin/=end blocks as begin_paragraph with a data child node, and =for paragraphs as for_paragraph, using a new external token _data_section."
+},
+{
+"id": "d302",
+"corpus": "tree-sitter-pod",
+"slug": "scope-generic-command-paragraph",
+"cur": false,
+"text": "Since 2023-09-30 all =cmd paragraphs (other than =pod, =cut, =begin/=end, =for) are parsed as generic command_paragraph nodes with a command token matching /=[a-zA-Z]\\S*/."
+},
+{
+"id": "d303",
+"corpus": "tree-sitter-pod",
+"slug": "scope-initial-head-paragraphs",
+"cur": true,
+"text": "In January 2023 the grammar only handled specific named paragraphs (=head1..=head6, =over, =item, =back, =encoding) as distinct typed nodes; any other =cmd was unparsed."
+},
+{
+"id": "d304",
+"corpus": "tree-sitter-pod",
+"slug": "scope-no-begin-end",
+"cur": true,
+"text": "Before March 2026 the grammar had no support for =begin/=end data regions or =for paragraphs."
+},
+{
+"id": "d305",
+"corpus": "tree-sitter-pod",
+"slug": "shorter-run-does-not-close",
+"cur": true,
+"text": "A run of '>' characters shorter than the opening count does NOT close the interior sequence; only an exact count (or more) closes it."
+},
+{
+"id": "d306",
+"corpus": "tree-sitter-pod",
+"slug": "verbatim-fix-was-needed",
+"cur": true,
+"text": "The assumption that verbatim paragraphs were correctly excluding interior sequences was wrong before 2023-02-25; the scanner emitted INTSEQ_LETTER unconditionally on any uppercase letter followed by '<'."
+},
+{
+"id": "d307",
+"corpus": "tree-sitter-pod",
+"slug": "verbatim-no-intseq",
+"cur": true,
+"text": "Verbatim paragraphs (lines starting with whitespace) do not parse interior sequences; B<bold> inside a verbatim block is treated as literal text."
+},
+{
+"id": "d308",
+"corpus": "tree-sitter-pod",
+"slug": "wrong-verbatim-has-intseq",
+"cur": false,
+"text": "Interior sequences should be recognised inside verbatim paragraphs because the scanner emits TOKEN_INTSEQ_LETTER whenever it sees a capital letter followed by '<'."
+},
+{
+"id": "d309",
+"corpus": "tree-sitter-pod",
+"slug": "zero-width-data-section-loop",
+"cur": true,
+"text": "An empty =begin/=end block (no content between the two delimiters) would cause an infinite loop because TOKEN_DATA_SECTION could be emitted zero-width on every scan call."
+},
+{
+"id": "d310",
+"corpus": "tree-sitter-pod",
+"slug": "zero-width-plain-loop",
+"cur": true,
+"text": "If TOKEN_CONTENT_PLAIN is emitted at the start of a line beginning with '=' (with got_plain=false), tree-sitter will spin forever because it receives a zero-width token at the same position."
+},
+{
+"id": "d311",
+"corpus": "zed-perl",
+"slug": "aarch64-unsupported",
+"cur": true,
+"text": "ARM64 (aarch64) and 32-bit x86 are explicitly unsupported architectures; the extension returns an error for them."
+},
+{
+"id": "d312",
+"corpus": "zed-perl",
+"slug": "asset-name-no-zip-suffix-then-searched-with-zip",
+"cur": true,
+"text": "The `asset_name` variable is constructed WITHOUT the `.zip` suffix, but the asset lookup searches for `{asset_name}.zip`; the binary path inside the zip uses the bare asset_name as a subdirectory."
+},
+{
+"id": "d313",
+"corpus": "zed-perl",
+"slug": "crate-type-cdylib",
+"cur": true,
+"text": "The Rust crate compiles to a cdylib, which Zed loads as a WebAssembly extension."
+},
+{
+"id": "d314",
+"corpus": "zed-perl",
+"slug": "extension-id-is-perl",
+"cur": true,
+"text": "The Zed extension id is 'perl' and the extension name is 'Perl'."
+},
+{
+"id": "d315",
+"corpus": "zed-perl",
+"slug": "extension-version-bump-history",
+"cur": true,
+"text": "The extension version in extension.toml was bumped from 0.1.0 to 0.1.1 in the last commit (f0292b8), but Cargo.toml still reads 0.1.0."
+},
+{
+"id": "d316",
+"corpus": "zed-perl",
+"slug": "haiku-injection-ee-separate",
+"cur": false,
+"text": "In injections.scm the #match?/#not-match? pair matches exactly one `e` modifier BECAUSE `ee` needs separate handling with different (nested-eval) injection logic."
+},
+{
+"id": "d317",
+"corpus": "zed-perl",
+"slug": "haiku-zip-double-ext",
+"cur": false,
+"text": "A likely previous bug here appended '.zip' inside the asset_name format!, producing a double '.zip.zip' extension in the asset search."
+},
+{
+"id": "d318",
+"corpus": "zed-perl",
+"slug": "human-verdict-oniguruma-hack-was-wrong",
+"cur": true,
+"text": "The vscode-oniguruma directory-copy hack (move_oniguruma_super_evil) was an incorrect workaround that the maintainer explicitly labeled evil and removed."
+},
+{
+"id": "d319",
+"corpus": "zed-perl",
+"slug": "hunch-injections-not-used-by-zed",
+"cur": true,
+"text": "The injections.scm file may not be actively used by Zed since it still carries an nvim- treesitter comment, and Zed may require different injection syntax."
+},
+{
+"id": "d320",
+"corpus": "zed-perl",
+"slug": "hunch-oniguruma-necessary",
+"cur": false,
+"text": "The oniguruma copy hack was probably necessary to make the npm-installed perlnavigator- server actually start, since vscode-oniguruma would not resolve in the nested package layout."
+},
+{
+"id": "d321",
+"corpus": "zed-perl",
+"slug": "injection-regex-expressibility",
+"cur": true,
+"text": "VERDICT: the effect is right (the pair does express 'exactly one e'), but the REASON is fabricated. There is NO separate `ee` injection rule \u2014 `ee` is simply left unhandled. The two predicates exist only because tree-sitter regex predicates can't count or use lookaheads, so 'exactly one e' needs match-at-least-one + not-match-two."
+},
+{
+"id": "d322",
+"corpus": "zed-perl",
+"slug": "lsp-server-id-perlnavigator-server",
+"cur": true,
+"text": "The language server is registered under the id 'perlnavigator-server' in both extension.toml and the Zed JSON settings key."
+},
+{
+"id": "d323",
+"corpus": "zed-perl",
+"slug": "lsp-started-with-stdio",
+"cur": true,
+"text": "PerlNavigator is always started with a single `--stdio` argument and no special environment variables."
+},
+{
+"id": "d324",
+"corpus": "zed-perl",
+"slug": "mit-licensed",
+"cur": true,
+"text": "The project is MIT licensed, copyright Avishai 'Veesh' Goldman 2024."
+},
+{
+"id": "d325",
+"corpus": "zed-perl",
+"slug": "old-always-downloads",
+"cur": false,
+"text": "The initial GitHub-release implementation always downloaded the binary regardless of whether the user had perlnavigator installed locally."
+},
+{
+"id": "d326",
+"corpus": "zed-perl",
+"slug": "old-cleanup-deletes-stale-versions",
+"cur": true,
+"text": "After downloading a new version, the extension deletes all sibling directories that are not the newly downloaded version_dir."
+},
+{
+"id": "d327",
+"corpus": "zed-perl",
+"slug": "outline-only-packages-and-subs",
+"cur": true,
+"text": "The outline.scm only surfaces package declarations and subroutine declarations as outline items; no methods, classes, or variables."
+},
+{
+"id": "d328",
+"corpus": "zed-perl",
+"slug": "path-first-binary-resolution",
+"cur": true,
+"text": "Before downloading PerlNavigator from GitHub, the extension checks if `perlnavigator` is already on the user's PATH via `worktree.which()`."
+},
+{
+"id": "d329",
+"corpus": "zed-perl",
+"slug": "reducer-binary-resolution-strategy",
+"cur": true,
+"text": "The binary resolution strategy is: (1) check PATH via worktree.which, (2) check in- memory cache, (3) download from GitHub releases. Only the download path updates the cache."
+},
+{
+"id": "d330",
+"corpus": "zed-perl",
+"slug": "scope-github-release-lsp",
+"cur": true,
+"text": "From 2024-09-08 (88471b7) onward, the extension downloads PerlNavigator from GitHub binary releases instead of npm, using `zed::latest_github_release(\"bscan/PerlNavigator\")`."
+},
+{
+"id": "d331",
+"corpus": "zed-perl",
+"slug": "scope-grammar-only",
+"cur": false,
+"text": "At project inception (2024-08-03) the extension was purely declarative: grammar config, highlight queries, and injection/outline queries \u2014 no Rust code or LSP integration."
+},
+{
+"id": "d332",
+"corpus": "zed-perl",
+"slug": "scope-npm-based-lsp",
+"cur": false,
+"text": "From 2024-09-08, the extension added a Rust extension that installed PerlNavigator via npm (`perlnavigator-server` package), including a hack to relocate vscode-oniguruma."
+},
+{
+"id": "d333",
+"corpus": "zed-perl",
+"slug": "windows-exe-extension",
+"cur": true,
+"text": "On Windows the binary path appends `.exe`; on macOS and Linux no extension is appended."
+},
+{
+"id": "d334",
+"corpus": "zed-perl",
+"slug": "workspace-config-by-external-contributor",
+"cur": true,
+"text": "The language_server_workspace_configuration method was not written by the original author; it was contributed by Yusei Ueno in PR #3."
+},
+{
+"id": "d335",
+"corpus": "zed-perl",
+"slug": "wrong-capture-names-initially",
+"cur": true,
+"text": "The initial highlights.scm used Neovim/generic tree-sitter capture names like `@include`, `@conditional`, `@repeat` rather than Zed's namespaced forms."
+},
+{
+"id": "d336",
+"corpus": "zed-perl",
+"slug": "zip-was-dir-path-bug",
+"cur": true,
+"text": "VERDICT: wrong about the bug. Pre-011deca, asset_name DID embed '.zip' and was compared with `== asset_name`, so the asset SEARCH was correct (no '.zip.zip'). The real bug: that same '.zip'-bearing asset_name was reused to build the binary_path directory, so it looked for a literal 'perlnavigator-linux-x86_64.zip/' subdir in the archive. The fix split the extension out and appended it only in the find call."
+}
+],
+"queries": [
+{
+"id": "q0",
+"corpus": "composr",
+"text": "what is slowest on a fresh install",
+"gold": [
+"extraction-is-bottleneck"
+]
+},
+{
+"id": "q1",
+"corpus": "composr",
+"text": "does it reimplement every script event or call the original tool",
+"gold": [
+"hybrid-mode-philosophy",
+"unknown-plugins-delegate-not-inert",
+"native-post-autoload"
+]
+},
+{
+"id": "q2",
+"corpus": "composr",
+"text": "composer.json content hash mismatch",
+"gold": [
+"content-hash-needs-php-shape"
+]
+},
+{
+"id": "q3",
+"corpus": "composr",
+"text": "how close must the output be to the original tool",
+"gold": [
+"goal-byte-equivalence"
+]
+},
+{
+"id": "q4",
+"corpus": "composr",
+"text": "what happens to an unrecognised plugin",
+"gold": [
+"unknown-plugins-delegate-not-inert",
+"plugin-policy-three-tier"
+]
+},
+{
+"id": "q5",
+"corpus": "composr",
+"text": "pest plugins stop working after install",
+"gold": [
+"pest-plugin-not-inert"
+]
+},
+{
+"id": "q6",
+"corpus": "composr",
+"text": "cache that survives deleting vendor",
+"gold": [
+"two-layer-classmap-cache"
+]
+},
+{
+"id": "q7",
+"corpus": "composr",
+"text": "old name of the project before the rename",
+"gold": [
+"rename-dumpr-to-composr"
+]
+},
+{
+"id": "q8",
+"corpus": "composr",
+"text": "install-hooks HOOK_MARKER README",
+"gold": [
+"composr-doc-defects"
+]
+},
+{
+"id": "q9",
+"corpus": "composr",
+"text": "parallel zip unpacking, thread partitioning",
+"gold": [
+"single-par-iter-extract",
+"extraction-is-bottleneck"
+]
+},
+{
+"id": "q10",
+"corpus": "helix",
+"text": "name of the executable",
+"gold": [
+"binary-name-hx"
+]
+},
+{
+"id": "q11",
+"corpus": "helix",
+"text": "how are releases numbered",
+"gold": [
+"calver-versioning"
+]
+},
+{
+"id": "q12",
+"corpus": "helix",
+"text": "how does undo work",
+"gold": [
+"history-tree-not-linear"
+]
+},
+{
+"id": "q13",
+"corpus": "helix",
+"text": "how many jumps are remembered per window",
+"gold": [
+"jumplist-capacity-30"
+]
+},
+{
+"id": "q14",
+"corpus": "helix",
+"text": "unknown key in languages.toml",
+"gold": [
+"language-config-deny-unknown"
+]
+},
+{
+"id": "q15",
+"corpus": "helix",
+"text": "which character encoding do language server positions use",
+"gold": [
+"lsp-default-offset-utf16",
+"reduced-lsp-integration-design"
+]
+},
+{
+"id": "q16",
+"corpus": "helix",
+"text": "fuzzy file finder library",
+"gold": [
+"nucleo-fuzzy-picker"
+]
+},
+{
+"id": "q17",
+"corpus": "helix",
+"text": "tabs or spaces by default",
+"gold": [
+"default-indent-tabs"
+]
+},
+{
+"id": "q18",
+"corpus": "helix",
+"text": "can a selection be empty",
+"gold": [
+"selection-never-empty"
+]
+},
+{
+"id": "q19",
+"corpus": "helix",
+"text": "time limit for parsing big files",
+"gold": [
+"ts-parse-timeout-500ms"
+]
+},
+{
+"id": "q20",
+"corpus": "helix",
+"text": "TREE_SITTER_MATCH_LIMIT",
+"gold": [
+"ts-match-limit"
+]
+},
+{
+"id": "q21",
+"corpus": "helix",
+"text": "data structure holding the buffer text",
+"gold": [
+"rope-text-storage",
+"r3-survivor-ropey-text",
+"reduced-core-data-model"
+]
+},
+{
+"id": "q22",
+"corpus": "helix",
+"text": "what should backspace do on an empty prompt",
+"gold": [
+"r3-backspace-original",
+"r3-backspace-verdict2"
+]
+},
+{
+"id": "q23",
+"corpus": "helix",
+"text": "same file open in two splits, separate cursors",
+"gold": [
+"per-view-selection"
+]
+},
+{
+"id": "q24",
+"corpus": "helix",
+"text": "where does the user config file live",
+"gold": [
+"config-dir-location"
+]
+},
+{
+"id": "q25",
+"corpus": "helix",
+"text": "hooks that need to keep state between events",
+"gold": [
+"event-system-sync-hooks",
+"scope-async-hook-system"
+]
+},
+{
+"id": "q26",
+"corpus": "helix",
+"text": "does applying an edit move the cursor",
+"gold": [
+"transaction-wraps-changeset"
+]
+},
+{
+"id": "q27",
+"corpus": "helix",
+"text": "servers sending edits in reverse order",
+"gold": [
+"lsp-edits-sorted-stable",
+"reduced-lsp-integration-design"
+]
+},
+{
+"id": "q28",
+"corpus": "perl-lsp",
+"text": "where do we resolve modules across files, on-disk cache",
+"gold": [
+"sqlite-module-cache"
+]
+},
+{
+"id": "q29",
+"corpus": "perl-lsp",
+"text": "jump to definition when the object type is unknown",
+"gold": [
+"honest-miss-over-guessing",
+"nav-dispatch-target-edge"
+]
+},
+{
+"id": "q30",
+"corpus": "perl-lsp",
+"text": "how should code comments be written",
+"gold": [
+"rule-comment-why-not-history"
+]
+},
+{
+"id": "q31",
+"corpus": "perl-lsp",
+"text": "who is allowed to walk the syntax tree",
+"gold": [
+"rule-builder-sole-ts-consumer"
+]
+},
+{
+"id": "q32",
+"corpus": "perl-lsp",
+"text": "supporting web frameworks through plugins",
+"gold": [
+"frameworks-are-rhai-plugins"
+]
+},
+{
+"id": "q33",
+"corpus": "perl-lsp",
+"text": "why was parsing in a separate process dropped",
+"gold": [
+"subprocess-isolation-removed"
+]
+},
+{
+"id": "q34",
+"corpus": "perl-lsp",
+"text": "single source of truth for type inference",
+"gold": [
+"witness-bag-canonical",
+"edges-not-values"
+]
+},
+{
+"id": "q35",
+"corpus": "perl-lsp",
+"text": "hardcoding a list of method names",
+"gold": [
+"rule-no-special-casing",
+"parametric-types-resultset"
+]
+},
+{
+"id": "q36",
+"corpus": "perl-lsp",
+"text": "DBIC resultset column completion",
+"gold": [
+"parametric-types-resultset"
+]
+},
+{
+"id": "q37",
+"corpus": "perl-lsp",
+"text": "reading source from standard input for debugging",
+"gold": [
+"parse-stdin-is-single-dash",
+"parse-cli-debug"
+]
+},
+{
+"id": "q38",
+"corpus": "perl-lsp",
+"text": "does the outline survive while typing broken code",
+"gold": [
+"error-recovery-stable-outline"
+]
+},
+{
+"id": "q39",
+"corpus": "perl-lsp",
+"text": "number of tests in the README is out of date",
+"gold": [
+"doc-test-count-stale"
+]
+},
+{
+"id": "q40",
+"corpus": "perl-lsp",
+"text": "MAX_FOLD_ITERATIONS release build",
+"gold": [
+"max-fold-runs-in-release"
+]
+},
+{
+"id": "q41",
+"corpus": "perl-openapi-client",
+"text": "endpoint with no operationId",
+"gold": [
+"autogenerated-operation-id",
+"autogenerated-op-verdict"
+]
+},
+{
+"id": "q42",
+"corpus": "perl-openapi-client",
+"text": "calling an operation that does not exist",
+"gold": [
+"call-croaks-no-such-operation"
+]
+},
+{
+"id": "q43",
+"corpus": "perl-openapi-client",
+"text": "tell a local validation failure from a server error",
+"gold": [
+"client-side-error-detection"
+]
+},
+{
+"id": "q44",
+"corpus": "perl-openapi-client",
+"text": "are server replies checked against the schema",
+"gold": [
+"hunch-no-response-validation"
+]
+},
+{
+"id": "q45",
+"corpus": "perl-openapi-client",
+"text": "point the client at a different host",
+"gold": [
+"r3-baseurl-doc-verdict2",
+"r3-baseurl-doc-original",
+"base-url-current-delegate"
+]
+},
+{
+"id": "q46",
+"corpus": "perl-openapi-client",
+"text": "return value of a call with a callback",
+"gold": [
+"bnb-returns-client-on-async"
+]
+},
+{
+"id": "q47",
+"corpus": "perl-openapi-client",
+"text": "which perl versions are tested",
+"gold": [
+"ci-github-actions"
+]
+},
+{
+"id": "q48",
+"corpus": "perl-openapi-client",
+"text": "MD5 class name long URL",
+"gold": [
+"r3-url-to-class-md5-threshold"
+]
+},
+{
+"id": "q49",
+"corpus": "perl-openapi-client",
+"text": "creating the client twice for the same spec",
+"gold": [
+"r3-generated-class-cached",
+"dynamic-subclass-per-spec"
+]
+},
+{
+"id": "q50",
+"corpus": "perl-openapi-client",
+"text": "query parameters lost with nested objects deepObject",
+"gold": [
+"deepobject-name-undef-protocol"
+]
+},
+{
+"id": "q51",
+"corpus": "perl-openapi-client",
+"text": "does a failed validation reject the promise",
+"gold": [
+"promise-error-with-code-resolves"
+]
+},
+{
+"id": "q52",
+"corpus": "perl-openapi-client",
+"text": "automatic type conversion of parameters",
+"gold": [
+"coerce-default-booleans-numbers-strings"
+]
+},
+{
+"id": "q53",
+"corpus": "robot-game",
+"text": "when does difficulty go up",
+"gold": [
+"promote-needs-4-attempts",
+"r3-accuracy-promotion"
+]
+},
+{
+"id": "q54",
+"corpus": "robot-game",
+"text": "do winning streaks matter",
+"gold": [
+"streak-display-only",
+"r3-accuracy-promotion"
+]
+},
+{
+"id": "q55",
+"corpus": "robot-game",
+"text": "child gets three answers wrong in a row",
+"gold": [
+"frustration-high-on-3-consecutive-wrong",
+"frustration-high-drops-band"
+]
+},
+{
+"id": "q56",
+"corpus": "robot-game",
+"text": "how do we show a mistake without discouraging",
+"gold": [
+"wrong-answers-natural-consequence"
+]
+},
+{
+"id": "q57",
+"corpus": "robot-game",
+"text": "is there a countdown on problems",
+"gold": [
+"no-timer-on-challenges"
+]
+},
+{
+"id": "q58",
+"corpus": "robot-game",
+"text": "what the kid can see about their level",
+"gold": [
+"no-labels-shown-to-kids",
+"reducer-consensus-adaptive-invisible"
+]
+},
+{
+"id": "q59",
+"corpus": "robot-game",
+"text": "number of saved games",
+"gold": [
+"three-save-slots"
+]
+},
+{
+"id": "q60",
+"corpus": "robot-game",
+"text": "robotBuddySaves localStorage",
+"gold": [
+"storage-key",
+"save-backend-trait"
+]
+},
+{
+"id": "q61",
+"corpus": "robot-game",
+"text": "why were reading and letter sounds exercises dropped",
+"gold": [
+"phonics-then-removed"
+]
+},
+{
+"id": "q62",
+"corpus": "robot-game",
+"text": "two characters moving to the same square",
+"gold": [
+"move-resolver-intent-order-priority"
+]
+},
+{
+"id": "q63",
+"corpus": "robot-game",
+"text": "pushing someone who is still walking",
+"gold": [
+"pushable-mid-step-blocks"
+]
+},
+{
+"id": "q64",
+"corpus": "robot-game",
+"text": "companions getting stuck behind other characters",
+"gold": [
+"follower-phases-through-entities"
+]
+},
+{
+"id": "q65",
+"corpus": "robot-game",
+"text": "repeatable random numbers in tests",
+"gold": [
+"all-randomness-seeded",
+"r3-seed-stable",
+"r3-seed-fragile"
+]
+},
+{
+"id": "q66",
+"corpus": "robot-game",
+"text": "miniquad git pin macOS",
+"gold": [
+"miniquad-pinned-commit"
+]
+},
+{
+"id": "q67",
+"corpus": "robot-game",
+"text": "memory leak from audio playback",
+"gold": [
+"blob-url-leak-on-rapid-advance"
+]
+},
+{
+"id": "q68",
+"corpus": "robot-game",
+"text": "is javascript still used",
+"gold": [
+"project-scope-v3-pure-rust"
+]
+},
+{
+"id": "q69",
+"corpus": "sql-abstract",
+"text": "filter by a list of values, any may match",
+"gold": [
+"arrayref-means-or",
+"r3-array-or-default",
+"reduced-arrayref-or-semantics",
+"in-operator-arrayref"
+]
+},
+{
+"id": "q70",
+"corpus": "sql-abstract",
+"text": "how to write a null check",
+"gold": [
+"undef-becomes-is-null"
+]
+},
+{
+"id": "q71",
+"corpus": "sql-abstract",
+"text": "empty list in a where condition",
+"gold": [
+"empty-arrayref-sqlfalse",
+"in-operator-arrayref"
+]
+},
+{
+"id": "q72",
+"corpus": "sql-abstract",
+"text": "range query with only one bound",
+"gold": [
+"between-requires-two-defined"
+]
+},
+{
+"id": "q73",
+"corpus": "sql-abstract",
+"text": "raw SQL fragment with bound values",
+"gold": [
+"double-ref-literal-with-bind",
+"reduced-literal-sql-forms"
+]
+},
+{
+"id": "q74",
+"corpus": "sql-abstract",
+"text": "protection against malicious column names",
+"gold": [
+"injection-guard-checks",
+"r3-inject-guard-complete",
+"r3-inject-guard-compat"
+]
+},
+{
+"id": "q75",
+"corpus": "sql-abstract",
+"text": "order of columns in generated insert statements",
+"gold": [
+"insert-sorts-hash-keys"
+]
+},
+{
+"id": "q76",
+"corpus": "sql-abstract",
+"text": "sorting with nulls at the end",
+"gold": [
+"r3-nulls-original",
+"r3-nulls-verdict2"
+]
+},
+{
+"id": "q77",
+"corpus": "sql-abstract",
+"text": "SQL Server square bracket identifiers",
+"gold": [
+"quote-char-array-for-different-delimiters"
+]
+},
+{
+"id": "q78",
+"corpus": "sql-abstract",
+"text": "postgres array columns",
+"gold": [
+"array-datatypes-option"
+]
+},
+{
+"id": "q79",
+"corpus": "sql-abstract",
+"text": "-nest operator",
+"gold": [
+"nest-deprecated"
+]
+},
+{
+"id": "q80",
+"corpus": "sql-abstract",
+"text": "adding a custom operator or syntax",
+"gold": [
+"expander-renderer-extension"
+]
+},
+{
+"id": "q81",
+"corpus": "sql-abstract",
+"text": "not equal to several values always true",
+"gold": [
+"inequality-op-or-array-warning",
+"empty-ne-is-true"
+]
+},
+{
+"id": "q82",
+"corpus": "tree-sitter-perl",
+"text": "too many heredocs on one line",
+"gold": [
+"heredoc-overflow-is-intentional",
+"scanner-heredoc-fifo-bounded"
+]
+},
+{
+"id": "q83",
+"corpus": "tree-sitter-perl",
+"text": "how does the parser choose when two rules tie",
+"gold": [
+"no-rule-order-tiebreaker",
+"grammar-glr-conflicts-not-structural"
+]
+},
+{
+"id": "q84",
+"corpus": "tree-sitter-pod",
+"text": "parser hangs forever on empty content",
+"gold": [
+"zero-width-data-section-loop",
+"zero-width-plain-loop",
+"reducer-zero-width-guard-pattern"
+]
+},
+{
+"id": "q85",
+"corpus": "tree-sitter-pod",
+"text": "formatting codes inside code blocks",
+"gold": [
+"verbatim-no-intseq",
+"verbatim-fix-was-needed"
+]
+},
+{
+"id": "q86",
+"corpus": "tree-sitter-pod",
+"text": "are lists nested in the tree",
+"gold": [
+"over-item-back-flat",
+"r3-indented-block-verdict2",
+"r3-indented-block-original"
+]
+},
+{
+"id": "q87",
+"corpus": "tree-sitter-pod",
+"text": "missing blank line before a directive",
+"gold": [
+"plain-para-tolerates-missing-blank-line",
+"r3-blank-line-lax",
+"r3-blank-line-spec"
+]
+},
+{
+"id": "q88",
+"corpus": "tree-sitter-pod",
+"text": "do I commit the generated parser",
+"gold": [
+"generated-c-not-in-git"
+]
+},
+{
+"id": "q89",
+"corpus": "tree-sitter-pod",
+"text": "crates.io package name",
+"gold": [
+"rust-crate-name"
+]
+},
+{
+"id": "q90",
+"corpus": "tree-sitter-pod",
+"text": "C<< code >> with double brackets",
+"gold": [
+"multi-chevron-intseq",
+"shorter-run-does-not-close"
+]
+},
+{
+"id": "q91",
+"corpus": "zed-perl",
+"text": "does it run on Apple silicon",
+"gold": [
+"aarch64-unsupported"
+]
+},
+{
+"id": "q92",
+"corpus": "zed-perl",
+"text": "how does it find the language server program",
+"gold": [
+"path-first-binary-resolution",
+"reducer-binary-resolution-strategy",
+"scope-github-release-lsp"
+]
+},
+{
+"id": "q93",
+"corpus": "zed-perl",
+"text": "leftover old downloads",
+"gold": [
+"old-cleanup-deletes-stale-versions"
+]
+},
+{
+"id": "q94",
+"corpus": "zed-perl",
+"text": "what shows up in the symbol outline",
+"gold": [
+"outline-only-packages-and-subs"
+]
+},
+{
+"id": "q95",
+"corpus": "zed-perl",
+"text": "perlnavigator --stdio arguments",
+"gold": [
+"lsp-started-with-stdio"
+]
+},
+{
+"id": "q96",
+"corpus": "zed-perl",
+"text": "version numbers disagree between manifests",
+"gold": [
+"extension-version-bump-history"
+]
+},
+{
+"id": "q97",
+"corpus": "zed-perl",
+"text": "highlight names copied from another editor",
+"gold": [
+"wrong-capture-names-initially"
+]
+},
+{
+"id": "q98",
+"corpus": "composr",
+"text": "windows support and path separators",
+"gold": []
+},
+{
+"id": "q99",
+"corpus": "composr",
+"text": "private repository authentication tokens",
+"gold": []
+},
+{
+"id": "q100",
+"corpus": "composr",
+"text": "how do we handle git submodules",
+"gold": []
+},
+{
+"id": "q101",
+"corpus": "helix",
+"text": "remote editing over ssh",
+"gold": []
+},
+{
+"id": "q102",
+"corpus": "helix",
+"text": "plugin scripting language",
+"gold": []
+},
+{
+"id": "q103",
+"corpus": "helix",
+"text": "spell checking",
+"gold": []
+},
+{
+"id": "q104",
+"corpus": "helix",
+"text": "mouse scroll speed setting",
+"gold": []
+},
+{
+"id": "q105",
+"corpus": "perl-lsp",
+"text": "rename refactoring across files undo",
+"gold": []
+},
+{
+"id": "q106",
+"corpus": "perl-lsp",
+"text": "integration with perltidy formatting",
+"gold": []
+},
+{
+"id": "q107",
+"corpus": "perl-lsp",
+"text": "debugger breakpoints support",
+"gold": []
+},
+{
+"id": "q108",
+"corpus": "perl-lsp",
+"text": "memory usage limits for huge workspaces",
+"gold": []
+},
+{
+"id": "q109",
+"corpus": "perl-openapi-client",
+"text": "uploading files as multipart forms",
+"gold": []
+},
+{
+"id": "q110",
+"corpus": "perl-openapi-client",
+"text": "OAuth token refresh",
+"gold": []
+},
+{
+"id": "q111",
+"corpus": "perl-openapi-client",
+"text": "retry and backoff policy",
+"gold": []
+},
+{
+"id": "q112",
+"corpus": "perl-openapi-client",
+"text": "websocket support",
+"gold": []
+},
+{
+"id": "q113",
+"corpus": "robot-game",
+"text": "multiplayer networking",
+"gold": []
+},
+{
+"id": "q114",
+"corpus": "robot-game",
+"text": "in-app purchases",
+"gold": []
+},
+{
+"id": "q115",
+"corpus": "robot-game",
+"text": "screen reader accessibility",
+"gold": []
+},
+{
+"id": "q116",
+"corpus": "robot-game",
+"text": "translation into other languages",
+"gold": []
+},
+{
+"id": "q117",
+"corpus": "sql-abstract",
+"text": "connection pooling",
+"gold": []
+},
+{
+"id": "q118",
+"corpus": "sql-abstract",
+"text": "window functions partition by",
+"gold": []
+},
+{
+"id": "q119",
+"corpus": "sql-abstract",
+"text": "database migrations",
+"gold": []
+},
+{
+"id": "q120",
+"corpus": "sql-abstract",
+"text": "query timeout",
+"gold": []
+},
+{
+"id": "q121",
+"corpus": "tree-sitter-perl",
+"text": "editor folding queries",
+"gold": []
+},
+{
+"id": "q122",
+"corpus": "tree-sitter-pod",
+"text": "exporting to HTML",
+"gold": []
+},
+{
+"id": "q123",
+"corpus": "tree-sitter-pod",
+"text": "performance benchmarks on large documents",
+"gold": []
+},
+{
+"id": "q124",
+"corpus": "zed-perl",
+"text": "debug adapter configuration",
+"gold": []
+},
+{
+"id": "q125",
+"corpus": "zed-perl",
+"text": "code snippets support",
+"gold": []
+},
+{
+"id": "q126",
+"corpus": "zed-perl",
+"text": "telemetry opt out",
+"gold": []
+},
+{
+"id": "q127",
+"corpus": "sql-abstract",
+"text": "kubernetes deployment rollout",
+"gold": []
+},
+{
+"id": "q128",
+"corpus": "helix",
+"text": "customer invoice due dates",
+"gold": []
+},
+{
+"id": "q129",
+"corpus": "robot-game",
+"text": "terraform state locking",
+"gold": []
+},
+{
+"id": "q130",
+"corpus": "composr",
+"text": "react component re-renders",
+"gold": []
+},
+{
+"id": "q131",
+"corpus": "perl-lsp",
+"text": "preferred lunch place",
+"gold": []
+}
+]
+}

@@ -63,6 +63,7 @@ Reply JSON {\"match\": true|false}.";
 
 fn main() {
     let oll = memory_embed::Ollama::from_env();
+    let emb = memory_embed::Embedder::from_env();
     let model = std::env::var("JUDGE_MODEL").unwrap_or_else(|_| "qwen2.5:7b".into());
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus");
     let k = 5usize;
@@ -77,17 +78,17 @@ fn main() {
 
         // embeddings, cached per corpus
         let dir = root.join(q.corpus);
-        let mut vectors = memory_embed::load_cache(&dir, &oll.model);
+        let mut vectors = memory_embed::load_cache(&dir, emb.model());
         let need: Vec<&Belief> = content.iter().copied().filter(|b| !vectors.contains_key(&b.id)).collect();
         if !need.is_empty() {
-            let docs: Vec<String> = need.iter().map(|b| format!("search_document: {}", b.claim)).collect();
-            let vs = oll.embed(&docs).expect("embed corpus");
+            let claims: Vec<&str> = need.iter().map(|b| b.claim.as_str()).collect();
+            let vs = emb.docs(&claims, memory_embed::PATIENT).expect("embed corpus");
             for (b, v) in need.iter().zip(vs) {
-                vectors.insert(b.id.clone(), v);
+                vectors.insert(b.id.clone(), v.expect("a vector for every claim"));
             }
-            memory_embed::save_cache(&dir, &oll.model, &vectors);
+            memory_embed::save_cache(&dir, emb.model(), &vectors);
         }
-        let qv = oll.embed(&[format!("search_query: {}", q.question)]).expect("embed query").remove(0);
+        let qv = emb.query(q.question, memory_embed::PATIENT).expect("embed query");
         let defeated = g.defeated();
 
         let verbose = std::env::var("QA_VERBOSE").is_ok();

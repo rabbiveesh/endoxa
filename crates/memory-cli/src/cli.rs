@@ -141,13 +141,15 @@ pub enum Cmd {
         #[arg(long)]
         fg: bool,
     },
+    /// Embed every memory that has no vector from EMBED_MODEL yet. Run it with the new model before switching to it
+    Embed,
     /// Find and mark SILENT staleness across the frontier (double-verified supersedes)
     Sweep {
         #[arg(long, value_name = "N", default_value_t = 25)]
         limit: usize,
-        /// Similarity floor for candidate pairs
-        #[arg(long, value_name = "T", default_value_t = crate::SWEEP_DEFAULT_THRESHOLD)]
-        threshold: f32,
+        /// Similarity floor for candidate pairs. Default: the embedding model's own (0.80 with nomic)
+        #[arg(long, value_name = "T")]
+        threshold: Option<f32>,
         #[arg(long)]
         dry_run: bool,
     },
