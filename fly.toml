@@ -12,6 +12,7 @@ primary_region = "iad"
   JUDGE_MODEL = "anthropic:haiku"
   SWEEP_MODEL = "anthropic:haiku"
   ASK_MODEL = "anthropic:sonnet"
+  # EMBED_MODEL isn't here: it is set as a secret once the store has that model's vectors (docs/hosting.md).
 
   # Asleep when idle: after this long without a request, and with its judging done, the server exits
   # and Fly stops billing the machine. The next request starts it again.

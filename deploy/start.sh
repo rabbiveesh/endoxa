@@ -6,6 +6,8 @@ mkdir -p "$MEMORY_DIR"
 # Nothing is running yet, so a worker's lock left by a machine stopped mid-pass is stale. Its pid may
 # belong to another process by now, which would hold up background work for hours.
 rm -f "$MEMORY_DIR/.worker.lock" "$MEMORY_DIR/.worker-state.lock"
+# Embeddings from Cloudflare leave nothing to run here. Without Cloudflare `mem` matches on words too.
+case "${EMBED_MODEL:-}" in cloudflare:*) exec mem serve --host 0.0.0.0 --port 8080 ;; esac
 (while true; do ollama serve || true; sleep 2; done) &
 (
   for _ in $(seq 60); do

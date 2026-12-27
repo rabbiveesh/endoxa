@@ -3,6 +3,7 @@
 //! computed; scope, frontier and the final order are still decided here, by the same code.
 
 use crate::{context, rank, Belief, Graph, Hit};
+use memory_embed::{EmbedError, Embedder, PATIENT};
 use memory_store::{Query, Scope, Store};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -35,7 +36,7 @@ pub struct Reader<'a> {
     /// Indexed stores only: the scope filter.
     scope: Scope,
     /// The query's vector or why there is none, once asked for.
-    vector: Option<Result<Vec<f32>, String>>,
+    vector: Option<Result<Vec<f32>, EmbedError>>,
 }
 
 impl<'a> Reader<'a> {
@@ -60,7 +61,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn vector(&self) -> Result<Vec<f32>, String> {
+    fn vector(&self) -> Result<Vec<f32>, EmbedError> {
         self.vector.clone().unwrap_or_else(|| crate::embed_query(self.query))
     }
 
@@ -97,16 +98,17 @@ impl<'a> Reader<'a> {
     }
 
     fn gather(&self, outside: bool, k: usize) -> Result<memory_store::Neighborhood, String> {
-        let model = memory_embed::Ollama::from_env().model;
-        let vector = self.vector.as_ref().and_then(|v| v.as_ref().ok()).map(|v| (model.as_str(), v.as_slice()));
+        let emb = Embedder::from_env();
+        let vector = self.vector.as_ref().and_then(|v| v.as_ref().ok()).map(|v| (emb.model(), v.as_slice()));
         self.store.gather(&Query { scope: &self.scope, outside, clearance: self.clearance, text: self.query, vector, k })
     }
 
     /// Embed what this read covers and has no vector yet, as the in-memory ranking does.
-    fn embed_missing(&self, outside: bool) -> Result<(), String> {
-        let oll = memory_embed::Ollama::from_env();
+    fn embed_missing(&self, outside: bool) -> Result<(), EmbedError> {
+        let emb = Embedder::from_env();
+        let db = EmbedError::Down;
         loop {
-            let need = self.store.unembedded(&self.scope, outside, &oll.model, 256)?;
+            let need = self.store.unembedded(&self.scope, outside, emb.model(), 256).map_err(db)?;
             if need.is_empty() {
                 return Ok(());
             }
@@ -114,18 +116,17 @@ impl<'a> Reader<'a> {
                 crate::backlog::wake();
                 return Ok(());
             }
-            let docs: Vec<String> = need.iter().map(|(_, claim)| format!("search_document: {claim}")).collect();
-            let ids: Vec<String> = need.into_iter().map(|(id, _)| id).collect();
-            let vectors: HashMap<String, Vec<f32>> = ids.iter().cloned().zip(oll.embed(&docs)?).collect();
+            let (ids, claims): (Vec<String>, Vec<String>) = need.into_iter().unzip();
+            let vectors: HashMap<String, Vec<f32>> = ids.iter().cloned().zip(emb.docs(&claims, PATIENT)?).filter_map(|(id, v)| Some((id, v?))).collect();
+            self.store.save_vectors(emb.model(), &vectors, &ids).map_err(db)?;
             if vectors.len() < ids.len() {
-                return Err("the embedding model returned too few vectors".into());
+                return Ok(()); // the model won't take the rest, so they are found by their words
             }
-            self.store.save_vectors(&oll.model, &vectors, &ids)?;
         }
     }
 
     /// Best first, with each belief's plain cosine. Err = no embeddings, use `lexical`.
-    pub fn rank(&mut self, ranks: Option<&Ranks>, current: &[&Belief], keyword: f32) -> Result<(Vec<Hit>, HashMap<String, f32>), String> {
+    pub fn rank(&mut self, ranks: Option<&Ranks>, current: &[&Belief], keyword: f32) -> Result<(Vec<Hit>, HashMap<String, f32>), EmbedError> {
         let Some(r) = ranks else {
             let mut asked = self.vector.take();
             let out = rank(&self.dir, current, self.query, keyword, || asked.get_or_insert_with(|| crate::embed_query(self.query)).clone());

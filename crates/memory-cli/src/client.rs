@@ -400,9 +400,9 @@ fn worlds(base: &str) {
 
 /// The hooks' fast recall, done by the server (`GET /api/quick`): the same hits and scores a
 /// local hook would compute. Any failure is silent and empty: a hook must never get in the way.
-pub fn quick_recall(base: &str, query: &str, kinds: &[&str], limit: usize) -> (Vec<crate::hooks::Hit>, bool) {
+pub fn quick_recall(base: &str, query: &str, kinds: &[&str], limit: usize) -> (Vec<crate::hooks::Hit>, Option<memory_embed::Tuning>) {
     let path = format!("quick?q={}&kinds={}&limit={limit}", enc(query), enc(&kinds.join(",")));
-    let Some((200, v)) = try_call(base, "GET", &path, None, 4) else { return (Vec::new(), false) };
+    let Some((200, v)) = try_call(base, "GET", &path, None, 4) else { return (Vec::new(), None) };
     let hits = v["hits"]
         .as_array()
         .into_iter()
@@ -412,5 +412,7 @@ pub fn quick_recall(base: &str, query: &str, kinds: &[&str], limit: usize) -> (V
             (st("id"), st("slug"), st("claim"), st("kind"), h["score"].as_f64().unwrap_or(0.0) as f32)
         })
         .collect();
-    (hits, v["semantic"].as_bool().unwrap_or(false))
+    // The scores are from the server's model, whatever this machine uses.
+    let tuning = memory_embed::Tuning::of(v["embedder"].as_str().unwrap_or(""));
+    (hits, (v["semantic"] == true).then_some(tuning))
 }

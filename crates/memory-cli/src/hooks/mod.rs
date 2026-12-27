@@ -412,34 +412,35 @@ pub fn first_error_line(err: &str) -> String {
         .unwrap_or_default()
 }
 
+use memory_embed::Tuning;
+
 /// A recall hit for a hook: (id, slug, claim, kind, score). Score is cosine similarity when
 /// embeddings answered in time, else the share of the query's words found in the claim.
 pub type Hit = (String, String, String, String, f32);
 
 /// Below this many content words a query matches everything (calibration, 2026-12-16).
 pub const MIN_QUERY_WORDS: usize = 3;
-/// A semantic hit must beat the mean of the next five by this much: with nomic, unrelated text
-/// sits at 0.60–0.70, and a few "hub" beliefs score high against everything.
-pub const MARGIN: f32 = 0.05;
 /// Lexical hits need this many shared content words.
 pub const MIN_SHARED: usize = 3;
 
 /// Fast recall for hooks: the active scope's current beliefs, only those already embedded (no
 /// document embedding on the hook path), the query embedded within 2 s, else lexical word overlap.
-/// Queries with fewer than MIN_QUERY_WORDS content words return nothing. Semantic hits must clear
-/// the MARGIN over the rest of the top six. Lexical score = shared content words over the query's
+/// Queries with fewer than MIN_QUERY_WORDS content words return nothing. Semantic hits must beat
+/// the mean of the rest of the top six by the model's margin: with nomic, unrelated text sits at 0.60–0.70,
+/// and a few "hub" beliefs score high against everything. Also returns that model's thresholds, None when
+/// the scores are shares of words. Lexical score = shared content words over the query's
 /// content words, and a hit needs MIN_SHARED of them.
 /// `kinds`, when non-empty, keeps only beliefs of those kinds plus negative findings.
-pub fn quick_recall(query: &str, kinds: &[&str], limit: usize) -> (Vec<Hit>, bool) {
+pub fn quick_recall(query: &str, kinds: &[&str], limit: usize) -> (Vec<Hit>, Option<Tuning>) {
     let words = content_words(query);
     if words.len() < MIN_QUERY_WORDS {
         note("mode", "skipped");
-        return (Vec::new(), false);
+        return (Vec::new(), None);
     }
     // A thin client of a hosted store asks the server, which has the store and embeddings.
     if let Some(base) = crate::client::url() {
         let (hits, semantic) = crate::client::quick_recall(&base, query, kinds, limit);
-        note("mode", if semantic { "semantic" } else { "lexical" });
+        note("mode", if semantic.is_some() { "semantic" } else { "lexical" });
         note("remote", true);
         return (hits, semantic);
     }
@@ -447,13 +448,13 @@ pub fn quick_recall(query: &str, kinds: &[&str], limit: usize) -> (Vec<Hit>, boo
 }
 
 /// `quick_recall` over the given scope tags (the server's side of a client's hook recall).
-pub fn quick_recall_in(scopes: &[String], query: &str, kinds: &[&str], limit: usize) -> (Vec<Hit>, bool) {
+pub fn quick_recall_in(scopes: &[String], query: &str, kinds: &[&str], limit: usize) -> (Vec<Hit>, Option<Tuning>) {
     let words = content_words(query);
     if words.len() < MIN_QUERY_WORDS {
-        return (Vec::new(), false);
+        return (Vec::new(), None);
     }
     let dir = store_dir();
-    let Ok(g) = memory_store::load(&dir) else { return (Vec::new(), false) };
+    let Ok(g) = memory_store::load(&dir) else { return (Vec::new(), None) };
     let sg = crate::scoped_graph(&g, scopes);
     let defeated = sg.defeated();
     let current: Vec<&crate::Belief> = sg
@@ -462,12 +463,12 @@ pub fn quick_recall_in(scopes: &[String], query: &str, kinds: &[&str], limit: us
         .filter(|b| kinds.is_empty() || b.aspects.negative || b.aspects.kind.as_deref().is_some_and(|k| kinds.contains(&k)))
         .collect();
     if current.is_empty() {
-        return (Vec::new(), false);
+        return (Vec::new(), None);
     }
     let kind_of = |b: &crate::Belief| b.aspects.kind.clone().unwrap_or_default();
-    let oll = memory_embed::Ollama::from_env();
-    let cache = memory_store::open(&dir).vectors(&oll.model);
-    let semantic = oll.embed_within(&[format!("search_query: {query}")], 2).ok().and_then(|v| v.into_iter().next());
+    let emb = memory_embed::Embedder::from_env();
+    let cache = memory_store::open(&dir).vectors(emb.model());
+    let semantic = emb.query(query, std::time::Duration::from_secs(2)).ok();
     let mut hits: Vec<Hit> = match &semantic {
         Some(qv) => current
             .iter()
@@ -485,12 +486,12 @@ pub fn quick_recall_in(scopes: &[String], query: &str, kinds: &[&str], limit: us
     hits.sort_by(|a, b| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal));
     if semantic.is_some() && hits.len() > 1 {
         let rest: Vec<f32> = hits.iter().skip(1).take(5).map(|h| h.4).collect();
-        let floor = rest.iter().sum::<f32>() / rest.len() as f32 + MARGIN;
+        let floor = rest.iter().sum::<f32>() / rest.len() as f32 + emb.tuning().margin;
         hits.retain(|h| h.4 >= floor);
     }
     hits.truncate(limit);
     note("mode", if semantic.is_some() { "semantic" } else { "lexical" });
-    (hits, semantic.is_some())
+    (hits, semantic.map(|_| emb.tuning()))
 }
 
 /// Bookkeeping every event gets, before any feature looks at it.
@@ -651,7 +652,7 @@ pub fn handle(ev: &Value) -> Option<String> {
     aev.set("chars", contexts.iter().map(|c| c.len()).sum::<usize>());
     if event == "SessionStart" && !replaying {
         export_session(&session_id);
-        memory_embed::Ollama::from_env().warm();
+        memory_embed::Embedder::from_env().warm();
     }
     // Log hook calls that did or considered something, plus session starts (the denominator).
     if replaying || (fired.is_empty() && !noted && event != "SessionStart") {

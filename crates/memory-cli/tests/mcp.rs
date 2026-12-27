@@ -2,7 +2,7 @@
 //! drives them. Google, the client's metadata document and the Claude API are one local fake.
 
 mod common;
-use common::Sandbox;
+use common::{free_port, Sandbox};
 use memory_core::hash::sha256;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -19,10 +19,6 @@ impl Drop for Server {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 fn start(sb: &Sandbox, port: u16, env: &[(&str, &str)]) -> Server {
@@ -273,7 +269,11 @@ fn a_slow_model_holds_nobody_up() {
         assert!(t.elapsed() < Duration::from_secs(30), "stuck at {} vectors", vectors(&sb));
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(events(&sb).iter().any(|e| e["cmd"] == "embed" && e["embedded"].as_u64() > Some(0)));
+    // Logged once the round is over, a moment after its last vector is on disk.
+    while !events(&sb).iter().any(|e| e["cmd"] == "embed" && e["embedded"].as_u64() > Some(0)) {
+        assert!(t.elapsed() < Duration::from_secs(35), "embedding wasn't logged");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// A caller that heard nothing back tries again: the memory is there once, whether the first try is

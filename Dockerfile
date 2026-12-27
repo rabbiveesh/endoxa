@@ -1,4 +1,4 @@
-# The hosted store: `mem serve` with its embedding model beside it. See docs/hosting.md.
+# The hosted store: `mem serve` with its embedding model beside it (idle when EMBED_MODEL is Cloudflare's). See docs/hosting.md.
 
 FROM node:22-bookworm-slim AS ui
 WORKDIR /ui

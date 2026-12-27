@@ -4,21 +4,24 @@ that is only given Fly's share of the CPU. It replays what jammed the live serve
 
     sudo scripts/load-hosted.py target/release/mem            # about 20 minutes
     sudo scripts/load-hosted.py target/release/mem --quick    # about 6
+    sudo scripts/load-hosted.py target/release/mem --cloudflare '{"slow": 0.05}'   # embeddings from Cloudflare
 
 Exits 1 when a caller was left hanging, a save was lost or stored twice, or recalls were too slow.
 
 The server and its embedding model run in a CPU cgroup held to a Fly shared machine's quota: 5 ms in
 every 80 per vCPU, plus a burst allowance that is spent first (docs.fly.io/machines/cpu-performance).
 Root is needed for that. The model is a stand-in that burns CPU for as long as nomic does. The judge is
-one too, outside the cgroup, because the real one is an API that answers after a few seconds. The store
+one too, outside the cgroup, because the real one is an API that answers after a few seconds. So is the
+one for Cloudflare (cloudflare-standin.py), whose troubles --cloudflare takes as JSON ({} for none). The store
 and what is saved are made up. Not covered: the real model, Claude's rate limits, Google sign-in, Fly's
 proxy, disk speed, and memory running out (the peak is printed).
 """
-import argparse, collections, glob, http.client, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import argparse, collections, glob, http.client, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = "someone/parser"
-EMBED, CHAT, MEM = (int(os.environ.get("LOAD_PORT", 9911)) + i for i in range(3))
+EMBED, CHAT, MEM, CLOUD = (int(os.environ.get("LOAD_PORT", 9911)) + i for i in range(4))
+CLOUD_MODEL = "cloudflare:@cf/qwen/qwen3-embedding-0.6b"
 
 
 class Quiet(BaseHTTPRequestHandler):
@@ -118,7 +121,7 @@ class Machine:
         for d in {self.dir, self.acct if self.v1 else self.dir}: open(f"{d}/cgroup.procs", "w").write(str(os.getpid()))
 
 
-def made_up_store(d, n):
+def made_up_store(d, n, cloud):
     vec = {}
     for i in range(n):
         id, r = f"b_{i:012x}", random.Random(i)
@@ -126,8 +129,9 @@ def made_up_store(d, n):
         open(f"{d}/{id}.md", "w").write(
             f"---\nid: {id}\nslug: old{i}\nscope: {scope}\nclaim:\n  kind: text\n  text: >-\n    Old finding {i} about widget {i * 7} and gadget {i * 13}, "
             f"in a few more words to be of usual length.\nprovenance:\n  txn_time: 2026-01-01T00:00:00.000Z\nedges: []\n---\n" + "detail " * 60)
-        vec[id] = [r.gauss(0, .03) for _ in range(768)]
-    json.dump({"model": "nomic-embed-text", "vectors": vec}, open(f"{d}/.embeddings.json", "w"))
+        vec[id] = [r.gauss(0, .03) for _ in range(1024 if cloud else 768)]
+    name = "cf-qwen-qwen3-embedding-0.6b." if cloud else ""
+    json.dump({"model": CLOUD_MODEL if cloud else "nomic-embed-text", "vectors": vec}, open(f"{d}/.embeddings.{name}json", "w"))
 
 
 def call(tool, args):
@@ -157,6 +161,7 @@ def main():
     p.add_argument("--store", type=int, default=1900)
     p.add_argument("--restart", action="store_true", help="kill the server half way and start it again")
     p.add_argument("--minutes", type=float, default=30, help="give up on what isn't saved by then")
+    p.add_argument("--cloudflare", metavar="JSON", type=json.loads, help="embeddings come from Cloudflare's stand-in, with these settings")
     p.add_argument("--quick", action="store_true")
     a = p.parse_args()
     if a.quick: a.burst, a.minutes = a.burst / 3, a.minutes / 3
@@ -164,15 +169,18 @@ def main():
     root = tempfile.mkdtemp(prefix="mem-load-")
     store = f"{root}/store"
     os.makedirs(store)
-    made_up_store(store, a.store)
+    made_up_store(store, a.store, a.cloudflare is not None)
     machine = Machine(a.vcpus, a.burst)
     me = [sys.executable, os.path.abspath(__file__)]
-    kids = [subprocess.Popen(me + ["--model", str(a.embed_cost)], preexec_fn=machine.enter), subprocess.Popen(me + ["--judge-server", str(a.judge)])]
+    if a.cloudflare is None: embedder = subprocess.Popen(me + ["--model", str(a.embed_cost)], preexec_fn=machine.enter)
+    else: embedder = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(me[1]), "cloudflare-standin.py"), "--port", str(CLOUD)] + [x for k, v in a.cloudflare.items() for x in ("--" + k.replace("_", "-"), str(v))])
+    kids = [embedder, subprocess.Popen(me + ["--judge-server", str(a.judge)])]
     os.makedirs(f"{root}/bin")  # the image has curl and no git
     os.symlink("/usr/bin/curl", f"{root}/bin/curl")
     env = dict(os.environ, PATH=f"{root}/bin", MEMORY_DIR=store, HOME=root, XDG_CONFIG_HOME=root, NO_PROXY="127.0.0.1", OLLAMA_URL=f"http://127.0.0.1:{EMBED}", MALLOC_ARENA_MAX="2",
                ANTHROPIC_BASE_URL=f"http://127.0.0.1:{CHAT}", ANTHROPIC_API_KEY="x", PREJUDGE_MODEL="anthropic:sonnet", JUDGE_MODEL="anthropic:haiku",
                MEM_CHAT_SECS="20", MEM_SERVE_TOKEN="t")
+    if a.cloudflare is not None: env.update(EMBED_MODEL=CLOUD_MODEL, CLOUDFLARE_BASE_URL=f"http://127.0.0.1:{CLOUD}", CLOUDFLARE_ACCOUNT_ID="test", CLOUDFLARE_API_TOKEN="test")
     for k in ("MEM_NO_BG", "MEM_URL", "MEM_DATABASE_URL"): env.pop(k, None)
     srv = []
 
@@ -238,6 +246,11 @@ def main():
     print(f"{a.sessions} sessions, {len(claims)} memories, {len(secs['recall'])} recalls in {took:.0f}s; the CPU quota bit for {machine.starved:.0f}s of it; peak memory of `mem serve` {peak[0]} MB")
     for k in secs: print(f"  {k:7} p50 {q(k, .5):5.1f}s  p95 {q(k, .95):5.1f}s  max {q(k, 1):5.1f}s   " + ", ".join(f"{h.split(' ', 1)[1]} {n}" for h, n in sorted(how.items()) if h.startswith(k)))
     print(f"  stored once {len(claims) - len(missing) - len(twice)}, not stored {len(missing)}, stored twice {len(twice)}; still running: {srv[-1].poll() is None}")
+    if a.cloudflare is not None:
+        vecs = open(f"{store}/.embeddings.cf-qwen-qwen3-embedding-0.6b.bin", "rb").read(1000)
+        n = int.from_bytes(vecs[8:12], "little")
+        have = int.from_bytes(vecs[12 + n:16 + n], "little") - a.store
+        print(f"  embedded {have} of {len(claims) - len(missing)} by the end; Cloudflare's stand-in: {json.load(urllib.request.urlopen(f'http://127.0.0.1:{CLOUD}/_stats'))['calls']}")
     bad = [w for w, x in [
         ("calls hung past the client's 60 s", how["save hung"] + how["recall hung"]),
         ("memories were never stored", len(missing)), ("memories were stored twice", len(twice)),
@@ -245,7 +258,7 @@ def main():
         ("the server died", srv[-1].poll() is not None), ("answers took over 30 s at p95", max(q("save", .95), q("recall", .95)) > 30),
         ("recalls took over 10 s at p95", q("recall", .95) > 10),
         ("calls failed", sum(n for h, n in how.items() if "error" in h)),
-        ("the CPU quota never bit, so this proved nothing", machine.starved < took / 4),
+        ("the CPU quota never bit, so this proved nothing", a.cloudflare is None and machine.starved < took / 4),
     ] if x]
     for h in how:
         if "error" in h: print("  ", h)

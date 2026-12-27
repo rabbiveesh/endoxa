@@ -72,24 +72,25 @@ struct RecallSettings {
     /// Other branches of this repo: `soft` (visible, discounted by merge status, their defeats
     /// shown as contests) or `strict` (invisible until promoted). Env: `MEM_RECALL_BRANCHES`.
     branches: String,
-    /// The score floor: when even the nearest belief's raw similarity (nomic cosine) is under it,
-    /// recall says "nothing on file" instead of padding the list with filler. 0.62 was calibrated
-    /// on 48 rated recalls: a top under it was a miss 4 times in 5. 0 turns it off.
-    /// Env: `MEM_RECALL_FLOOR`.
-    floor: f32,
+    /// The score floor: when even the nearest belief's raw similarity (cosine) is under it,
+    /// recall says "nothing on file" instead of padding the list with filler. Unset, it is the embedding
+    /// model's own (`memory_embed::Tuning`): nomic's 0.62 was calibrated on 48 rated recalls, where a top
+    /// under it was a miss 4 times in 5. 0 turns it off. Env: `MEM_RECALL_FLOOR`.
+    floor: Option<f32>,
     /// At most this many hits from scopes not active here (another repo, a worktree id, or any
     /// repo when you're outside one), shown when they clear the floor and beat the best hit in
     /// scope. 0 turns it off. Env: `MEM_RECALL_ELSEWHERE`.
     elsewhere: usize,
     /// How much an exact-word (BM25) match counts next to embedding similarity: a hit scores
-    /// cosine + keyword × (its BM25 / the best BM25 for the query). 0.15 was the best of 0.05–0.3
-    /// on 134 rated recalls (0.1–0.2 were all close). 0 is embeddings only. Env: `MEM_RECALL_KEYWORD`.
-    keyword: f32,
+    /// cosine + keyword × (its BM25 / the best BM25 for the query). Unset, it is the embedding model's
+    /// own: with nomic 0.15 was the best of 0.05–0.3 on 134 rated recalls (0.1–0.2 were all close). 0 is
+    /// embeddings only. Env: `MEM_RECALL_KEYWORD`.
+    keyword: Option<f32>,
 }
 
 impl Default for RecallSettings {
     fn default() -> Self {
-        RecallSettings { bridges: true, audience: "private".into(), branches: "soft".into(), floor: 0.62, elsewhere: 3, keyword: 0.15 }
+        RecallSettings { bridges: true, audience: "private".into(), branches: "soft".into(), floor: None, elsewhere: 3, keyword: None }
     }
 }
 
@@ -189,6 +190,7 @@ fn main() {
         Cmd::Serve { host, port, open, world, store } => serve::cmd_serve(host, port, open, world, store),
         Cmd::Rate { items, verdict, note } => analytics::cmd_rate(items, verdict, note),
         Cmd::Db { action } => db::cmd_db(action),
+        Cmd::Embed => backlog::cmd_embed(),
         Cmd::Stats { by, since, repo } => analytics::cmd_stats(by, since, repo),
     }
 }
@@ -517,7 +519,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     hooks::end::surface_loose_ends(); // what the last session on this branch left open
     worker::maybe_kick_promote(&dir); // merged branches → canon, in the background
     let scopes = active_scopes();
-    let RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine } =
+    let RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine, no_vector } =
         match recall_core(&dir, scopes.clone(), &query, limit, None) {
             Ok(r) => r,
             Err(RecallMiss::NoStore | RecallMiss::Busy) => {
@@ -544,6 +546,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
         };
     ev.set("mode", if lexical { "lexical" } else { "semantic" });
     ev.set("dropped", dropped);
+    note_embedder(&mut ev, no_vector);
     note_floor(&mut ev, floor, floored, best_below, &elsewhere);
     note_keyword(&mut ev, keyword, &lifted);
     let adj = sg.adjacency(&defeated);
@@ -692,6 +695,19 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     }
 }
 
+/// The keyword share in force: as configured, else the embedding model's own.
+fn keyword_share() -> f32 {
+    load_settings().recall.keyword.unwrap_or_else(|| memory_embed::Embedder::from_env().tuning().keyword).max(0.0)
+}
+
+/// Which model placed the query, or why none did.
+pub(crate) fn note_embedder(ev: &mut analytics::Event, no_vector: Option<&'static str>) {
+    ev.set("embedder", memory_embed::Embedder::from_env().model());
+    if let Some(why) = no_vector {
+        ev.set("no_vector", why);
+    }
+}
+
 /// Log what the floor and the elsewhere pass did (ids and numbers only).
 pub(crate) fn note_floor(ev: &mut analytics::Event, floor: f32, floored: usize, best_below: Option<f32>, elsewhere: &[Hit]) {
     let r3 = |x: f32| (x as f64 * 1000.0).round() / 1000.0;
@@ -731,6 +747,8 @@ pub(crate) struct RecallOut {
     /// The first hit's plain cosine (logged as `top`; the hit's own score now carries the keyword
     /// share too). None when lexical or the list is empty.
     pub top_cosine: Option<f32>,
+    /// Why the query has no vector, when it was matched on words alone.
+    pub no_vector: Option<&'static str>,
     /// The floor in force (0 = off); when the whole list fell under it, how many hits that was
     /// and the best raw score among them.
     pub floor: f32,
@@ -769,12 +787,16 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
     // On an indexed store: among the candidates, not the whole scope.
     let dropped = sg.content().filter(|b| defeated.contains(&b.id)).count();
     let settings = load_settings().recall;
-    let keyword = settings.keyword.max(0.0);
+    let keyword = keyword_share();
     // `raw` is each belief's plain cosine: the floor judges it, before the keyword share and the
     // confidence and branch weights below.
+    let mut no_vector = None;
     let (mut hits, raw, mode) = match reader.rank(ranks.as_ref(), &current, keyword) {
         Ok((r, raw)) => (r, raw, format!("semantic; scopes: {}", scopes.join("+"))),
-        Err(reason) => (gather::lexical(ranks.as_ref(), &current, query), HashMap::new(), format!("lexical fallback ({reason})")),
+        Err(why) => {
+            no_vector = Some(why.kind());
+            (gather::lexical(ranks.as_ref(), &current, query), HashMap::new(), format!("lexical fallback ({why})"))
+        }
     };
     let lexical = mode.starts_with("lexical");
     if hits.is_empty() {
@@ -787,7 +809,7 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
         c.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap_or(std::cmp::Ordering::Equal));
         c.into_iter().take(limit).map(|(id, _)| id.clone()).collect()
     };
-    let floor = if lexical { 0.0 } else { settings.floor.max(0.0) };
+    let floor = if lexical { 0.0 } else { settings.floor.unwrap_or_else(|| memory_embed::Embedder::from_env().tuning().floor).max(0.0) };
     // CONFIDENCE BOOST (surfacing-stage, V1): gently re-rank current hits by their STRUCTURAL
     // confidence weight — directness × source_weight × corroboration × recency — not corroboration
     // alone. V1 measured recency + directness as load-bearing (the supports-only boost missed them).
@@ -841,13 +863,15 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
 
     // FLOOR (surfacing-stage), judged on the recall as a whole: when even the nearest belief is
     // under it, there is nothing on file, and ten weak hits would only be filler. It does not cut
-    // hits one by one: on 48 rated recalls, used and irrelevant hits sit at the same similarity
+    // hits one by one: with nomic, on 48 rated recalls, used and irrelevant hits sit at the same similarity
     // (a per-hit 0.62 cut dropped 30% of the useful hits along with 39% of the filler), while a
     // top under 0.62 was a miss 4 times in 5.
     hits.truncate(limit);
     let top = hits.iter().filter_map(|h| raw.get(&h.0).copied()).fold(None, |m: Option<f32>, s| Some(m.map_or(s, |m| m.max(s))));
+    // A hit without a vector yet got here on its words. How near it is isn't known, so it can't be ruled out.
+    let unknown = hits.iter().any(|h| !raw.contains_key(&h.0));
     let (floored, best_below) = match top {
-        Some(t) if t < floor => (std::mem::take(&mut hits).len(), Some(t)),
+        Some(t) if t < floor && !unknown => (std::mem::take(&mut hits).len(), Some(t)),
         _ => (0, None),
     };
 
@@ -859,7 +883,7 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
     let lifted = if lexical || keyword == 0.0 { Vec::new() } else { hits.iter().filter(|h| !by_cosine.contains(&h.0)).map(|h| h.0.clone()).collect() };
     let keyword = if lexical { 0.0 } else { keyword };
     let top_cosine = hits.first().and_then(|h| raw.get(&h.0).copied());
-    Ok(RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine })
+    Ok(RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine, no_vector })
 }
 
 /// Beliefs outside the active scopes that answer this query better than anything in them:
@@ -1112,7 +1136,7 @@ pub(crate) fn ask_core(dir: &std::path::Path, scopes: &[String], question: &str,
     if in_scope.unwrap_or(current.len()) == 0 {
         return Err(AskMiss::NoScope);
     }
-    let (mut hits, lexical) = match reader.rank(ranks.as_ref(), &current, load_settings().recall.keyword.max(0.0)) {
+    let (mut hits, lexical) = match reader.rank(ranks.as_ref(), &current, keyword_share()) {
         Ok((r, _)) => (r, false),
         Err(_) => (gather::lexical(ranks.as_ref(), &current, question), true),
     };
@@ -1607,15 +1631,13 @@ fn consolidate(dir: &PathBuf, new_id: &str, scope: &str, mut scopes: Vec<String>
     let Some(new) = sg.by_id(new_id) else {
         return 0;
     };
-    let oll = memory_embed::Ollama::from_env();
+    let emb = memory_embed::Embedder::from_env();
     // The write-time linkers read only the hints, so an indexed store needn't hand over every vector.
-    let mut vectors = if store.indexed() || backlog::on() { HashMap::new() } else { store.vectors(&oll.model) };
+    let mut vectors = if store.indexed() || backlog::on() { HashMap::new() } else { store.vectors(emb.model()) };
     if !backlog::on() && !vectors.contains_key(new_id) {
-        if let Ok(vs) = oll.embed(&[format!("search_document: {}", new.claim)]) {
-            if let Some(v) = vs.into_iter().next() {
-                vectors.insert(new_id.to_string(), v);
-                keep_vectors(store.save_vectors(&oll.model, &vectors, &[new_id.to_string()]));
-            }
+        if let Some(v) = emb.docs(&[&new.claim], memory_embed::PATIENT).ok().and_then(|v| v.into_iter().next().flatten()) {
+            vectors.insert(new_id.to_string(), v);
+            keep_vectors(store.save_vectors(emb.model(), &vectors, &[new_id.to_string()]));
         }
     }
     let ctx = LinkCtx { new, graph: &sg, vectors: &vectors, hints };
@@ -1718,21 +1740,7 @@ fn consolidate_pass(dir: &PathBuf, scopes: &[String], limit: usize) -> Result<(u
     }
 
     // make sure every in-scope content belief has an embedding (candidate generation needs it)
-    let oll = memory_embed::Ollama::from_env();
-    let mut vectors = memory_store::open(dir).vectors(&oll.model);
-    let need: Vec<&Belief> = content.iter().copied().filter(|b| !vectors.contains_key(&b.id)).collect();
-    if !need.is_empty() {
-        let docs: Vec<String> = need.iter().map(|b| format!("search_document: {}", b.claim)).collect();
-        match oll.embed(&docs) {
-            Ok(vs) => {
-                for (b, v) in need.iter().zip(vs) {
-                    vectors.insert(b.id.clone(), v);
-                }
-                keep_vectors(memory_store::open(dir).save_vectors(&oll.model, &vectors, &ids_of(&need)));
-            }
-            Err(e) => return Err(format!("embedding failed ({e})")),
-        }
-    }
+    let vectors = vectors_for(dir, &content).map_err(|e| format!("embedding failed ({e})"))?;
 
     let judge = memory_embed::background_judge();
     // newest-first: consolidate the most recently remembered beliefs (they're the unlinked ones)
@@ -1780,15 +1788,11 @@ fn consolidate_pass(dir: &PathBuf, scopes: &[String], limit: usize) -> Result<(u
 /// already-confirmed pairs without re-paying for judgment.
 /// Judge model: `SWEEP_MODEL` > `JUDGE_MODEL` > `claude:haiku` (V8: qwen-class judges are why
 /// V7's from-scratch linker failed; sweeping wants the strongest judge available).
-fn cmd_sweep(limit: usize, threshold: f32, dry: bool) {
+fn cmd_sweep(limit: usize, threshold: Option<f32>, dry: bool) {
     if let Err(e) = sweep_pass(&store_dir(), &active_scopes(), limit, threshold, dry, true) {
         println!("{e}"); // benign infos (empty store, tiny scope) — stdout, like every sibling command
     }
 }
-
-/// The similarity floor shared by `mem sweep`'s default and the background worker — one
-/// literal, so retuning it can't silently diverge the two (review finding).
-pub const SWEEP_DEFAULT_THRESHOLD: f32 = 0.80;
 
 /// What a sweep pass did — consumed by `cmd_sweep` and the background worker (metrics ledger:
 /// judged→targets, drawn→new_edges; per-pair judge errors ride in `errors`).
@@ -1807,7 +1811,9 @@ pub struct SweepPassResult {
 /// for a deliberate `mem sweep` — the dry-run preview/veto window belongs to the human, so the
 /// background worker must never flush it (review finding: the daily piggyback would otherwise
 /// commit an unreviewed preview, unbounded by its own limit).
-pub fn sweep_pass(dir: &PathBuf, scopes: &[String], limit: usize, threshold: f32, dry: bool, replay_ledger: bool) -> Result<SweepPassResult, String> {
+pub fn sweep_pass(dir: &PathBuf, scopes: &[String], limit: usize, threshold: Option<f32>, dry: bool, replay_ledger: bool) -> Result<SweepPassResult, String> {
+    // The embedding model's own bar, unless one is given.
+    let threshold = threshold.unwrap_or(memory_embed::Embedder::from_env().tuning().near);
     let g = memory_store::load(dir).map_err(|_| "No memories yet.".to_string())?;
     let sg = strict_graph(&g, scopes);
     let defeated = sg.defeated();
@@ -1817,21 +1823,7 @@ pub fn sweep_pass(dir: &PathBuf, scopes: &[String], limit: usize, threshold: f32
     }
 
     // embeddings for every in-scope content belief (candidate generation needs them)
-    let oll = memory_embed::Ollama::from_env();
-    let mut vectors = memory_store::open(dir).vectors(&oll.model);
-    let need: Vec<&Belief> = content.iter().copied().filter(|b| !vectors.contains_key(&b.id)).collect();
-    if !need.is_empty() {
-        let docs: Vec<String> = need.iter().map(|b| format!("search_document: {}", b.claim)).collect();
-        match oll.embed(&docs) {
-            Ok(vs) => {
-                for (b, v) in need.iter().zip(vs) {
-                    vectors.insert(b.id.clone(), v);
-                }
-                keep_vectors(memory_store::open(dir).save_vectors(&oll.model, &vectors, &ids_of(&need)));
-            }
-            Err(e) => return Err(format!("embedding failed ({e}); can't generate sweep candidates")),
-        }
-    }
+    let vectors = vectors_for(dir, &content).map_err(|e| format!("embedding failed ({e}); can't generate sweep candidates"))?;
 
     // ledger: pair_key -> {verdict, why, at, committed} — judged pairs are never re-paid for,
     // and a forgotten (vetoed) sweep edge stays forgotten because its pair stays "confirmed".
@@ -1916,7 +1908,7 @@ belief says has changed). Reply JSON: {\"verdict\":\"KEEP\"|\"MISLEADING\",\"why
         let older_t = if older.txn_time.len() >= 10 { &older.txn_time[..10] } else { "?" };
         let newer_t = if newer.txn_time.len() >= 10 { &newer.txn_time[..10] } else { "?" };
         let u = format!("OLDER ({older_t}): {}\n\nNEWER ({newer_t}): {}", older.claim, newer.claim);
-        match memory_embed::chat_json(&oll.url, m, sys, &u) {
+        match memory_embed::chat_json(&memory_embed::Ollama::from_env().url, m, sys, &u) {
             Ok(v) => {
                 let verdict = v.get("verdict").and_then(|x| x.as_str()).unwrap_or("").to_uppercase();
                 Some(SweepVerdict {
@@ -2033,23 +2025,12 @@ fn cmd_reduce(dry_run: bool) {
 
     // Ensure every current content belief has an embedding to back the re-gate `sim` closure
     // (the byte-identical-claim signal needs none, but the edge-reuse signal does).
-    let oll = memory_embed::Ollama::from_env();
-    let mut vectors = memory_store::open(&dir).vectors(&oll.model);
-    let need: Vec<&Belief> = current.iter().copied().filter(|b| !vectors.contains_key(&b.id)).collect();
-    if !need.is_empty() {
-        let docs: Vec<String> = need.iter().map(|b| format!("search_document: {}", b.claim)).collect();
-        match oll.embed(&docs) {
-            Ok(vs) => {
-                for (b, v) in need.iter().zip(vs) {
-                    vectors.insert(b.id.clone(), v);
-                }
-                keep_vectors(memory_store::open(&dir).save_vectors(&oll.model, &vectors, &ids_of(&need)));
-            }
-            // Degrade gracefully: without embeddings the edge-reuse signal can't re-gate, but the
-            // byte-identical-claim signal still collapses exact duplicates.
-            Err(e) => eprintln!("(no embeddings: {e}; reducing on identical claims only)"),
-        }
-    }
+    // Degrade gracefully: without embeddings the edge-reuse signal can't re-gate, but the
+    // byte-identical-claim signal still collapses exact duplicates.
+    let vectors = vectors_for(&dir, &current).unwrap_or_else(|e| {
+        eprintln!("(no embeddings: {e}; reducing on identical claims only)");
+        memory_store::open(&dir).vectors(memory_embed::Embedder::from_env().model())
+    });
     let sim = |a: &str, b: &str| -> Option<f32> {
         match (vectors.get(a), vectors.get(b)) {
             (Some(va), Some(vb)) => Some(cosine(va, vb)),
@@ -2167,21 +2148,7 @@ fn dream_pass(dir: &PathBuf, scopes: &[String], limit: usize) -> Result<DreamOut
     }
 
     // novelty needs an embedding for every in-scope belief (it's distance-driven).
-    let oll = memory_embed::Ollama::from_env();
-    let mut vectors = memory_store::open(dir).vectors(&oll.model);
-    let need: Vec<&Belief> = content.iter().copied().filter(|b| !vectors.contains_key(&b.id)).collect();
-    if !need.is_empty() {
-        let docs: Vec<String> = need.iter().map(|b| format!("search_document: {}", b.claim)).collect();
-        match oll.embed(&docs) {
-            Ok(vs) => {
-                for (b, v) in need.iter().zip(vs) {
-                    vectors.insert(b.id.clone(), v);
-                }
-                keep_vectors(memory_store::open(dir).save_vectors(&oll.model, &vectors, &ids_of(&need)));
-            }
-            Err(e) => return Err(format!("embedding failed ({e})")),
-        }
-    }
+    let vectors = vectors_for(dir, &content).map_err(|e| format!("embedding failed ({e})"))?;
 
     let (probed, attempts0, bridges0) = load_probes(dir);
     // spread coverage: oldest beliefs first (newest get linked by NREM/REM consolidate already).
@@ -2399,7 +2366,7 @@ fn cmd_debt(query: String) {
     }
     // optional semantic filter (graceful: if embeddings are missing, show everything)
     if !query.trim().is_empty() {
-        if let Ok((hits, _)) = rank(&dir, &debts, query.trim(), load_settings().recall.keyword.max(0.0), || embed_query(query.trim())) {
+        if let Ok((hits, _)) = rank(&dir, &debts, query.trim(), keyword_share(), || embed_query(query.trim())) {
             let order: Vec<String> = hits.into_iter().map(|(id, _, _, _)| id).collect();
             debts.retain(|b| order.contains(&b.id));
             debts.sort_by_key(|b| order.iter().position(|id| id == &b.id).unwrap_or(usize::MAX));
@@ -2735,7 +2702,7 @@ fn ids_of(beliefs: &[&Belief]) -> Vec<String> {
 /// Hybrid rank: embedding similarity plus a share of keyword (BM25) match, best first. Also returns
 /// each belief's raw cosine, which the floor and the elsewhere bar judge by. Err → caller falls
 /// back to lexical. `asked` gives the query's vector, once.
-fn rank(dir: &PathBuf, current: &[&Belief], query: &str, keyword: f32, asked: impl FnOnce() -> Result<Vec<f32>, String>) -> Result<(Vec<Hit>, HashMap<String, f32>), String> {
+fn rank(dir: &PathBuf, current: &[&Belief], query: &str, keyword: f32, asked: impl FnOnce() -> Result<Vec<f32>, memory_embed::EmbedError>) -> Result<(Vec<Hit>, HashMap<String, f32>), memory_embed::EmbedError> {
     let vectors = vectors_for(dir, current)?;
     let qv = asked()?;
     let raw: HashMap<String, f32> = current.iter().filter_map(|b| Some((b.id.clone(), cosine(&qv, vectors.get(&b.id)?)))).collect();
@@ -2764,38 +2731,37 @@ fn blend(current: &[&Belief], raw: &HashMap<String, f32>, words: impl Fn(usize) 
 }
 
 /// The vectors of `current`, embedding the missing ones; a server leaves those to its background.
-fn vectors_for(dir: &PathBuf, current: &[&Belief]) -> Result<HashMap<String, Vec<f32>>, String> {
-    let oll = memory_embed::Ollama::from_env();
-    let mut cache = memory_store::open(dir).vectors(&oll.model);
+fn vectors_for(dir: &PathBuf, current: &[&Belief]) -> Result<HashMap<String, Vec<f32>>, memory_embed::EmbedError> {
+    let emb = memory_embed::Embedder::from_env();
+    let store = memory_store::open(dir);
+    let mut cache = store.vectors(emb.model());
     let need: Vec<&Belief> = current.iter().copied().filter(|b| !cache.contains_key(&b.id)).collect();
-    if need.is_empty() {
-        return Ok(cache);
-    }
-    if backlog::on() {
+    if !need.is_empty() && backlog::on() {
         backlog::wake();
         return Ok(cache);
     }
-    let docs: Vec<String> = need.iter().map(|b| format!("search_document: {}", b.claim)).collect();
-    for (b, v) in need.iter().zip(oll.embed(&docs)?) {
-        cache.insert(b.id.clone(), v);
+    for some in need.chunks(emb.batch()) {
+        let claims: Vec<&str> = some.iter().map(|b| b.claim.as_str()).collect();
+        for (b, v) in some.iter().zip(emb.docs(&claims, memory_embed::PATIENT)?) {
+            cache.extend(v.map(|v| (b.id.clone(), v)));
+        }
+        // Saved as it goes, so a failure half way doesn't lose what came before.
+        keep_vectors(store.save_vectors(emb.model(), &cache, &ids_of(some)));
     }
-    keep_vectors(memory_store::open(dir).save_vectors(&oll.model, &cache, &ids_of(&need)));
     Ok(cache)
 }
 
 /// The query's vector. On a server it goes ahead of memories waiting to be embedded, and gives up
 /// while there is still time to answer by words.
-fn embed_query(query: &str) -> Result<Vec<f32>, String> {
-    let oll = memory_embed::Ollama::from_env();
-    let text = [format!("search_query: {query}")];
-    let got = if backlog::on() {
-        let _turn = backlog::MODEL.enter(std::time::Duration::from_secs(1)).ok_or("the embedding model is busy")?;
-        let _asking = backlog::asking();
-        oll.embed_within(&text, backlog::QUERY_SECS)?
-    } else {
-        oll.embed(&text)?
-    };
-    got.into_iter().next().ok_or_else(|| "no query embedding".into())
+fn embed_query(query: &str) -> Result<Vec<f32>, memory_embed::EmbedError> {
+    let emb = memory_embed::Embedder::from_env();
+    if !backlog::on() {
+        return emb.query(query, if emb.remote() { std::time::Duration::from_secs(10) } else { memory_embed::PATIENT });
+    }
+    let gate = if emb.remote() { &backlog::REMOTE } else { &backlog::MODEL };
+    let _turn = gate.enter(std::time::Duration::from_secs(1)).ok_or(memory_embed::EmbedError::Busy(None))?;
+    let _asking = backlog::asking();
+    emb.query(query, backlog::QUERY_WAIT)
 }
 
 /// No embeddings: rank by keyword match alone (the same BM25 the hybrid uses), dropping beliefs

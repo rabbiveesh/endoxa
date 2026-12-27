@@ -123,7 +123,7 @@ pub struct SweepStats {
 }
 
 pub struct Sweeper {
-    /// Candidate gate: cosine similarity floor (0.80 measured as the useful knee on the real store).
+    /// Candidate gate: cosine similarity floor (with nomic, 0.80 measured as the useful knee on the real store).
     pub threshold: f32,
 }
 
@@ -257,7 +257,7 @@ pub struct Reducer {
 
 impl Default for Reducer {
     fn default() -> Self {
-        Reducer { dup_sim: 0.94 }
+        Reducer { dup_sim: memory_embed::Embedder::from_env().tuning().dup }
     }
 }
 
@@ -463,7 +463,8 @@ impl Default for ProximityLinker {
     fn default() -> Self {
         // High threshold + small k: only near-duplicate-strength relations (useful for the
         // future collapse/dedup semantic). Avoids a dense relates-to mat in coherent stores.
-        ProximityLinker { k: 3, strong: 0.88, plausible: 0.80 }
+        let t = memory_embed::Embedder::from_env().tuning();
+        ProximityLinker { k: 3, strong: t.same, plausible: t.near }
     }
 }
 
@@ -532,7 +533,7 @@ impl JudgmentLinker {
             model: memory_embed::background_judge(),
             depends_model: std::env::var("DEPENDS_MODEL").ok().filter(|s| !s.trim().is_empty()),
             k: 3,
-            min_sim: 0.55,
+            min_sim: memory_embed::Embedder::from_env().tuning().related,
         }
     }
 

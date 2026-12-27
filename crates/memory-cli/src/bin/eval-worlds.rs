@@ -228,13 +228,14 @@ fn run_llm_fixture(
     // through the same pluggable chat seam (`GRADE_MODEL`, default = the reducer's ref).
     let mut texts: Vec<String> = Vec::new();
     for (_, a) in &answers {
-        texts.push(format!("search_document: {a}"));
+        texts.push(a.clone());
     }
     for (_, exp) in &f.expected_by_world {
-        texts.push(format!("search_document: {exp}"));
+        texts.push(exp.clone());
     }
-    match oll.embed(&texts) {
+    match memory_embed::Embedder::from_env().docs(&texts, memory_embed::PATIENT) {
         Ok(vecs) => {
+            let vecs: Vec<Vec<f32>> = vecs.into_iter().map(Option::unwrap_or_default).collect();
             let (ans_vecs, gold_vecs) = vecs.split_at(answers.len());
             for (i, (wname, _)) in answers.iter().enumerate() {
                 let own = f.expected_by_world.iter().position(|(w, _)| w == wname);
