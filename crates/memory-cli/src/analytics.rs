@@ -457,6 +457,8 @@ struct Group {
     held: usize,
     viewer: [usize; 6], // page loads, recalls, memories written, of those with an edge, ratings, asks
     mcp: [usize; 7], // over MCP: recalls, expands, asks, memories written, ratings, refused calls, sign-ins
+    sleeps: usize,  // times a hosted server stopped itself when idle
+    awake: u64,     // ... and the seconds it had been up
     floor_on: usize,     // recalls that ran with a score floor
     floor_empty: usize,  // ... and came back "nothing on file"
     floored: usize,      // hits the floor left out
@@ -614,6 +616,10 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
             }
         }
         match e["cmd"].as_str().unwrap_or("") {
+            "sleep" => {
+                g.sleeps += 1;
+                g.awake += e["up"].as_u64().unwrap_or(0);
+            }
             "recall" => {
                 g.recalls += 1;
                 g.recall_ms.push(e["ms"].as_u64().unwrap_or(0));
@@ -815,6 +821,9 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
         if g.mcp.iter().any(|n| *n > 0) {
             let m = g.mcp;
             println!("  mcp       {} recalls · {} expands · {} asks · {} memories written · {} ratings · {} refused · {} sign-ins", m[0], m[1], m[2], m[3], m[4], m[5], m[6]);
+        }
+        if g.sleeps > 0 {
+            println!("  server    slept {} times · {:.1} hours awake before that", g.sleeps, g.awake as f64 / 3600.0);
         }
         println!("  other     ask {} · forget {}\n", g.asks, g.forgets);
     }

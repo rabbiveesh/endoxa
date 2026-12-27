@@ -3,6 +3,9 @@
 # matching on words, so the model is restarted on its own and never takes the server down.
 set -eu
 mkdir -p "$MEMORY_DIR"
+# Nothing is running yet, so a worker's lock left by a machine stopped mid-pass is stale. Its pid may
+# belong to another process by now, which would hold up background work for hours.
+rm -f "$MEMORY_DIR/.worker.lock" "$MEMORY_DIR/.worker-state.lock"
 (while true; do ollama serve || true; sleep 2; done) &
 (
   for _ in $(seq 60); do
@@ -10,4 +13,10 @@ mkdir -p "$MEMORY_DIR"
     sleep 1
   done
 ) &
+# A request can be what woke the machine. Once ollama listens, that request waits for the model;
+# before that, its recall would fall back to matching on words.
+for _ in $(seq 100); do
+  curl -sf "$OLLAMA_URL/api/version" >/dev/null && break
+  sleep 0.1
+done
 exec mem serve --host 0.0.0.0 --port 8080

@@ -13,13 +13,18 @@ primary_region = "iad"
   SWEEP_MODEL = "anthropic:haiku"
   ASK_MODEL = "anthropic:sonnet"
 
-# One machine, always on: the store is files on one volume, and a stopped machine would make the
-# next recall wait for the model.
+  # Asleep when idle: after this long without a request, and with its judging done, the server exits
+  # and Fly stops billing the machine. The next request starts it again.
+  MEM_IDLE_EXIT_SECS = "300"
+
+# One machine: the store is files on one volume. Fly wakes it but never stops it, because Fly only
+# sees requests and would cut off background judging.
 [http_service]
   internal_port = 8080
   force_https = true
   auto_stop_machines = "off"
-  min_machines_running = 1
+  auto_start_machines = true
+  min_machines_running = 0
 
   [[http_service.checks]]
     method = "GET"
@@ -27,6 +32,10 @@ primary_region = "iad"
     interval = "30s"
     timeout = "5s"
     grace_period = "20s"
+
+# The server exits with 0 when idle, and that has to leave the machine stopped.
+[[restart]]
+  policy = "on-failure"
 
 [[mounts]]
   source = "memory"

@@ -77,7 +77,10 @@ impl Sandbox {
         let mut ev = ev;
         ev["cwd"] = Value::String(cwd.to_string_lossy().into_owned());
         let mut child = self.cmd(&self.root).arg("hook").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        child.stdin.take().unwrap().write_all(ev.to_string().as_bytes()).unwrap();
+        // A hook that has nothing to do may exit before it reads the event.
+        if let Err(e) = child.stdin.take().unwrap().write_all(ev.to_string().as_bytes()) {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+        }
         let o = child.wait_with_output().unwrap();
         assert!(o.status.success());
         String::from_utf8_lossy(&o.stdout).trim().to_string()

@@ -20,7 +20,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 mod mcp;
 mod oauth;
@@ -35,6 +36,7 @@ struct Server {
     author: String,
     /// Sign-in for `/mcp`, when hosted.
     oauth: Option<oauth::OAuth>,
+    traffic: Mutex<Traffic>,
 }
 
 /// The https origin a hosted store is reached at (`MEM_PUBLIC_URL`); None on a laptop.
@@ -114,7 +116,7 @@ pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<Stri
         std::process::exit(1);
     };
     let ui_dir = std::env::var("MEM_UI_DIR").ok().map(PathBuf::from);
-    let server = Arc::new(Server { world: world.clone(), token, ui_dir, author: human_id(), oauth });
+    let server = Arc::new(Server { world: world.clone(), token, ui_dir, author: human_id(), oauth, traffic: Mutex::default() });
     let url = format!("http://{}:{port}/", if loopback { "127.0.0.1" } else { host.as_str() });
     let mut ev = analytics::Event::start("serve");
     ev.set("loopback", loopback);
@@ -138,11 +140,81 @@ pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<Stri
     if open {
         let _ = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(&url).spawn();
     }
+    let idle = std::env::var("MEM_IDLE_EXIT_SECS").ok().and_then(|v| v.trim().parse().ok()).filter(|s| *s > 0);
+    if let Some(secs) = idle {
+        println!("stops after {secs}s without a request, once background work is done");
+        let s = Arc::clone(&server);
+        std::thread::spawn(move || sleep_when_idle(&s, Duration::from_secs(secs)));
+    }
     for stream in listener.incoming().flatten() {
         let s = Arc::clone(&server);
+        s.traffic.lock().unwrap().open += 1;
         std::thread::spawn(move || {
+            let _open = Open(&s);
             let _ = handle(&s, stream);
         });
+    }
+}
+
+/// What the idle check looks at.
+struct Traffic {
+    /// Connections being answered.
+    open: usize,
+    /// Requests that kept the server awake, and the latest one.
+    served: u64,
+    last: Instant,
+}
+
+impl Default for Traffic {
+    fn default() -> Traffic {
+        Traffic { open: 0, served: 0, last: Instant::now() }
+    }
+}
+
+/// Counts a connection as open until its thread is done, however it ends.
+struct Open<'a>(&'a Server);
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        self.0.traffic.lock().unwrap_or_else(|e| e.into_inner()).open -= 1;
+    }
+}
+
+/// Exit once nothing has been asked for `idle` and the background worker is done, so the host can
+/// stop the machine and start it at the next request (`MEM_IDLE_EXIT_SECS`). The host can't make
+/// this call: it sees requests, and judging isn't one.
+fn sleep_when_idle(s: &Server, idle: Duration) {
+    let (up, dir) = (Instant::now(), crate::store_dir());
+    let mut checked = None; // the quiet spell that already had its last check for due work
+    loop {
+        std::thread::sleep((idle / 4).min(Duration::from_secs(5)));
+        let (last, served) = {
+            let t = s.traffic.lock().unwrap();
+            if t.open > 0 || t.last.elapsed() < idle {
+                continue;
+            }
+            (t.last, t.served)
+        };
+        if crate::worker::running() {
+            continue;
+        }
+        if checked != Some(last) {
+            checked = Some(last);
+            if crate::worker::kick_if_due(&dir) {
+                continue;
+            }
+        }
+        // Holding the lock keeps a request that arrives now from starting work the exit would cut off.
+        let t = s.traffic.lock().unwrap();
+        if t.open > 0 || t.last != last {
+            continue;
+        }
+        let mut ev = analytics::Event::start("sleep");
+        ev.set("up", up.elapsed().as_secs());
+        ev.set("served", served);
+        ev.finish();
+        println!("idle for {}s, stopping", idle.as_secs());
+        std::process::exit(0);
     }
 }
 
@@ -190,7 +262,7 @@ impl Resp {
 }
 
 fn handle(s: &Server, stream: TcpStream) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut head = reader.by_ref().take(64 << 10); // the request line and headers, together
     let mut line = String::new();
@@ -216,6 +288,12 @@ fn handle(s: &Server, stream: TcpStream) -> std::io::Result<()> {
     let (path, qs) = target.split_once('?').unwrap_or((target, ""));
     let req = Req { method: method.to_string(), path: percent_decode(path), query: parse_query(qs), headers, body };
     let resp = route(s, &req);
+    // Health checks and strangers don't keep a hosted server awake.
+    if resp.status < 400 && req.path != "/healthz" {
+        let mut t = s.traffic.lock().unwrap();
+        t.served += 1;
+        t.last = Instant::now();
+    }
     write_resp(stream, resp)
 }
 
@@ -1211,13 +1289,13 @@ mod tests {
 
     #[test]
     fn static_paths_never_escape() {
-        let s = Server { world: None, token: None, ui_dir: Some(std::env::temp_dir()), author: "t".into(), oauth: None };
+        let s = Server { world: None, token: None, ui_dir: Some(std::env::temp_dir()), author: "t".into(), oauth: None, traffic: Mutex::default() };
         assert_eq!(static_file(&s, "/../etc/passwd").status, 404);
     }
 
     #[test]
     fn tokens_gate_everything() {
-        let s = Server { world: None, token: Some("sekrit".into()), ui_dir: None, author: "t".into(), oauth: None };
+        let s = Server { world: None, token: Some("sekrit".into()), ui_dir: None, author: "t".into(), oauth: None, traffic: Mutex::default() };
         let mk = |h: &[(&str, &str)]| Req {
             method: "GET".into(),
             path: "/api/context".into(),

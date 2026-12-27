@@ -26,9 +26,12 @@ fn free_port() -> u16 {
 }
 
 fn start(sb: &Sandbox, port: u16, env: &[(&str, &str)]) -> Server {
-    let child = sb
-        .cmd(&sb.root)
-        .envs(env.iter().copied())
+    let mut cmd = sb.cmd(&sb.root);
+    for (k, v) in env {
+        // An empty value takes the variable away.
+        if v.is_empty() { cmd.env_remove(k) } else { cmd.env(k, v) };
+    }
+    let child = cmd
         .env("NO_PROXY", "127.0.0.1")
         .args(["serve", "--port", &port.to_string()])
         .stdout(Stdio::null())
@@ -236,7 +239,11 @@ struct Hosted {
 
 fn hosted(sb: &Sandbox, extra: &[(&str, &str)]) -> Hosted {
     let fake = fake();
-    let port = free_port();
+    let srv = hosted_server(sb, &fake, free_port(), extra);
+    Hosted { srv, client: format!("http://127.0.0.1:{}/client.json", fake.port), fake }
+}
+
+fn hosted_server(sb: &Sandbox, fake: &Fake, port: u16, extra: &[(&str, &str)]) -> Server {
     let (origin, base) = (format!("http://127.0.0.1:{}", fake.port), format!("http://127.0.0.1:{port}"));
     let (google, claude) = (format!("{origin}/google"), origin.clone());
     let mut env = vec![
@@ -252,8 +259,7 @@ fn hosted(sb: &Sandbox, extra: &[(&str, &str)]) -> Hosted {
         ("ANTHROPIC_API_KEY", "sk-test"),
     ];
     env.extend(extra);
-    let srv = start(sb, port, &env);
-    Hosted { srv, client: format!("{origin}/client.json"), fake }
+    start(sb, port, &env)
 }
 
 const VERIFIER: &str = "a-verifier-long-enough-to-be-one-0123456789";
@@ -399,4 +405,62 @@ fn the_claude_api_judges_a_write() {
     let ev = events(&sb);
     let ev = ev.iter().find(|e| e["cmd"] == "remember").unwrap();
     assert_eq!((&ev["prejudge"], &ev["kind"]), (&json!("accepted"), &json!("decision")), "{ev}");
+}
+
+/// A hosted machine stops itself when nobody asks for anything, but not in the middle of judging,
+/// and a sign-in outlives it.
+#[test]
+fn an_idle_server_finishes_its_judging_and_exits() {
+    let sb = Sandbox::new("mcp-sleep");
+    let store = sb.store();
+    for i in 1..=2 {
+        let md = format!(
+            "---\nid: b_{i}\nslug: s{i}\nscope: global\nclaim:\n  kind: text\n  text: >-\n    claim {i}\nprovenance:\n  txn_time: 2026-01-0{i}T00:00:00.000Z\nedges: []\n---\n"
+        );
+        std::fs::write(store.join(format!("b_{i}.md")), md).unwrap();
+    }
+    std::fs::write(store.join(".embeddings.json"), r#"{"model":"nomic-embed-text","vectors":{"b_1":[1.0,0.0],"b_2":[1.0,0.1]}}"#).unwrap();
+    // Writes are waiting, and the last pass was long ago: due, though no write will come to say so.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    std::fs::write(store.join(".worker-state.json"), format!(r#"{{"last_run":1,"last_dream":{now},"last_sweep":{now},"writes_since":2,"runs":1}}"#)).unwrap();
+    // The judge takes longer than the server waits when idle.
+    let judge = sb.root.join("claude");
+    std::fs::write(&judge, "#!/bin/sh\ncat >/dev/null\nsleep 2\necho '{\"result\":\"{\\\"relation\\\":\\\"none\\\"}\",\"is_error\":false}'\n").unwrap();
+    std::fs::set_permissions(&judge, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let env = [("MEM_NO_BG", ""), ("MEM_IDLE_EXIT_SECS", "1"), ("CLAUDE_BIN", judge.to_str().unwrap()), ("JUDGE_MODEL", "claude:haiku"), ("OLLAMA_URL", "http://127.0.0.1:9")];
+    let mut h = hosted(&sb, &env);
+
+    let end = h.sign_in("dana@example.com");
+    let got = h.swap(&param(&end.headers["location"], "code"), VERIFIER);
+    assert_eq!(got.status, 200, "{}", got.text);
+    let refresh = got.json["refresh_token"].as_str().unwrap().to_string();
+
+    // Health checks and strangers don't keep it up.
+    let t = Instant::now();
+    let status = loop {
+        if let Some(s) = h.srv.0.try_wait().unwrap() {
+            break s;
+        }
+        assert!(t.elapsed() < Duration::from_secs(20), "never went to sleep");
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", h.srv.1)) {
+            let _ = write!(s, "GET {} HTTP/1.1\r\n\r\n", if t.elapsed().as_millis() % 2 == 0 { "/healthz" } else { "/api/beliefs" });
+            let _ = s.read_to_string(&mut String::new());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(status.code(), Some(0));
+    let metrics = std::fs::read_to_string(store.join(".worker-metrics.jsonl")).expect("the pass ran");
+    assert!(metrics.contains(r#""job":"consolidate""#) && metrics.contains(r#""chat_errors":0"#) && metrics.contains(r#""ok":true"#), "{metrics}");
+    let state = std::fs::read_to_string(store.join(".worker-state.json")).unwrap();
+    assert!(state.contains(r#""writes_since":0"#), "it finished: {state}");
+    let ev = events(&sb);
+    let ev = ev.iter().find(|e| e["cmd"] == "sleep").expect("logged");
+    assert!(ev["up"].as_u64().unwrap() >= 2 && ev["served"].as_u64().unwrap() >= 3, "{ev}");
+    let stats = sb.cmd(&sb.root).arg("stats").output().unwrap();
+    assert!(String::from_utf8_lossy(&stats.stdout).contains("server    slept 1 times"));
+
+    // Woken, it still knows the sign-in.
+    h.srv = hosted_server(&sb, &h.fake, h.srv.1, &[]);
+    let again = h.token(&format!("grant_type=refresh_token&refresh_token={refresh}"));
+    assert_eq!(again.status, 200, "{}", again.text);
 }

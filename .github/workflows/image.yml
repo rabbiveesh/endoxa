@@ -14,7 +14,7 @@ jobs:
       - run: docker build -t endoxa .
       - name: Save and recall over /mcp
         run: |
-          docker run -d --name endoxa --memory 1g --cpus 2 -p 8080:8080 -e MEM_SERVE_TOKEN=ci -e MEM_REMEMBER_PREJUDGE=false endoxa
+          docker run -d --name endoxa --memory 1g --cpus 2 -p 8080:8080 -e MEM_SERVE_TOKEN=ci -e MEM_REMEMBER_PREJUDGE=false -e MEM_IDLE_EXIT_SECS=20 endoxa
           for i in $(seq 60); do curl -sf localhost:8080/healthz && break; sleep 1; done
           call() { curl -sf localhost:8080/mcp -H 'Authorization: Bearer ci' -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}"; }
           for i in $(seq 60); do docker exec endoxa curl -sf localhost:11434/api/ps | grep -q nomic && break; sleep 1; done
@@ -25,5 +25,18 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8080/api/beliefs)" = 401
           curl -s 'localhost:8080/?token=ci' -o /dev/null -w '%{http_code}\n'
           docker stats --no-stream endoxa; docker image ls endoxa
+      - name: Sleep when idle, then recall by meaning on waking
+        run: |
+          docker exec endoxa sh -c 'echo 1 > /data/beliefs/.worker.lock' # as a pass cut off by a stop leaves it
+          test "$(timeout 90 docker wait endoxa)" = 0
+          sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null # the model comes off the disk again
+          t0=$(date +%s%N); docker start endoxa
+          until curl -sf localhost:8080/mcp -H 'Authorization: Bearer ci' -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"recall","arguments":{"query":"where do thumbnails get resized","repo":"dana/widgets"}}}' >woken.json; do
+            test $(( ($(date +%s%N) - t0) / 1000000000 )) -lt 60; sleep 0.05
+          done
+          echo "first recall answered $(( ($(date +%s%N) - t0) / 1000000 )) ms after the start"
+          grep -q 'widget-thumbnails' woken.json
+          if grep -q 'words only' woken.json; then echo 'it did not wait for the embedding model'; exit 1; fi
+          if docker exec endoxa test -e /data/beliefs/.worker.lock; then echo 'a stale lock would block judging'; exit 1; fi
       - if: failure()
         run: docker logs endoxa
