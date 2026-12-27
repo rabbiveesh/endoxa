@@ -322,7 +322,8 @@ fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>) -
                 if let Some(old) = text("supersedes").filter(|_| v["linked"] == 0) {
                     note.push_str(&format!("\nBut there is no memory [{old}] here to replace, so the old one still stands. Check the slug with `recall`."));
                 }
-                format!("Saved [{}] in {}.{note}", v["slug"].as_str().unwrap_or("?"), strs(&v["scope"]).join(" + "))
+                let saved = if v["again"] == true { "Already on file, so nothing new was saved:" } else { "Saved" };
+                format!("{saved} [{}] in {}.{note}", v["slug"].as_str().unwrap_or("?"), strs(&v["scope"]).join(" + "))
             })
         }
         _ => {
@@ -373,7 +374,7 @@ fn recalled(query: &str, v: &Value) -> String {
         out.extend(away.iter().map(|h| format!("{}. [{}] {}  ({})", h["rank"], s(h, "slug"), s(h, "claim"), s(h, "scope"))));
     }
     if v["mode"] == "lexical" {
-        out.push("\n(Matched on words only: the embedding model isn't answering, so other wordings may be missed.)".into());
+        out.push("\n(Matched on words only: the embedding model is busy or down, so other wordings may be missed.)".into());
     }
     if v["rate"] == true {
         out.push(format!("\nOnce you've used these, please rate them: `rate` with recall \"{}\", a label per rank and a verdict.", s(v, "recall")));

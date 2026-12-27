@@ -13,10 +13,12 @@
 //! by `Graph::defeated()` in Rust, on that smaller graph: SQL picks which beliefs to look at, never
 //! which ones are true.
 
-use memory_core::{Graph, Id};
+use memory_core::{Belief, Graph, Id};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::ffi::OsString;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::time::SystemTime;
 
 #[cfg(feature = "postgres")]
 pub mod pg;
@@ -98,6 +100,18 @@ pub trait Store {
     fn gather(&self, _q: &Query) -> Result<Neighborhood> {
         Err("this store has no index".into())
     }
+    /// Every belief with this very claim, and whatever decides its standing. A store without an index
+    /// returns everything.
+    fn claimed(&self, _claim: &str) -> Result<Graph> {
+        self.load()
+    }
+    /// The newest beliefs with no vector for `model` yet, wherever they hold: (id, claim).
+    fn missing(&self, model: &str, max: usize) -> Result<Vec<(Id, String)>> {
+        let (g, have) = (self.load()?, self.vectors(model));
+        let mut need: Vec<_> = g.content().filter(|b| !have.contains_key(&b.id)).collect();
+        need.sort_by(|a, b| b.txn_time.cmp(&a.txn_time));
+        Ok(need.into_iter().take(max).map(|b| (b.id.clone(), b.claim.clone())).collect())
+    }
     /// Beliefs in scope with no vector for `model` yet: (id, claim).
     fn unembedded(&self, _scope: &Scope, _outside: bool, _model: &str, _max: usize) -> Result<Vec<(Id, String)>> {
         Ok(Vec::new())
@@ -108,7 +122,7 @@ pub trait Store {
 pub type Renames = HashMap<String, String>;
 
 fn seen_renames() -> &'static RwLock<Arc<Renames>> {
-    static SEEN: std::sync::OnceLock<RwLock<Arc<Renames>>> = std::sync::OnceLock::new();
+    static SEEN: OnceLock<RwLock<Arc<Renames>>> = OnceLock::new();
     SEEN.get_or_init(Default::default)
 }
 
@@ -125,6 +139,31 @@ fn note_renames(g: &Graph) {
     }
 }
 
+/// A file's age and size: the same means the same content.
+type Stamp = Option<(SystemTime, u64)>;
+
+fn stamp(p: &Path) -> Stamp {
+    std::fs::metadata(p).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
+}
+
+/// The last directory read, file by file, and its vectors. A server reads the store for every call;
+/// belief files don't change, so only the new ones need parsing.
+#[derive(Default)]
+struct Kept {
+    dir: PathBuf,
+    beliefs: HashMap<OsString, (Stamp, Option<Belief>)>,
+    vectors: Option<(String, [Stamp; 2], HashMap<Id, Vec<f32>>)>,
+}
+
+fn kept(dir: &Path) -> MutexGuard<'static, Kept> {
+    static KEPT: OnceLock<Mutex<Kept>> = OnceLock::new();
+    let mut k = KEPT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if k.dir != dir {
+        *k = Kept { dir: dir.to_path_buf(), ..Kept::default() };
+    }
+    k
+}
+
 /// Beliefs as markdown files in a directory.
 pub struct Files(pub PathBuf);
 
@@ -133,7 +172,24 @@ impl Store for Files {
         "files"
     }
     fn load(&self) -> Result<Graph> {
-        let g = Graph::load_dir(&self.0).map_err(|e| e.to_string())?;
+        let mut k = kept(&self.0);
+        let mut old = std::mem::take(&mut k.beliefs);
+        for e in std::fs::read_dir(&self.0).map_err(|e| e.to_string())? {
+            let path = e.map_err(|e| e.to_string())?.path();
+            if path.extension().is_none_or(|x| x != "md") {
+                continue;
+            }
+            let (Some(name), now) = (path.file_name().map(OsString::from), stamp(&path)) else { continue };
+            let b = match old.remove(&name) {
+                Some((then, b)) if then == now => b,
+                _ => Belief::parse(&std::fs::read_to_string(&path).map_err(|e| e.to_string())?),
+            };
+            k.beliefs.insert(name, (now, b));
+        }
+        let mut all: Vec<Belief> = k.beliefs.values().filter_map(|(_, b)| b.clone()).collect();
+        drop(k);
+        all.sort_by(|a, b| a.slug.cmp(&b.slug).then_with(|| a.id.cmp(&b.id))); // as Graph::load_dir does
+        let g = Graph::from_beliefs(all);
         note_renames(&g);
         Ok(g)
     }
@@ -147,17 +203,29 @@ impl Store for Files {
         }
     }
     fn vectors(&self, model: &str) -> HashMap<Id, Vec<f32>> {
-        memory_embed::load_cache(&self.0, model)
+        let now = || [stamp(&self.0.join(".embeddings.bin")), stamp(&self.0.join(".embeddings.json"))];
+        let mut k = kept(&self.0);
+        match &k.vectors {
+            Some((m, then, v)) if m == model && *then == now() => v.clone(),
+            _ => {
+                // Stamped before reading: a write in between shows as a change next time. Reading can
+                // itself bring the sidecar up to date, which costs one more read.
+                let at = now();
+                let v = memory_embed::load_cache(&self.0, model);
+                k.vectors = Some((model.to_string(), at, v.clone()));
+                v
+            }
+        }
     }
     fn save_vectors(&self, model: &str, all: &HashMap<Id, Vec<f32>>, new: &[Id]) -> Result<()> {
         // The file is rewritten whole, so writers in one process take turns, and each adds its own
         // vectors to what is there now: `all` may be older than the last writer's.
-        static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        static WRITING: Mutex<()> = Mutex::new(());
         if !new.is_empty() {
             let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
             let mut now = self.vectors(model);
             now.extend(new.iter().filter_map(|id| Some((id.clone(), all.get(id)?.clone()))));
-            memory_embed::save_cache(&self.0, model, &now);
+            memory_embed::save_cache_soon(&self.0, model, &now);
         }
         Ok(())
     }

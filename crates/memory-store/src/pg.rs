@@ -410,6 +410,19 @@ impl Store for Pg {
         self.with(|c| Ok(c.query("SELECT DISTINCT scope FROM beliefs", &[])?.iter().map(|r| r.get(0)).collect()))
     }
 
+    fn claimed(&self, claim: &str) -> Result<Graph> {
+        self.read_renames()?;
+        self.with(|c| {
+            let ids: Vec<Id> = c.query("SELECT id FROM beliefs WHERE content AND claim = $1", &[&claim])?.iter().map(|r| r.get(0)).collect();
+            if ids.is_empty() { Ok(graph(std::iter::empty())) } else { closure(c, &ids) }
+        })
+    }
+
+    fn missing(&self, model: &str, max: usize) -> Result<Vec<(Id, String)>> {
+        let sql = "SELECT b.id, b.claim FROM beliefs b WHERE b.content AND NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.model = $1 AND e.belief = b.id) ORDER BY b.txn_time DESC LIMIT $2";
+        self.with(|c| Ok(c.query(sql, &[&model, &(max as i64)])?.iter().map(|r| (r.get(0), r.get(1))).collect()))
+    }
+
     fn unembedded(&self, scope: &Scope, outside: bool, model: &str, max: usize) -> Result<Vec<(Id, String)>> {
         let sql = format!(
             "SELECT b.id, b.claim FROM beliefs b WHERE {} AND NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.model = $5 AND e.belief = b.id) LIMIT $6",

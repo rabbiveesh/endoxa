@@ -8,6 +8,7 @@
 //! Store: $MEMORY_DIR (default ~/.local/share/agentic-memory/beliefs).
 
 mod analytics;
+mod backlog;
 mod cli;
 
 use memory_consolidate::{novelty_pair_key, Consolidator, NoveltyDreamer, Orchestrator, ProbeRecord, Reducer, SweepVerdict, Sweeper};
@@ -238,6 +239,10 @@ fn cmd_remember(
             }
             let note = if out.linked > 0 { format!(" — Linker drew {} edge(s)", out.linked) } else { String::new() };
             let shown = aspect_tags(&out.aspects, true);
+            if out.again {
+                println!("already on file: {} [{}] in scope={}{note}", out.id, out.slug, out.tags.join("+"));
+                return;
+            }
             println!(
                 "remembered {} [{}] in scope={}{note}{}",
                 out.id,
@@ -259,6 +264,11 @@ fn cmd_remember(
             }
             ev.finish(); // exit skips drops
             std::process::exit(3);
+        }
+        Err(RememberErr::Busy | RememberErr::Underway) => {
+            eprintln!("busy: nothing was stored, try again");
+            ev.finish();
+            std::process::exit(1);
         }
         Err(RememberErr::Io(e)) => {
             eprintln!("failed to write: {e}");
@@ -308,6 +318,10 @@ pub(crate) struct RememberReq {
 
 #[derive(Debug)]
 pub(crate) enum RememberErr {
+    /// Too many calls at once (servers only). Nothing was stored.
+    Busy,
+    /// An earlier call is saving this very memory and isn't done.
+    Underway,
     Usage(String),
     Bundle { claims: Vec<String>, reason: String },
     Io(String),
@@ -320,6 +334,8 @@ pub(crate) struct RememberOut {
     pub tags: Vec<String>,
     pub linked: usize,
     pub aspects: Aspects,
+    /// This very memory was already on file, and nothing new was stored.
+    pub again: bool,
     /// accepted | kept | unavailable | off
     pub prejudge: &'static str,
     pub note: Option<String>,
@@ -366,6 +382,22 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     ev.set("author", author.kind.clone());
     ev.set("source", author.source.clone());
 
+    // The same memory again, most likely a retry by a caller that didn't hear back: the one on file
+    // answers for it. Two at once wait for each other, so the second finds the first.
+    let hints: Vec<Hint> = supersedes
+        .iter()
+        .map(|r| Hint { kind: EdgeKind::Supersedes, target_ref: r.clone() })
+        .collect();
+    let same = format!("{here}|{}|{claim}|{body}", tags.join("+"));
+    let Some(_alone) = backlog::alone(same, backlog::PATIENCE) else { return Err(RememberErr::Underway) };
+    if let Some((id, slug, tags)) = on_file(&dir, &claim, &body, &tags, &ctx.tags())? {
+        ev.set("again", true);
+        ev.set("id", id.clone());
+        let linked = if hints.is_empty() { 0 } else { consolidate(&dir, &id, &tags[0], ctx.tags(), &hints) };
+        ev.set("linked", linked);
+        return Ok(RememberOut { id, slug, tags, linked, aspects, again: true, prejudge: "off", note: None });
+    }
+
     // PREJUDGE: one claim per belief, aspects filled before the belief exists (cheap to get right
     // now, append-only forever after). A bundle is rejected with the split ready to run; an
     // unreachable judge never blocks a write.
@@ -374,6 +406,7 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     let mut note = None;
     if settings.prejudge && !no_prejudge {
         let model = std::env::var("PREJUDGE_MODEL").unwrap_or(settings.prejudge_model);
+        let Some(_judging) = backlog::JUDGE.enter(backlog::PATIENCE) else { return Err(RememberErr::Busy) };
         let choices = if author_scoped { Vec::new() } else { ctx.choices() };
         match prejudge::judge(&model, &claim, &body, &here, &aspects, &choices) {
             Ok(v) if !v.single_claim && !keep_bundle => {
@@ -419,14 +452,11 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     if !also_in.is_empty() {
         md = md.replacen(&format!("scope: {scope}\n"), &format!("scope: {scope}\nalso_in: [{}]\n", also_in.join(", ")), 1);
     }
-    let turn = turn();
-    ev.set("waited", turn.waited.as_millis() as u64);
+    // Finding what it replaces takes the store in memory; without that, saving is writing one file.
+    let turn = if hints.is_empty() && backlog::on() { None } else { Some(backlog::STORE.enter(backlog::PATIENCE).ok_or(RememberErr::Busy)?) };
+    ev.set("waited", turn.as_ref().map_or(0, |t| t.waited.as_millis() as u64));
     memory_store::open(&dir).put(&id, &md).map_err(RememberErr::Io)?;
 
-    let hints: Vec<Hint> = supersedes
-        .iter()
-        .map(|r| Hint { kind: EdgeKind::Supersedes, target_ref: r.clone() })
-        .collect();
     let mut linked = consolidate(&dir, &id, &scope, ctx.tags(), &hints);
     if let Some((kind, object)) = link {
         ev.set("edge", kind.as_str().to_string());
@@ -450,7 +480,25 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     // threshold trips, kick a detached `mem __worker` (never blocks or breaks the foreground).
     worker::note_writes_and_kick(&dir, 1);
     worker::maybe_kick_promote(&dir);
-    Ok(RememberOut { id, slug, tags, linked, aspects, prejudge: prejudge_state, note })
+    Ok(RememberOut { id, slug, tags, linked, aspects, again: false, prejudge: prejudge_state, note })
+}
+
+/// The current memory that already says exactly this, here: (id, slug, tags). `tags` are the ones the
+/// author named (it must hold in all of them), `active` where the write comes from.
+#[allow(clippy::type_complexity)]
+fn on_file(dir: &std::path::Path, claim: &str, body: &str, tags: &[String], active: &[String]) -> Result<Option<(String, String, Vec<String>)>, RememberErr> {
+    let claim = claim.replace('\n', " ");
+    let _turn = backlog::STORE.enter(backlog::PATIENCE).ok_or(RememberErr::Busy)?;
+    let Ok(g) = memory_store::open(dir).claimed(claim.trim()) else { return Ok(None) };
+    let same = |b: &&Belief| b.claim == claim.trim() && (body.trim().is_empty() || b.body.trim() == body.trim());
+    if !g.content().any(|b| same(&b)) {
+        return Ok(None);
+    }
+    let sg = strict_graph(&g, &[active, tags].concat());
+    let defeated = sg.defeated();
+    let held = |b: &Belief| std::iter::once(belief_scope(b).into_owned()).chain(b.also_in.iter().cloned()).collect::<Vec<_>>();
+    let found = sg.content().filter(same).find(|b| !defeated.contains(&b.id) && tags.iter().all(|t| held(b).contains(&home_scope(t).into_owned())));
+    Ok(found.map(|b| (b.id.clone(), b.slug.clone(), held(b))))
 }
 
 fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
@@ -472,7 +520,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     let RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine } =
         match recall_core(&dir, scopes.clone(), &query, limit, None) {
             Ok(r) => r,
-            Err(RecallMiss::NoStore) => {
+            Err(RecallMiss::NoStore | RecallMiss::Busy) => {
                 println!("No memories yet. Add one:  mem remember \"<a thing you learned>\"");
                 return;
             }
@@ -691,6 +739,8 @@ pub(crate) struct RecallOut {
 }
 
 pub(crate) enum RecallMiss {
+    /// Too many calls at once (servers only).
+    Busy,
     NoStore,
     NoScope,
     NoHits { dropped: usize, lexical: bool },
@@ -700,8 +750,9 @@ pub(crate) enum RecallMiss {
 /// frontier, semantic (or lexical) rank, confidence boost, branch weight, duplicate fold.
 /// `clearance` overrides the configured audience, but only downward.
 pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &str, limit: usize, clearance: Option<u8>) -> Result<RecallOut, RecallMiss> {
-    let _turn = turn();
     let mut reader = gather::Reader::new(dir, &scopes, query, clearance);
+    reader.embed_first();
+    let _turn = backlog::STORE.enter(backlog::PATIENCE).ok_or(RecallMiss::Busy)?;
     let gather::Read { g, ranks, in_scope } = reader.read(limit).map_err(|e| {
         eprintln!("couldn't read the store: {e}");
         RecallMiss::NoStore
@@ -951,7 +1002,7 @@ fn cmd_ask(question: String, limit: usize, world_name: Option<String>) {
     let scopes = active_scopes();
     let out = match ask_core(&dir, &scopes, &question, limit, world_name.as_deref(), None) {
         Ok(o) => o,
-        Err(AskMiss::NoStore) => { println!("No memories yet."); return; }
+        Err(AskMiss::NoStore | AskMiss::Busy) => { println!("No memories yet."); return; }
         Err(AskMiss::NoScope) => { println!("No memory in scope ({}).", scopes.join(", ")); return; }
         Err(AskMiss::NoHits) => { println!("No memory on \"{question}\"."); return; }
         Err(AskMiss::World(e)) => {
@@ -1013,6 +1064,7 @@ pub(crate) struct AskOut {
 }
 
 pub(crate) enum AskMiss {
+    Busy,
     NoStore,
     NoScope,
     NoHits,
@@ -1022,8 +1074,9 @@ pub(crate) enum AskMiss {
 /// `ask`'s core, shared by the CLI and the viewer: recall the neighborhood on this world's
 /// frontier, detect live conflicts in it, and reduce it with the ASK model.
 pub(crate) fn ask_core(dir: &std::path::Path, scopes: &[String], question: &str, limit: usize, world_name: Option<&str>, clearance: Option<u8>) -> Result<AskOut, AskMiss> {
-    let turn = turn();
     let mut reader = gather::Reader::new(dir, scopes, question, clearance);
+    reader.embed_first();
+    let turn = backlog::STORE.enter(backlog::PATIENCE).ok_or(AskMiss::Busy)?;
     let gather::Read { g, ranks, in_scope } = reader.read(limit).map_err(|e| {
         eprintln!("couldn't read the store: {e}");
         AskMiss::NoStore
@@ -1537,6 +1590,10 @@ fn contest_str(anchor: &str, edges: &[Relation], slug_of: &dyn Fn(&str) -> Optio
 // --- consolidation (on write) ----------------------------------------------------------
 
 fn consolidate(dir: &PathBuf, new_id: &str, scope: &str, mut scopes: Vec<String>, hints: &[Hint]) -> usize {
+    backlog::wake();
+    if hints.is_empty() && backlog::on() {
+        return 0; // nothing to link it to yet, and the vector comes later
+    }
     let store = memory_store::open(dir);
     let refs: Vec<&str> = std::iter::once(new_id).chain(hints.iter().map(|h| h.target_ref.as_str())).collect();
     let g = match store.around(&refs) {
@@ -1552,8 +1609,8 @@ fn consolidate(dir: &PathBuf, new_id: &str, scope: &str, mut scopes: Vec<String>
     };
     let oll = memory_embed::Ollama::from_env();
     // The write-time linkers read only the hints, so an indexed store needn't hand over every vector.
-    let mut vectors = if store.indexed() { HashMap::new() } else { store.vectors(&oll.model) };
-    if !vectors.contains_key(new_id) {
+    let mut vectors = if store.indexed() || backlog::on() { HashMap::new() } else { store.vectors(&oll.model) };
+    if !backlog::on() && !vectors.contains_key(new_id) {
         if let Ok(vs) = oll.embed(&[format!("search_document: {}", new.claim)]) {
             if let Some(v) = vs.into_iter().next() {
                 vectors.insert(new_id.to_string(), v);
@@ -2342,7 +2399,7 @@ fn cmd_debt(query: String) {
     }
     // optional semantic filter (graceful: if embeddings are missing, show everything)
     if !query.trim().is_empty() {
-        if let Ok((hits, _)) = rank(&dir, &debts, query.trim(), load_settings().recall.keyword.max(0.0)) {
+        if let Ok((hits, _)) = rank(&dir, &debts, query.trim(), load_settings().recall.keyword.max(0.0), || embed_query(query.trim())) {
             let order: Vec<String> = hits.into_iter().map(|(id, _, _, _)| id).collect();
             debts.retain(|b| order.contains(&b.id));
             debts.sort_by_key(|b| order.iter().position(|id| id == &b.id).unwrap_or(usize::MAX));
@@ -2664,31 +2721,6 @@ fn load_bridge_insights(dir: &PathBuf) -> HashMap<String, (String, f32)> {
 
 type Hit = (String, String, String, Option<f32>); // (id, slug, claim, score)
 
-/// How many calls may hold the store in memory at once. Each one loads every belief and vector, so
-/// on a hosted machine with 1 GB a burst of saves would otherwise run it out of memory.
-const TURNS: usize = 2;
-static BUSY: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
-
-/// A place among the [`TURNS`]; the next call waits until it is dropped. Never take one while
-/// holding one, and never hold one across a model call.
-pub(crate) struct Turn {
-    waited: std::time::Duration,
-}
-
-pub(crate) fn turn() -> Turn {
-    let t = std::time::Instant::now();
-    let held = BUSY.0.lock().unwrap_or_else(|e| e.into_inner());
-    *BUSY.1.wait_while(held, |n| *n >= TURNS).unwrap_or_else(|e| e.into_inner()) += 1;
-    Turn { waited: t.elapsed() }
-}
-
-impl Drop for Turn {
-    fn drop(&mut self) {
-        *BUSY.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-        BUSY.1.notify_one();
-    }
-}
-
 /// Vectors are a cache: failing to save them costs another embedding later, nothing else.
 fn keep_vectors(saved: Result<(), String>) {
     if let Err(e) = saved {
@@ -2702,49 +2734,68 @@ fn ids_of(beliefs: &[&Belief]) -> Vec<String> {
 
 /// Hybrid rank: embedding similarity plus a share of keyword (BM25) match, best first. Also returns
 /// each belief's raw cosine, which the floor and the elsewhere bar judge by. Err → caller falls
-/// back to lexical.
-fn rank(dir: &PathBuf, current: &[&Belief], query: &str, keyword: f32) -> Result<(Vec<Hit>, HashMap<String, f32>), String> {
-    let mut hits = rank_semantic(dir, current, query)?;
-    let raw: HashMap<String, f32> = hits.iter().filter_map(|h| h.3.map(|s| (h.0.clone(), s))).collect();
-    if keyword > 0.0 {
-        let claims: Vec<&str> = hits.iter().map(|h| h.2.as_str()).collect();
-        let kw = keyword::scaled(&claims, query);
-        for (h, k) in hits.iter_mut().zip(kw) {
-            if let Some(s) = h.3.as_mut() {
-                *s += keyword * k;
-            }
-        }
-        hits.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
-    }
-    Ok((hits, raw))
+/// back to lexical. `asked` gives the query's vector, once.
+fn rank(dir: &PathBuf, current: &[&Belief], query: &str, keyword: f32, asked: impl FnOnce() -> Result<Vec<f32>, String>) -> Result<(Vec<Hit>, HashMap<String, f32>), String> {
+    let vectors = vectors_for(dir, current)?;
+    let qv = asked()?;
+    let raw: HashMap<String, f32> = current.iter().filter_map(|b| Some((b.id.clone(), cosine(&qv, vectors.get(&b.id)?)))).collect();
+    let claims: Vec<&str> = current.iter().map(|b| b.claim.as_str()).collect();
+    let words = keyword::scaled(&claims, query);
+    Ok((blend(current, &raw, |i| words[i], keyword), raw))
 }
 
-/// Semantic rank via embeddings alone (raw cosine scores).
-fn rank_semantic(dir: &PathBuf, current: &[&Belief], query: &str) -> Result<Vec<Hit>, String> {
+/// Cosine plus the keyword share, best first. A memory saved moments ago on a busy server has no
+/// vector yet: it ranks by its words, as if it were as close as the closest hit to the extent that
+/// they match, and stays out when they don't.
+fn blend(current: &[&Belief], raw: &HashMap<String, f32>, words: impl Fn(usize) -> f32, keyword: f32) -> Vec<Hit> {
+    let closest = raw.values().copied().fold(0.0, f32::max);
+    let mut hits: Vec<Hit> = Vec::new();
+    for (i, b) in current.iter().enumerate() {
+        let w = words(i);
+        let score = match raw.get(&b.id) {
+            Some(c) => c + keyword.max(0.0) * w,
+            None if w > 0.0 => (closest + keyword.max(0.0)) * w,
+            None => continue,
+        };
+        hits.push((b.id.clone(), b.slug.clone(), b.claim.clone(), Some(score)));
+    }
+    hits.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
+    hits
+}
+
+/// The vectors of `current`, embedding the missing ones; a server leaves those to its background.
+fn vectors_for(dir: &PathBuf, current: &[&Belief]) -> Result<HashMap<String, Vec<f32>>, String> {
     let oll = memory_embed::Ollama::from_env();
     let mut cache = memory_store::open(dir).vectors(&oll.model);
     let need: Vec<&Belief> = current.iter().copied().filter(|b| !cache.contains_key(&b.id)).collect();
-    if !need.is_empty() {
-        let docs: Vec<String> = need.iter().map(|b| format!("search_document: {}", b.claim)).collect();
-        let vecs = oll.embed(&docs)?;
-        for (b, v) in need.iter().zip(vecs) {
-            cache.insert(b.id.clone(), v);
-        }
-        keep_vectors(memory_store::open(dir).save_vectors(&oll.model, &cache, &ids_of(&need)));
+    if need.is_empty() {
+        return Ok(cache);
     }
-    let qv = oll
-        .embed(&[format!("search_query: {query}")])?
-        .into_iter()
-        .next()
-        .ok_or("no query embedding")?;
-    let mut scored: Vec<Hit> = current
-        .iter()
-        .filter_map(|b| {
-            cache.get(&b.id).map(|v| (b.id.clone(), b.slug.clone(), b.claim.clone(), Some(cosine(&qv, v))))
-        })
-        .collect();
-    scored.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
-    Ok(scored)
+    if backlog::on() {
+        backlog::wake();
+        return Ok(cache);
+    }
+    let docs: Vec<String> = need.iter().map(|b| format!("search_document: {}", b.claim)).collect();
+    for (b, v) in need.iter().zip(oll.embed(&docs)?) {
+        cache.insert(b.id.clone(), v);
+    }
+    keep_vectors(memory_store::open(dir).save_vectors(&oll.model, &cache, &ids_of(&need)));
+    Ok(cache)
+}
+
+/// The query's vector. On a server it goes ahead of memories waiting to be embedded, and gives up
+/// while there is still time to answer by words.
+fn embed_query(query: &str) -> Result<Vec<f32>, String> {
+    let oll = memory_embed::Ollama::from_env();
+    let text = [format!("search_query: {query}")];
+    let got = if backlog::on() {
+        let _turn = backlog::MODEL.enter(std::time::Duration::from_secs(1)).ok_or("the embedding model is busy")?;
+        let _asking = backlog::asking();
+        oll.embed_within(&text, backlog::QUERY_SECS)?
+    } else {
+        oll.embed(&text)?
+    };
+    got.into_iter().next().ok_or_else(|| "no query embedding".into())
 }
 
 /// No embeddings: rank by keyword match alone (the same BM25 the hybrid uses), dropping beliefs
