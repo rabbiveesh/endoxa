@@ -12,7 +12,8 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 COPY --from=ui /ui/dist crates/endoxa-ui/ui/dist
-RUN cargo build --release --locked -p memory-cli --bin mem
+# Postgres is only used when MEM_DATABASE_URL is set; without it beliefs are files on the volume.
+RUN cargo build --release --locked -p memory-cli --bin mem --features postgres
 
 # The embedding model is baked in: a machine that starts can answer without a download.
 FROM ollama/ollama:0.40.26 AS ollama

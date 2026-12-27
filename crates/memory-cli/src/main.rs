@@ -12,7 +12,7 @@ mod cli;
 
 use memory_consolidate::{novelty_pair_key, Consolidator, NoveltyDreamer, Orchestrator, ProbeRecord, Reducer, SweepVerdict, Sweeper};
 use memory_core::{
-    Aspects, content_id, cosine, iso_now, Belief, Cadence, Confidence, EdgeKind, Graph, Hint, LinkCtx,
+    keyword, Aspects, content_id, cosine, iso_now, Belief, Cadence, Confidence, EdgeKind, Graph, Hint, LinkCtx,
     LinkProposal, Relation, StructuralConfidence,
 };
 use serde::Deserialize;
@@ -21,8 +21,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 mod context;
+mod db;
+mod gather;
 mod hooks;
-mod keyword;
 mod plan;
 mod prejudge;
 mod promote;
@@ -183,6 +184,7 @@ fn main() {
         Cmd::Scope { action: Some(cli::ScopeCmd::Leave { product, repo }) } => context::cmd_join(&product, repo, false),
         Cmd::Serve { host, port, open, world, store } => serve::cmd_serve(host, port, open, world, store),
         Cmd::Rate { items, verdict, note } => analytics::cmd_rate(items, verdict, note),
+        Cmd::Db { action } => db::cmd_db(action),
         Cmd::Stats { by, since, repo } => analytics::cmd_stats(by, since, repo),
     }
 }
@@ -347,7 +349,7 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
             if matches!(kind, EdgeKind::DerivedFrom) {
                 return Err(RememberErr::Usage("derived_from is inline self-provenance — not authorable as an edge".into()));
             }
-            let g = Graph::load_dir(&dir).map_err(|e| RememberErr::Io(e.to_string()))?;
+            let g = memory_store::open(&dir).around(&[&r]).map_err(RememberErr::Io)?;
             match g.resolve_ref(&r) {
                 Some(id) => Some((kind, id)),
                 None => return Err(RememberErr::Usage(format!("no belief '{r}' to link to"))),
@@ -414,7 +416,7 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     if !also_in.is_empty() {
         md = md.replacen(&format!("scope: {scope}\n"), &format!("scope: {scope}\nalso_in: [{}]\n", also_in.join(", ")), 1);
     }
-    std::fs::write(dir.join(format!("{id}.md")), md).map_err(|e| RememberErr::Io(e.to_string()))?;
+    memory_store::open(&dir).put(&id, &md).map_err(RememberErr::Io)?;
 
     let hints: Vec<Hint> = supersedes
         .iter()
@@ -693,24 +695,29 @@ pub(crate) enum RecallMiss {
 /// frontier, semantic (or lexical) rank, confidence boost, branch weight, duplicate fold.
 /// `clearance` overrides the configured audience, but only downward.
 pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &str, limit: usize, clearance: Option<u8>) -> Result<RecallOut, RecallMiss> {
-    let g = Graph::load_dir(dir).map_err(|_| RecallMiss::NoStore)?;
+    let mut reader = gather::Reader::new(dir, &scopes, query, clearance);
+    let gather::Read { g, ranks, in_scope } = reader.read(limit).map_err(|e| {
+        eprintln!("couldn't read the store: {e}");
+        RecallMiss::NoStore
+    })?;
     // scope-filter BEFORE resolving the frontier (gives branch divergence for free); other
     // branches come along softly, their defeats held back as contests
     let context::View { graph: sg, off_branch, contests } = scoped_view_at(&g, &scopes, context::Reach::Soft, clearance);
-    if sg.is_empty() {
+    if in_scope.unwrap_or(sg.len()) == 0 {
         return Err(RecallMiss::NoScope);
     }
     let defeated = sg.defeated();
     let current = sg.current_content(&defeated);
 
+    // On an indexed store: among the candidates, not the whole scope.
     let dropped = sg.content().filter(|b| defeated.contains(&b.id)).count();
     let settings = load_settings().recall;
     let keyword = settings.keyword.max(0.0);
     // `raw` is each belief's plain cosine: the floor judges it, before the keyword share and the
     // confidence and branch weights below.
-    let (mut hits, raw, mode) = match rank(&dir.to_path_buf(), &current, query, keyword) {
+    let (mut hits, raw, mode) = match reader.rank(ranks.as_ref(), &current, keyword) {
         Ok((r, raw)) => (r, raw, format!("semantic; scopes: {}", scopes.join("+"))),
-        Err(reason) => (lexical(&current, query), HashMap::new(), format!("lexical fallback ({reason})")),
+        Err(reason) => (gather::lexical(ranks.as_ref(), &current, query), HashMap::new(), format!("lexical fallback ({reason})")),
     };
     let lexical = mode.starts_with("lexical");
     if hits.is_empty() {
@@ -730,7 +737,10 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
     // Capped + multiplicative so a higher-confidence belief pulls a near-tie into the top-N but never
     // leapfrogs a clearly-nearer hit (semantic similarity stays dominant). Re-rank BEFORE truncate.
     // Lexical fallback (None scores) is left untouched. Truth/frontier are unchanged.
-    let conf = StructuralConfidence::build(&sg, &defeated);
+    let mut conf = StructuralConfidence::build(&sg, &defeated);
+    if let Some((oldest, newest)) = ranks.as_ref().and_then(|r| r.window.as_ref()) {
+        conf = conf.over(oldest, newest);
+    }
     for (id, _slug, _claim, score) in hits.iter_mut() {
         if let Some(s) = score {
             if let Some(b) = sg.by_id(id) {
@@ -787,7 +797,7 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
     let elsewhere = if lexical || settings.elsewhere == 0 {
         Vec::new()
     } else {
-        elsewhere_hits(dir, &g, &sg, &hits, &raw, query, floor, settings.elsewhere, keyword, clearance)
+        elsewhere_hits(&mut reader, &g, &sg, &hits, &raw, floor, settings.elsewhere, keyword, clearance)
     };
     let lifted = if lexical || keyword == 0.0 { Vec::new() } else { hits.iter().filter(|h| !by_cosine.contains(&h.0)).map(|h| h.0.clone()).collect() };
     let keyword = if lexical { 0.0 } else { keyword };
@@ -801,18 +811,18 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
 /// the list doesn't already (same claim text = same belief, promoted or copied).
 #[allow(clippy::too_many_arguments)]
 fn elsewhere_hits(
-    dir: &std::path::Path,
+    reader: &mut gather::Reader,
     g: &Graph,
     sg: &Graph,
     hits: &[Hit],
     raw: &HashMap<String, f32>,
-    query: &str,
     floor: f32,
     max: usize,
     keyword: f32,
     clearance: Option<u8>,
 ) -> Vec<Hit> {
-    let all = audience_filter(Graph::from_beliefs(g.iter().cloned().collect()), clearance);
+    let Ok((away, ranks)) = reader.outside(g, max) else { return Vec::new() };
+    let all = audience_filter(away, clearance);
     let defeated = all.defeated();
     // A belief its author said only holds on its own branch stays there.
     let outside: Vec<&Belief> = all
@@ -823,7 +833,7 @@ fn elsewhere_hits(
     if outside.is_empty() {
         return Vec::new();
     }
-    let Ok((ranked, away_raw)) = rank(&dir.to_path_buf(), &outside, query, keyword) else { return Vec::new() };
+    let Ok((ranked, away_raw)) = reader.rank(ranks.as_ref(), &outside, keyword) else { return Vec::new() };
     let bar = hits.iter().filter_map(|h| raw.get(&h.0).copied()).fold(floor, f32::max);
     let mut seen: std::collections::HashSet<String> = hits.iter().map(|h| h.2.clone()).collect();
     // The bar is on plain cosine, the same measure as the floor; keywords only order what clears it.
@@ -844,7 +854,7 @@ fn cmd_expand(reference: String) {
     ev.set("found", false);
     let dir = store_dir();
     let scopes = active_scopes();
-    let g = match Graph::load_dir(&dir) {
+    let g = match memory_store::open(&dir).around(&[reference]) {
         Ok(g) => g,
         Err(_) => { println!("No memories yet."); return; }
     };
@@ -1006,7 +1016,11 @@ pub(crate) enum AskMiss {
 /// `ask`'s core, shared by the CLI and the viewer: recall the neighborhood on this world's
 /// frontier, detect live conflicts in it, and reduce it with the ASK model.
 pub(crate) fn ask_core(dir: &std::path::Path, scopes: &[String], question: &str, limit: usize, world_name: Option<&str>, clearance: Option<u8>) -> Result<AskOut, AskMiss> {
-    let g = Graph::load_dir(dir).map_err(|_| AskMiss::NoStore)?;
+    let mut reader = gather::Reader::new(dir, scopes, question, clearance);
+    let gather::Read { g, ranks, in_scope } = reader.read(limit).map_err(|e| {
+        eprintln!("couldn't read the store: {e}");
+        AskMiss::NoStore
+    })?;
     let sg = audience_filter(scoped_graph(&g, scopes), clearance);
 
     // World-relative reduction (V3/N6): the suppress-set makes the dissent beliefs REACHABLE
@@ -1035,12 +1049,12 @@ pub(crate) fn ask_core(dir: &std::path::Path, scopes: &[String], question: &str,
         None => sg.defeated(),
     };
     let current = sg.current_content(&defeated);
-    if current.is_empty() {
+    if in_scope.unwrap_or(current.len()) == 0 {
         return Err(AskMiss::NoScope);
     }
-    let (mut hits, lexical) = match rank(&dir.to_path_buf(), &current, question, load_settings().recall.keyword.max(0.0)) {
+    let (mut hits, lexical) = match reader.rank(ranks.as_ref(), &current, load_settings().recall.keyword.max(0.0)) {
         Ok((r, _)) => (r, false),
-        Err(_) => (lexical(&current, question), true),
+        Err(_) => (gather::lexical(ranks.as_ref(), &current, question), true),
     };
     hits.truncate(limit);
     if hits.is_empty() {
@@ -1143,7 +1157,7 @@ fn live_conflicts_among_hits(g: &Graph, defeated: &std::collections::HashSet<Str
 /// so the SAME immutable beliefs yield a different current-set. Deterministic, no LLM.
 fn cmd_world(action: Option<cli::WorldCmd>) {
     let dir = store_dir();
-    let g = match Graph::load_dir(&dir) {
+    let g = match memory_store::load(&dir) {
         Ok(g) if !g.is_empty() => g,
         _ => { println!("No memories yet."); return; }
     };
@@ -1242,7 +1256,7 @@ fn cmd_relive(mut t: String, show_all: bool) {
     }
 
     let dir = store_dir();
-    let g = match Graph::load_dir(&dir) {
+    let g = match memory_store::load(&dir) {
         Ok(g) if !g.is_empty() => g,
         _ => { println!("No memories yet."); return; }
     };
@@ -1343,7 +1357,7 @@ fn cmd_forget(reference: String, reason: String) {
 
     let dir = store_dir();
     let scopes = active_scopes();
-    let g = match Graph::load_dir(&dir) {
+    let g = match memory_store::open(&dir).around(&[reference.trim()]) {
         Ok(g) => g,
         Err(_) => { println!("No memories yet."); return; }
     };
@@ -1515,7 +1529,9 @@ fn contest_str(anchor: &str, edges: &[Relation], slug_of: &dyn Fn(&str) -> Optio
 // --- consolidation (on write) ----------------------------------------------------------
 
 fn consolidate(dir: &PathBuf, new_id: &str, scope: &str, mut scopes: Vec<String>, hints: &[Hint]) -> usize {
-    let g = match Graph::load_dir(dir) {
+    let store = memory_store::open(dir);
+    let refs: Vec<&str> = std::iter::once(new_id).chain(hints.iter().map(|h| h.target_ref.as_str())).collect();
+    let g = match store.around(&refs) {
         Ok(g) => g,
         Err(_) => return 0,
     };
@@ -1527,12 +1543,13 @@ fn consolidate(dir: &PathBuf, new_id: &str, scope: &str, mut scopes: Vec<String>
         return 0;
     };
     let oll = memory_embed::Ollama::from_env();
-    let mut vectors = memory_embed::load_cache(dir, &oll.model);
+    // The write-time linkers read only the hints, so an indexed store needn't hand over every vector.
+    let mut vectors = if store.indexed() { HashMap::new() } else { store.vectors(&oll.model) };
     if !vectors.contains_key(new_id) {
         if let Ok(vs) = oll.embed(&[format!("search_document: {}", new.claim)]) {
             if let Some(v) = vs.into_iter().next() {
                 vectors.insert(new_id.to_string(), v);
-                memory_embed::save_cache(dir, &oll.model, &vectors);
+                keep_vectors(store.save_vectors(&oll.model, &vectors, &[new_id.to_string()]));
             }
         }
     }
@@ -1625,7 +1642,7 @@ fn cmd_consolidate(limit: usize, fg: bool) {
 /// commit what they propose. `Ok((targets, new_edges, review_candidates))`; `Err` only on a hard
 /// failure (the embedding backend is down). Progress goes to stderr — the worker's log.
 fn consolidate_pass(dir: &PathBuf, scopes: &[String], limit: usize) -> Result<(usize, usize, usize), String> {
-    let g = match Graph::load_dir(dir) {
+    let g = match memory_store::load(dir) {
         Ok(g) => g,
         Err(_) => return Ok((0, 0, 0)),
     };
@@ -1637,7 +1654,7 @@ fn consolidate_pass(dir: &PathBuf, scopes: &[String], limit: usize) -> Result<(u
 
     // make sure every in-scope content belief has an embedding (candidate generation needs it)
     let oll = memory_embed::Ollama::from_env();
-    let mut vectors = memory_embed::load_cache(dir, &oll.model);
+    let mut vectors = memory_store::open(dir).vectors(&oll.model);
     let need: Vec<&Belief> = content.iter().copied().filter(|b| !vectors.contains_key(&b.id)).collect();
     if !need.is_empty() {
         let docs: Vec<String> = need.iter().map(|b| format!("search_document: {}", b.claim)).collect();
@@ -1646,7 +1663,7 @@ fn consolidate_pass(dir: &PathBuf, scopes: &[String], limit: usize) -> Result<(u
                 for (b, v) in need.iter().zip(vs) {
                     vectors.insert(b.id.clone(), v);
                 }
-                memory_embed::save_cache(dir, &oll.model, &vectors);
+                keep_vectors(memory_store::open(dir).save_vectors(&oll.model, &vectors, &ids_of(&need)));
             }
             Err(e) => return Err(format!("embedding failed ({e})")),
         }
@@ -1673,7 +1690,7 @@ fn consolidate_pass(dir: &PathBuf, scopes: &[String], limit: usize) -> Result<(u
         }
     }
     // Reload to count depends_on candidates (the edges just drawn may have created some).
-    let n_review = match Graph::load_dir(dir) {
+    let n_review = match memory_store::load(dir) {
         Ok(g2) => {
             let sg2 = strict_graph(&g2, scopes);
             depends_on_candidates(&sg2, &sg2.defeated()).len()
@@ -1726,7 +1743,7 @@ pub struct SweepPassResult {
 /// background worker must never flush it (review finding: the daily piggyback would otherwise
 /// commit an unreviewed preview, unbounded by its own limit).
 pub fn sweep_pass(dir: &PathBuf, scopes: &[String], limit: usize, threshold: f32, dry: bool, replay_ledger: bool) -> Result<SweepPassResult, String> {
-    let g = Graph::load_dir(dir).map_err(|_| "No memories yet.".to_string())?;
+    let g = memory_store::load(dir).map_err(|_| "No memories yet.".to_string())?;
     let sg = strict_graph(&g, scopes);
     let defeated = sg.defeated();
     let content: Vec<&Belief> = sg.content().collect();
@@ -1736,7 +1753,7 @@ pub fn sweep_pass(dir: &PathBuf, scopes: &[String], limit: usize, threshold: f32
 
     // embeddings for every in-scope content belief (candidate generation needs them)
     let oll = memory_embed::Ollama::from_env();
-    let mut vectors = memory_embed::load_cache(dir, &oll.model);
+    let mut vectors = memory_store::open(dir).vectors(&oll.model);
     let need: Vec<&Belief> = content.iter().copied().filter(|b| !vectors.contains_key(&b.id)).collect();
     if !need.is_empty() {
         let docs: Vec<String> = need.iter().map(|b| format!("search_document: {}", b.claim)).collect();
@@ -1745,7 +1762,7 @@ pub fn sweep_pass(dir: &PathBuf, scopes: &[String], limit: usize, threshold: f32
                 for (b, v) in need.iter().zip(vs) {
                     vectors.insert(b.id.clone(), v);
                 }
-                memory_embed::save_cache(dir, &oll.model, &vectors);
+                keep_vectors(memory_store::open(dir).save_vectors(&oll.model, &vectors, &ids_of(&need)));
             }
             Err(e) => return Err(format!("embedding failed ({e}); can't generate sweep candidates")),
         }
@@ -1938,7 +1955,7 @@ belief says has changed). Reply JSON: {\"verdict\":\"KEEP\"|\"MISLEADING\",\"why
 fn cmd_reduce(dry_run: bool) {
     let dir = store_dir();
     let scopes = active_scopes();
-    let g = match Graph::load_dir(&dir) {
+    let g = match memory_store::load(&dir) {
         Ok(g) => g,
         Err(_) => { println!("No memories yet."); return; }
     };
@@ -1952,7 +1969,7 @@ fn cmd_reduce(dry_run: bool) {
     // Ensure every current content belief has an embedding to back the re-gate `sim` closure
     // (the byte-identical-claim signal needs none, but the edge-reuse signal does).
     let oll = memory_embed::Ollama::from_env();
-    let mut vectors = memory_embed::load_cache(&dir, &oll.model);
+    let mut vectors = memory_store::open(&dir).vectors(&oll.model);
     let need: Vec<&Belief> = current.iter().copied().filter(|b| !vectors.contains_key(&b.id)).collect();
     if !need.is_empty() {
         let docs: Vec<String> = need.iter().map(|b| format!("search_document: {}", b.claim)).collect();
@@ -1961,7 +1978,7 @@ fn cmd_reduce(dry_run: bool) {
                 for (b, v) in need.iter().zip(vs) {
                     vectors.insert(b.id.clone(), v);
                 }
-                memory_embed::save_cache(&dir, &oll.model, &vectors);
+                keep_vectors(memory_store::open(&dir).save_vectors(&oll.model, &vectors, &ids_of(&need)));
             }
             // Degrade gracefully: without embeddings the edge-reuse signal can't re-gate, but the
             // byte-identical-claim signal still collapses exact duplicates.
@@ -2074,7 +2091,7 @@ struct DreamOutcome {
 /// distinguish on their own limit); `Err` only when the embedding backend is down.
 fn dream_pass(dir: &PathBuf, scopes: &[String], limit: usize) -> Result<DreamOutcome, String> {
     let none = |targets| DreamOutcome { targets, drawn: 0, recorded: 0, attempts: 0, bridges: 0, props: Vec::new() };
-    let g = match Graph::load_dir(dir) {
+    let g = match memory_store::load(dir) {
         Ok(g) => g,
         Err(_) => return Ok(none(0)),
     };
@@ -2086,7 +2103,7 @@ fn dream_pass(dir: &PathBuf, scopes: &[String], limit: usize) -> Result<DreamOut
 
     // novelty needs an embedding for every in-scope belief (it's distance-driven).
     let oll = memory_embed::Ollama::from_env();
-    let mut vectors = memory_embed::load_cache(dir, &oll.model);
+    let mut vectors = memory_store::open(dir).vectors(&oll.model);
     let need: Vec<&Belief> = content.iter().copied().filter(|b| !vectors.contains_key(&b.id)).collect();
     if !need.is_empty() {
         let docs: Vec<String> = need.iter().map(|b| format!("search_document: {}", b.claim)).collect();
@@ -2095,7 +2112,7 @@ fn dream_pass(dir: &PathBuf, scopes: &[String], limit: usize) -> Result<DreamOut
                 for (b, v) in need.iter().zip(vs) {
                     vectors.insert(b.id.clone(), v);
                 }
-                memory_embed::save_cache(dir, &oll.model, &vectors);
+                keep_vectors(memory_store::open(dir).save_vectors(&oll.model, &vectors, &ids_of(&need)));
             }
             Err(e) => return Err(format!("embedding failed ({e})")),
         }
@@ -2173,7 +2190,7 @@ fn depends_on_candidates(g: &Graph, defeated: &std::collections::HashSet<String>
 fn cmd_review(limit: usize) {
     let dir = store_dir();
     let scopes = active_scopes();
-    let g = match Graph::load_dir(&dir) {
+    let g = match memory_store::load(&dir) {
         Ok(g) => g,
         Err(_) => { println!("No memories yet."); return; }
     };
@@ -2242,7 +2259,7 @@ fn cmd_link(subject_ref: String, kind_str: String, object_ref: String, rationale
 
     let dir = store_dir();
     let scopes = active_scopes();
-    let g = match Graph::load_dir(&dir) {
+    let g = match memory_store::open(&dir).around(&[&subject_ref, &object_ref]) {
         Ok(g) => g,
         Err(_) => { println!("No memories yet."); return; }
     };
@@ -2303,7 +2320,7 @@ fn cmd_link(subject_ref: String, kind_str: String, object_ref: String, rationale
 fn cmd_debt(query: String) {
     let dir = store_dir();
     let scopes = active_scopes();
-    let g = match Graph::load_dir(&dir) {
+    let g = match memory_store::load(&dir) {
         Ok(g) => g,
         Err(_) => { println!("No memories yet."); return; }
     };
@@ -2488,17 +2505,14 @@ fn cmd_onboard(repo: PathBuf, out: Option<PathBuf>, top: usize, escalate: usize,
         let scope = format!("repo:{}", h.repo_id); // onboarded knowledge is repo canon
         let txn = iso_now();
         let (mut written, mut skipped) = (0, 0);
+        let store = memory_store::open(&dir);
         for d in &kept {
             // deterministic id (no txn): re-running --commit is a no-op per claim
             let id = content_id(&format!("onboard|{scope}|{}", d.claim));
-            let path = dir.join(format!("{id}.md"));
-            if path.exists() {
-                skipped += 1;
-                continue;
-            }
-            let md = onboard_belief_md(&id, &scope, d, &model, &txn);
-            if std::fs::write(&path, md).is_ok() {
-                written += 1;
+            match store.put(&id, &onboard_belief_md(&id, &scope, d, &model, &txn)) {
+                Ok(true) => written += 1,
+                Ok(false) => skipped += 1,
+                Err(e) => eprintln!("couldn't store {id}: {e}"),
             }
         }
         println!("committed {written} onboarded belief(s) into scope={scope} ({skipped} already present)");
@@ -2642,6 +2656,17 @@ fn load_bridge_insights(dir: &PathBuf) -> HashMap<String, (String, f32)> {
 
 type Hit = (String, String, String, Option<f32>); // (id, slug, claim, score)
 
+/// Vectors are a cache: failing to save them costs another embedding later, nothing else.
+fn keep_vectors(saved: Result<(), String>) {
+    if let Err(e) = saved {
+        eprintln!("(couldn't save vectors: {e})");
+    }
+}
+
+fn ids_of(beliefs: &[&Belief]) -> Vec<String> {
+    beliefs.iter().map(|b| b.id.clone()).collect()
+}
+
 /// Hybrid rank: embedding similarity plus a share of keyword (BM25) match, best first. Also returns
 /// each belief's raw cosine, which the floor and the elsewhere bar judge by. Err → caller falls
 /// back to lexical.
@@ -2664,7 +2689,7 @@ fn rank(dir: &PathBuf, current: &[&Belief], query: &str, keyword: f32) -> Result
 /// Semantic rank via embeddings alone (raw cosine scores).
 fn rank_semantic(dir: &PathBuf, current: &[&Belief], query: &str) -> Result<Vec<Hit>, String> {
     let oll = memory_embed::Ollama::from_env();
-    let mut cache = memory_embed::load_cache(dir, &oll.model);
+    let mut cache = memory_store::open(dir).vectors(&oll.model);
     let need: Vec<&Belief> = current.iter().copied().filter(|b| !cache.contains_key(&b.id)).collect();
     if !need.is_empty() {
         let docs: Vec<String> = need.iter().map(|b| format!("search_document: {}", b.claim)).collect();
@@ -2672,7 +2697,7 @@ fn rank_semantic(dir: &PathBuf, current: &[&Belief], query: &str) -> Result<Vec<
         for (b, v) in need.iter().zip(vecs) {
             cache.insert(b.id.clone(), v);
         }
-        memory_embed::save_cache(dir, &oll.model, &cache);
+        keep_vectors(memory_store::open(dir).save_vectors(&oll.model, &cache, &ids_of(&need)));
     }
     let qv = oll
         .embed(&[format!("search_query: {query}")])?
@@ -2849,11 +2874,16 @@ fn via_tag(b: &Belief, active: &[String]) -> Option<String> {
 }
 
 fn belief_scope(b: &Belief) -> std::borrow::Cow<'_, str> {
-    if b.scope.is_empty() {
+    home_scope(&b.scope)
+}
+
+/// `belief_scope` from the scope as written in the file.
+fn home_scope(raw: &str) -> std::borrow::Cow<'_, str> {
+    if raw.is_empty() {
         return "global".into();
     }
     let aliases = scope_aliases().read().unwrap_or_else(|e| e.into_inner());
-    normalize_scope(&b.scope, &aliases)
+    normalize_scope(raw, &aliases)
 }
 
 const SCOPE_ALIASES_FILE: &str = "scope-aliases.json";

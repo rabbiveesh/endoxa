@@ -1,0 +1,168 @@
+//! Where beliefs live. One interface, two homes:
+//!   - **files** (default): one markdown file per belief in the store directory, vectors in
+//!     `.embeddings.{json,bin}`. Nothing to run, nothing to install.
+//!   - **Postgres** (`--features postgres` + `MEM_DATABASE_URL`): for a hosted server and for stores
+//!     too big to parse on every command. See `docs/design/postgres.md`.
+//!
+//! Either way the record is the belief's markdown text, verbatim and append-only. In Postgres it is
+//! the `log` table; every other table is derived from it and can be rebuilt (`mem db reindex`).
+//!
+//! A read can go two ways. `load` hands back the whole store as a `Graph`, as it always has.
+//! `gather` and `around` hand back only a neighbourhood: the candidates for a query (or the beliefs
+//! around some ids) plus every belief that can change their standing. The frontier is still resolved
+//! by `Graph::defeated()` in Rust, on that smaller graph: SQL picks which beliefs to look at, never
+//! which ones are true.
+
+use memory_core::{Graph, Id};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+#[cfg(feature = "postgres")]
+pub mod pg;
+
+/// Set to a Postgres URL to keep beliefs there. Deliberately not `DATABASE_URL`: `mem` runs inside
+/// other projects' checkouts, whose own `DATABASE_URL` must never become the memory store.
+pub const URL_ENV: &str = "MEM_DATABASE_URL";
+
+/// What a read may see, as stored (raw scope strings, aliases already expanded by the caller).
+#[derive(Debug, Clone, Default)]
+pub struct Scope {
+    /// Home scopes that are active here.
+    pub home: Vec<String>,
+    /// Active tags, matched against `also_in`.
+    pub tags: Vec<String>,
+    /// Home scopes of this repo's other branches, visible softly.
+    pub soft: Vec<String>,
+    /// `repo:<id>`: a branch belief already promoted there gives way to its canon copy.
+    pub canon: Option<String>,
+}
+
+/// One ranked read.
+pub struct Query<'a> {
+    pub scope: &'a Scope,
+    /// Look at everything the scope does NOT cover (recall's "elsewhere" pass).
+    pub outside: bool,
+    /// Highest `Aspects::audience_rank` this read may see.
+    pub clearance: u8,
+    pub text: &'a str,
+    /// Embedding model and query vector; `None` = keywords only.
+    pub vector: Option<(&'a str, &'a [f32])>,
+    /// Candidates to take from each of the two rankings.
+    pub k: usize,
+}
+
+/// The part of the store one query needs.
+pub struct Neighborhood {
+    pub graph: Graph,
+    /// Plain cosine per candidate that has a vector.
+    pub cosine: HashMap<Id, f32>,
+    /// Raw BM25 per candidate that shares a term with the query, over every belief in scope.
+    pub bm25: HashMap<Id, f32>,
+    /// Oldest and newest `txn_time` in scope, for recency.
+    pub window: Option<(String, String)>,
+    /// Content beliefs in scope.
+    pub in_scope: usize,
+    /// At least one ranking was cut off at `k`: asking for more could find more.
+    pub cut: bool,
+}
+
+pub type Result<T> = std::result::Result<T, String>;
+
+pub trait Store {
+    /// "files" or "postgres".
+    fn kind(&self) -> &'static str;
+    /// Every belief.
+    fn load(&self) -> Result<Graph>;
+    /// Record one belief. `Ok(false)` when the id is already there: nothing is ever overwritten.
+    fn put(&self, id: &str, md: &str) -> Result<bool>;
+    /// Every cached vector for `model`.
+    fn vectors(&self, model: &str) -> HashMap<Id, Vec<f32>>;
+    /// Keep the vectors named in `new`; `all` is the full cache they were added to.
+    fn save_vectors(&self, model: &str, all: &HashMap<Id, Vec<f32>>, new: &[Id]) -> Result<()>;
+
+    /// The beliefs `refs` name (ids or slugs), what they link to, and whatever decides their
+    /// standing. A store without an index returns everything.
+    fn around(&self, _refs: &[&str]) -> Result<Graph> {
+        self.load()
+    }
+    /// Can answer `gather`. When false, read with `load` and rank in memory.
+    fn indexed(&self) -> bool {
+        false
+    }
+    /// Distinct home scopes, as written in the beliefs.
+    fn scopes(&self) -> Result<Vec<String>> {
+        Err("this store has no index".into())
+    }
+    /// The neighbourhood of a query.
+    fn gather(&self, _q: &Query) -> Result<Neighborhood> {
+        Err("this store has no index".into())
+    }
+    /// Beliefs in scope with no vector for `model` yet: (id, claim).
+    fn unembedded(&self, _scope: &Scope, _outside: bool, _model: &str, _max: usize) -> Result<Vec<(Id, String)>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Beliefs as markdown files in a directory.
+pub struct Files(pub PathBuf);
+
+impl Store for Files {
+    fn kind(&self) -> &'static str {
+        "files"
+    }
+    fn load(&self) -> Result<Graph> {
+        Graph::load_dir(&self.0).map_err(|e| e.to_string())
+    }
+    fn put(&self, id: &str, md: &str) -> Result<bool> {
+        use std::io::Write;
+        // create_new: two writers of the same edge can't both win, and nothing is overwritten.
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(self.0.join(format!("{id}.md"))) {
+            Ok(mut f) => f.write_all(md.as_bytes()).map(|_| true).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    fn vectors(&self, model: &str) -> HashMap<Id, Vec<f32>> {
+        memory_embed::load_cache(&self.0, model)
+    }
+    fn save_vectors(&self, model: &str, all: &HashMap<Id, Vec<f32>>, new: &[Id]) -> Result<()> {
+        if !new.is_empty() {
+            memory_embed::save_cache(&self.0, model, all);
+        }
+        Ok(())
+    }
+}
+
+/// The configured database URL, if any.
+pub fn url() -> Option<String> {
+    std::env::var(URL_ENV).ok().filter(|u| !u.trim().is_empty())
+}
+
+/// The store for `dir`: Postgres when `MEM_DATABASE_URL` is set, else the files in `dir`. Side files
+/// (worker state, scope map, worlds, analytics) stay in `dir` either way.
+///
+/// A URL this binary can't honour ends the process: quietly falling back to files would split the
+/// memory in two.
+pub fn open(dir: &Path) -> Box<dyn Store> {
+    match url() {
+        None => Box::new(Files(dir.to_path_buf())),
+        #[cfg(feature = "postgres")]
+        Some(u) => match pg::shared(&u) {
+            Ok(p) => Box::new(p),
+            Err(e) => {
+                eprintln!("can't use the database in {URL_ENV}: {e}");
+                std::process::exit(1);
+            }
+        },
+        #[cfg(not(feature = "postgres"))]
+        Some(_) => {
+            eprintln!("{URL_ENV} is set, but this `mem` was built without Postgres support (cargo build --features postgres).");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `open(dir).load()`, for the many callers that want the whole graph.
+pub fn load(dir: &Path) -> Result<Graph> {
+    open(dir).load()
+}

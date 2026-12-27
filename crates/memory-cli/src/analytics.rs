@@ -117,7 +117,11 @@ pub struct Event {
 
 impl Event {
     pub fn start(cmd: &'static str) -> Self {
-        Event { cmd, start: Instant::now(), fields: Map::new(), done: false }
+        let mut fields = Map::new();
+        if memory_store::url().is_some() {
+            fields.insert("store".into(), "postgres".into()); // absent = files
+        }
+        Event { cmd, start: Instant::now(), fields, done: false }
     }
 
     pub fn set(&mut self, key: &str, v: impl Into<Value>) {

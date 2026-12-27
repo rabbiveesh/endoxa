@@ -10,4 +10,5 @@ path = "src/lib.rs"
 
 [dependencies]
 memory-core = { path = "../memory-core" }
+memory-store = { path = "../memory-store" }
 memory-embed = { path = "../memory-embed" }

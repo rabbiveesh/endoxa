@@ -453,7 +453,7 @@ pub fn quick_recall_in(scopes: &[String], query: &str, kinds: &[&str], limit: us
         return (Vec::new(), false);
     }
     let dir = store_dir();
-    let Ok(g) = crate::Graph::load_dir(&dir) else { return (Vec::new(), false) };
+    let Ok(g) = memory_store::load(&dir) else { return (Vec::new(), false) };
     let sg = crate::scoped_graph(&g, scopes);
     let defeated = sg.defeated();
     let current: Vec<&crate::Belief> = sg
@@ -466,7 +466,7 @@ pub fn quick_recall_in(scopes: &[String], query: &str, kinds: &[&str], limit: us
     }
     let kind_of = |b: &crate::Belief| b.aspects.kind.clone().unwrap_or_default();
     let oll = memory_embed::Ollama::from_env();
-    let cache = memory_embed::load_cache(&dir, &oll.model);
+    let cache = memory_store::open(&dir).vectors(&oll.model);
     let semantic = oll.embed_within(&[format!("search_query: {query}")], 2).ok().and_then(|v| v.into_iter().next());
     let mut hits: Vec<Hit> = match &semantic {
         Some(qv) => current

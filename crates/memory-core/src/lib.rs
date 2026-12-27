@@ -7,6 +7,7 @@
 
 pub mod confidence;
 pub mod hash;
+pub mod keyword;
 pub use confidence::StructuralConfidence;
 pub use hash::{sha256, sha256_hex};
 

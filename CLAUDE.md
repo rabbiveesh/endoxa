@@ -65,7 +65,7 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   docs). `src/bin/eval-qa.rs` is the **template harness** for any corpus+LLM evaluation.
   `src/bin/eval-worlds.rs` is the **worlds keystone**: deterministic V3-reachability re-proof over
   every worlds.json corpus (CI-able, no LLM), plus `--llm` for the N6 fixture-divergence graduation gate.
-- **Recall ranking** (`rank()` in main.rs + `src/keyword.rs`): score = nomic cosine + `recall.keyword`
+- **Recall ranking** (`rank()` in main.rs + `memory_core::keyword`): score = nomic cosine + `recall.keyword`
   (0.15) × BM25 scaled to the query's best match, over claims tokenized with identifier splitting
   and a light stem. The floor and the elsewhere bar still judge plain cosine. Without embeddings the
   same BM25 is the lexical fallback. Hook auto-recall (`hooks::quick_recall`) stays cosine-only: its
@@ -90,6 +90,12 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   `npm run build` when `ui/node_modules` exists (`npm ci` once), else embeds a prebuilt `ui/dist` or
   a "UI not built" placeholder. Never fetches. `ENDOXA_UI_SKIP_BUILD=1` skips npm; `MEM_UI_DIR=<dist>`
   serves from disk for UI work (`npm run dev` proxies `/api` to port 7316).
+- **`crates/memory-store`** — where beliefs live: `Files` (default) or `Pg` (`--features postgres` +
+  `MEM_DATABASE_URL`, for the hosted server), chosen by `memory_store::open(dir)`. **Read and write beliefs
+  and vectors only through it**, never `Graph::load_dir` or `fs::write` in `memory-cli`. `load` = whole
+  graph; `gather`/`around` = a query's or a belief's neighbourhood, on which `defeated()` gives the same answers
+  (`memory-cli/src/gather.rs` is the caller). `mem db status|import|export|reindex`. Changing the tokenizer
+  or edge semantics means bumping `DERIVED` in `pg.rs`. See `docs/design/postgres.md`.
 - **`crates/memory-embed`** — ollama-backed embeddings (shells to `curl`, no HTTP crate) + on-disk
   vector cache + **the pluggable chat-provider seam**. `Ollama::from_env()`, `.embed()`,
   `chat_json(url,model,system,user)`, `load_cache(dir,model)` / `save_cache`. Embed model
@@ -145,7 +151,8 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   `qwen2.5:3b` faster) or **Claude Code** via provider-prefixed model refs (`claude:sonnet`,
   `claude:haiku`, bare `claude` = CLI default). `JUDGE_MODEL`/`ASK_MODEL`/`TIER2_MODEL`/
   `GRADE_MODEL` env take either form. Embeddings always need ollama (`nomic-embed-text`).
-- CI: `cargo test` on push/PR (`.github/workflows/ci.yml`).
+- CI: `cargo test` on push/PR (`.github/workflows/ci.yml`), with a pgvector service. The Postgres tests need
+  `--features memory-cli/postgres,memory-store/postgres` and `MEM_TEST_DATABASE_URL`; without the URL they skip.
 
 ## Usage analytics (local only) — LOG EVERYTHING RELEVANT
 
@@ -154,7 +161,7 @@ the machine: no network call reads or sends it, ever. It is how we prove a chang
 better instead of guessing, so **anything a change does that could matter must be logged.**
 
 - **What's there.** Every line has `at`, `t` (epoch secs), `cmd`, `session`, `arm`, `repo`, `branch`,
-  `ms`, plus per-command fields:
+  `ms`, `store` (`postgres`; absent = files), plus per-command fields:
   - recall: `recall` (id `rXXXXXX`), `hits` (ids in printed rank order, in-scope then elsewhere),
     `mode` (semantic|lexical), `top`, `dropped`, `words`, `asked`, `floor` (0 = off), `floored`
     (hits cut because even the top was under the floor), `below` (that top's score), `elsewhere`
@@ -167,6 +174,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - rate: `recall`, `labels` [{rank,id,label}], `verdict`, `note`.
   - hook: `event`, `fired`, `held`, `chars`, plus per feature; the plan hook adds `leads` (lead ids
     filed by this call) and `asked` (lead ids whose closing asked what came of it).
+  - db: `action` (status|import|export|reindex), `added`/`skipped`/`conflicts`/`unreadable`/`vectors`, `failed`.
   - resolve (`mem plan resolve`): `outcome` (dead_end|confirmed|dropped), `id` (the lead), `settled`
     (it already was), `found`/`empty` on the error exits.
   - ask, forget.
@@ -223,6 +231,7 @@ Rules when you change `mem`:
   layer, human edges are durable anchors).
 - `docs/design/storage-backends.md` + `spike-{lbug,duckdb}.md` — DB-as-derived-index decision
   (verdict: flat files win today; binary vector sidecar first, DuckDB+vss past a few thousand beliefs).
+- `docs/design/postgres.md` — Postgres for the hosted server: what is stored, how reads avoid loading everything, numbers.
 - `docs/design/open-questions-eval.md` — the empirical settlement of the HOLEs (the experiment map +
   verdicts V1–V6). Read this before re-opening any HOLE.
 - `docs/design/viewer.md` — `mem serve`: the API, human provenance, packaging, auth.

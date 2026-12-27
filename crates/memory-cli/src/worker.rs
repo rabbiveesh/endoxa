@@ -800,7 +800,7 @@ struct Passes {
 /// On a hosted store writes arrive from many repos, and each must be linked among its own: the
 /// scopes of the newest `limit` beliefs, each distinct set with how many of them it covers.
 fn hosted_places(dir: &Path, limit: usize) -> Vec<(Vec<String>, usize)> {
-    let Ok(g) = memory_core::Graph::load_dir(&dir) else { return Vec::new() };
+    let Ok(g) = memory_store::load(&dir) else { return Vec::new() };
     let map = crate::context::ScopeMap::load(dir);
     let mut newest: Vec<&memory_core::Belief> = g.content().collect();
     newest.sort_by(|a, b| b.txn_time.cmp(&a.txn_time));

@@ -116,7 +116,7 @@ fn judge_status(sess: &Session) -> Option<BranchStatus> {
     let dir = crate::store_dir();
     let mut loose: Vec<String> = Vec::new();
 
-    let g = crate::Graph::load_dir(&dir).ok()?;
+    let g = memory_store::load(&dir).ok()?;
     let sg = crate::scoped_graph(&g, &crate::active_scopes());
     let defeated = sg.defeated();
     let home = crate::write_scope(false);

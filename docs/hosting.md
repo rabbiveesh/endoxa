@@ -104,7 +104,8 @@ Fly then stops the machine, and starts it again at the next request.
   judging halfway. A pass that is cut off anyway, by a deploy say, runs again: it counts as done
   only at the end, and drawing the same edge twice changes nothing.
 - **The first call after a sleep waits** for the machine to start and the model to load. The "Hosted
-  image" check measures that part of the wait on every change. Claude allows
+  image" check measures our part on every change: 1.3 s on a GitHub runner. Fly's own start comes on
+  top. Claude allows
   [240 s for a tool call](https://claude.com/docs/connectors/building) and
   [10 s for sign-in requests](https://claude.com/docs/connectors/building/authentication).
 - **Sign-ins survive**, because they are on the volume. A sign-in left on the Google page until the

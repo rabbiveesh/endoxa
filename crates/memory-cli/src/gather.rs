@@ -1,0 +1,141 @@
+//! What a ranked read (recall, ask) works on. On files that is the whole store, ranked in memory. On
+//! an indexed store it is the query's neighbourhood, with the similarity and keyword scores already
+//! computed; scope, frontier and the final order are still decided here, by the same code.
+
+use crate::{context, rank, Belief, Graph, Hit};
+use memory_store::{Query, Scope, Store};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// Candidates per ranking on the first try. Far more than a recall shows, so that hits lost to the
+/// frontier, the duplicate fold or a boost have replacements.
+const K: usize = 200;
+
+/// Scores an indexed store computed.
+pub struct Ranks {
+    cosine: HashMap<String, f32>,
+    bm25: HashMap<String, f32>,
+    pub window: Option<(String, String)>,
+}
+
+pub struct Read {
+    pub g: Graph,
+    /// None = rank in memory.
+    pub ranks: Option<Ranks>,
+    /// Content beliefs in scope, when `g` doesn't hold them all.
+    pub in_scope: Option<usize>,
+}
+
+pub struct Reader<'a> {
+    dir: PathBuf,
+    store: Box<dyn Store>,
+    scopes: &'a [String],
+    query: &'a str,
+    clearance: u8,
+    /// Indexed stores only: the scope filter, and the query's vector or why there is none.
+    scope: Scope,
+    vector: Result<Vec<f32>, String>,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(dir: &Path, scopes: &'a [String], query: &'a str, clearance: Option<u8>) -> Reader<'a> {
+        let configured = crate::configured_clearance();
+        Reader {
+            dir: dir.to_path_buf(),
+            store: memory_store::open(dir),
+            scopes,
+            query,
+            clearance: clearance.map_or(configured, |c| c.min(configured)),
+            scope: Scope::default(),
+            vector: Err("no query embedding".into()),
+        }
+    }
+
+    /// The beliefs in scope that could answer the query.
+    pub fn read(&mut self, limit: usize) -> Result<Read, String> {
+        if !self.store.indexed() {
+            return Ok(Read { g: self.store.load()?, ranks: None, in_scope: None });
+        }
+        self.scope = context::stored_scope(self.store.scopes()?, self.scopes);
+        self.vector = self.embed_missing(false).and_then(|_| {
+            let oll = memory_embed::Ollama::from_env();
+            oll.embed(&[format!("search_query: {}", self.query)])?.into_iter().next().ok_or_else(|| "no query embedding".into())
+        });
+        let mut k = K.max(limit * 4);
+        loop {
+            let n = self.gather(false, k)?;
+            let ranks = Ranks { cosine: n.cosine, bm25: n.bm25, window: n.window };
+            // Most candidates can be out of date on a much-revised topic: look further.
+            let sg = crate::scoped_view_at(&n.graph, self.scopes, context::Reach::Soft, Some(self.clearance)).graph;
+            let live = sg.current_content(&sg.defeated()).iter().filter(|b| ranks.scored(&b.id)).count();
+            if live >= limit * 2 || !n.cut {
+                return Ok(Read { g: n.graph, ranks: Some(ranks), in_scope: Some(n.in_scope) });
+            }
+            k *= 4;
+        }
+    }
+
+    /// The beliefs outside the scope that could answer it: from the whole store `g` when it is all
+    /// in memory, else gathered the same way.
+    pub fn outside(&mut self, g: &Graph, limit: usize) -> Result<(Graph, Option<Ranks>), String> {
+        if !self.store.indexed() {
+            return Ok((Graph::from_beliefs(g.iter().cloned().collect()), None));
+        }
+        self.embed_missing(true)?;
+        let n = self.gather(true, K.max(limit * 4))?;
+        Ok((n.graph, Some(Ranks { cosine: n.cosine, bm25: n.bm25, window: n.window })))
+    }
+
+    fn gather(&self, outside: bool, k: usize) -> Result<memory_store::Neighborhood, String> {
+        let model = memory_embed::Ollama::from_env().model;
+        let vector = self.vector.as_ref().ok().map(|v| (model.as_str(), v.as_slice()));
+        self.store.gather(&Query { scope: &self.scope, outside, clearance: self.clearance, text: self.query, vector, k })
+    }
+
+    /// Embed what this read covers and has no vector yet, as the in-memory ranking does.
+    fn embed_missing(&self, outside: bool) -> Result<(), String> {
+        let oll = memory_embed::Ollama::from_env();
+        loop {
+            let need = self.store.unembedded(&self.scope, outside, &oll.model, 256)?;
+            if need.is_empty() {
+                return Ok(());
+            }
+            let docs: Vec<String> = need.iter().map(|(_, claim)| format!("search_document: {claim}")).collect();
+            let ids: Vec<String> = need.into_iter().map(|(id, _)| id).collect();
+            let vectors: HashMap<String, Vec<f32>> = ids.iter().cloned().zip(oll.embed(&docs)?).collect();
+            if vectors.len() < ids.len() {
+                return Err("the embedding model returned too few vectors".into());
+            }
+            self.store.save_vectors(&oll.model, &vectors, &ids)?;
+        }
+    }
+
+    /// Best first, with each belief's plain cosine. Err = no embeddings, use `lexical`.
+    pub fn rank(&self, ranks: Option<&Ranks>, current: &[&Belief], keyword: f32) -> Result<(Vec<Hit>, HashMap<String, f32>), String> {
+        let Some(r) = ranks else { return rank(&self.dir, current, self.query, keyword) };
+        if let Err(e) = &self.vector {
+            return Err(e.clone());
+        }
+        let live: Vec<(&Belief, f32)> = current.iter().filter_map(|b| r.cosine.get(&b.id).map(|c| (*b, *c))).collect();
+        let raw = live.iter().map(|(b, c)| (b.id.clone(), *c)).collect();
+        let best = live.iter().filter_map(|(b, _)| r.bm25.get(&b.id)).copied().fold(0.0, f32::max);
+        let share = |id: &str| if best > 0.0 { keyword * r.bm25.get(id).copied().unwrap_or(0.0) / best } else { 0.0 };
+        let mut hits: Vec<Hit> = live.iter().map(|(b, c)| (b.id.clone(), b.slug.clone(), b.claim.clone(), Some(c + share(&b.id)))).collect();
+        hits.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
+        Ok((hits, raw))
+    }
+}
+
+impl Ranks {
+    fn scored(&self, id: &str) -> bool {
+        self.cosine.contains_key(id) || self.bm25.contains_key(id)
+    }
+}
+
+/// Keyword-only ranking, for when there are no embeddings.
+pub fn lexical(ranks: Option<&Ranks>, current: &[&Belief], query: &str) -> Vec<Hit> {
+    let Some(r) = ranks else { return crate::lexical(current, query) };
+    let mut hits: Vec<(f32, &Belief)> = current.iter().filter_map(|b| r.bm25.get(&b.id).map(|s| (*s, *b))).collect();
+    hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.slug.cmp(&b.1.slug)));
+    hits.into_iter().map(|(_, b)| (b.id.clone(), b.slug.clone(), b.claim.clone(), None)).collect()
+}

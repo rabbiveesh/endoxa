@@ -98,6 +98,11 @@ pub enum Cmd {
         #[arg(long, value_name = "ID")]
         repo: Option<String>,
     },
+    /// The Postgres store (`MEM_DATABASE_URL`): size, import from files, export back, reindex
+    Db {
+        #[command(subcommand)]
+        action: DbCmd,
+    },
     /// One hop: show a belief's linked context
     Expand {
         #[arg(value_name = "SLUG|ID")]
@@ -509,4 +514,24 @@ mod tests {
             assert_eq!(kind(&["relive", bad]), ErrorKind::ValueValidation, "{bad}");
         }
     }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DbCmd {
+    /// Rows and bytes per table
+    Status,
+    /// Copy a directory of belief files (and its cached vectors) into the database
+    ///
+    /// Safe to repeat: beliefs already there are skipped, never overwritten.
+    Import {
+        #[arg(value_name = "DIR")]
+        dir: std::path::PathBuf,
+    },
+    /// Write every belief to an empty directory as files, with its cached vectors
+    Export {
+        #[arg(value_name = "DIR")]
+        dir: std::path::PathBuf,
+    },
+    /// Rebuild the search tables from the belief texts
+    Reindex,
 }
