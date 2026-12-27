@@ -55,3 +55,31 @@ CREATE TABLE IF NOT EXISTS embeddings (
   PRIMARY KEY (model, belief)
 );
 ALTER TABLE embeddings ALTER COLUMN vec SET STORAGE PLAIN;
+
+-- Everything below is a hosted server's working state, not memory.
+
+-- What a caller asked to have saved, from the moment it was accepted. `req` is the call as it came;
+-- `result` is what became of it.
+CREATE TABLE IF NOT EXISTS saves (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  key text NOT NULL,               -- the same claim, evidence and place: the same key
+  req jsonb NOT NULL,
+  at timestamptz NOT NULL DEFAULT now(),
+  state text NOT NULL DEFAULT 'checking', -- checking | filed | split | returned | resaved
+  result jsonb NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS saves_key ON saves (key, id);
+
+-- Work to do. Whoever sets `leased` has the job until then; a server that dies just lets it lapse.
+CREATE TABLE IF NOT EXISTS jobs (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  kind text NOT NULL,
+  ref text NOT NULL,
+  due timestamptz NOT NULL DEFAULT now(),
+  leased timestamptz,
+  tries integer NOT NULL DEFAULT 0,
+  error text,
+  made timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (kind, ref)
+);
+CREATE INDEX IF NOT EXISTS jobs_due ON jobs (kind, due);

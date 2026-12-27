@@ -231,6 +231,8 @@ fn cmd_remember(
         author: Author::cli(),
         link: None,
         ctx: None,
+        at: None,
+        must_judge: false,
     };
     match remember_core(req, &mut ev) {
         Ok(out) => {
@@ -270,7 +272,7 @@ fn cmd_remember(
             ev.finish();
             std::process::exit(1);
         }
-        Err(RememberErr::Io(e)) => {
+        Err(RememberErr::Io(e) | RememberErr::Unjudged(e)) => {
             eprintln!("failed to write: {e}");
             ev.finish();
             std::process::exit(1);
@@ -314,6 +316,11 @@ pub(crate) struct RememberReq {
     /// Where the write comes from, when that isn't this process (a thin client talking to a
     /// hosted `mem serve`); None = detect it here.
     pub ctx: Option<context::Context>,
+    /// When it was said (a `txn_time`), if that isn't now. The memory's id comes from its claim and
+    /// this, so saving twice with the same moment makes one memory.
+    pub at: Option<String>,
+    /// Without a verdict from the judge, don't store it (`Unjudged`). Otherwise it goes in unchecked.
+    pub must_judge: bool,
 }
 
 #[derive(Debug)]
@@ -323,6 +330,8 @@ pub(crate) enum RememberErr {
     /// An earlier call is saving this very memory and isn't done.
     Underway,
     Usage(String),
+    /// The judge gave no answer, and the caller would rather wait for one.
+    Unjudged(String),
     Bundle { claims: Vec<String>, reason: String },
     Io(String),
 }
@@ -341,27 +350,35 @@ pub(crate) struct RememberOut {
     pub note: Option<String>,
 }
 
+/// The tags the author named, resolved here.
+fn author_tags(req: &RememberReq, ctx: &context::Context) -> Result<Vec<String>, RememberErr> {
+    let mut tags: Vec<String> = Vec::new();
+    if req.global {
+        tags.push("global".into());
+    }
+    for raw in &req.scope_flags {
+        tags.push(ctx.resolve(raw).map_err(|e| RememberErr::Usage(format!("--scope {raw}: {e}")))?);
+    }
+    Ok(tags)
+}
+
+/// Would `remember_core` refuse this for where it says it holds?
+pub(crate) fn check_place(req: &RememberReq) -> Result<(), RememberErr> {
+    author_tags(req, req.ctx.as_ref().unwrap_or(&context::Context::detect())).map(|_| ())
+}
+
 /// The write path shared by `mem remember` and the viewer: scope resolution, the prejudge,
 /// the belief file, the Linker, an optional author edge, and the background kick.
 pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Result<RememberOut, RememberErr> {
-    let RememberReq { claim, supersedes, global, scope_flags, refs, body, mut aspects, no_prejudge, keep_bundle, author, link, ctx } = req;
+    // WHERE IT HOLDS: the author's --scope/--global tags, else the prejudge's pick, else here.
+    let ctx = req.ctx.clone().unwrap_or_else(context::Context::detect);
+    let mut tags = author_tags(&req, &ctx)?;
+    let RememberReq { claim, supersedes, refs, body, mut aspects, no_prejudge, keep_bundle, author, link, at, must_judge, .. } = req;
     let claim = claim.trim().to_string();
     if claim.is_empty() {
         return Err(RememberErr::Usage("remember needs a claim".into()));
     }
     let dir = store_dir();
-    // WHERE IT HOLDS: the author's --scope/--global tags, else the prejudge's pick, else here.
-    let ctx = ctx.unwrap_or_else(context::Context::detect);
-    let mut tags: Vec<String> = Vec::new();
-    if global {
-        tags.push("global".into());
-    }
-    for raw in &scope_flags {
-        match ctx.resolve(raw) {
-            Ok(t) => tags.push(t),
-            Err(e) => return Err(RememberErr::Usage(format!("--scope {raw}: {e}"))),
-        }
-    }
     // The edge target must exist before anything is written.
     let link = match link {
         Some((kind, r)) => {
@@ -390,7 +407,10 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
         .collect();
     let same = format!("{here}|{}|{claim}|{body}", tags.join("+"));
     let Some(_alone) = backlog::alone(same, backlog::PATIENCE) else { return Err(RememberErr::Underway) };
-    if let Some((id, slug, tags)) = on_file(&dir, &claim, &body, &tags, &ctx.tags())? {
+    let txn = at.unwrap_or_else(iso_now);
+    let id = content_id(&format!("{claim}|{txn}"));
+    // Its own id on file is this very save, cut off before it was finished: go through with it.
+    if let Some((id, slug, tags)) = on_file(&dir, &claim, &body, &tags, &ctx.tags())?.filter(|(had, ..)| *had != id) {
         ev.set("again", true);
         ev.set("id", id.clone());
         let linked = if hints.is_empty() { 0 } else { consolidate(&dir, &id, &tags[0], ctx.tags(), &hints) };
@@ -424,6 +444,10 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
                 aspects.fill_from(&v.aspects);
                 aspects.tagged_by = Some(if by_author { format!("author+judge:{model}") } else { format!("judge:{model}") });
             }
+            Err(e) if must_judge => {
+                ev.set("prejudge", "unavailable");
+                return Err(RememberErr::Unjudged(e));
+            }
             Err(e) => {
                 prejudge_state = "unavailable";
                 ev.set("prejudge", "unavailable");
@@ -442,11 +466,9 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     let scope = tags[0].clone();
     let also_in = &tags[1..];
 
-    let txn = iso_now();
     if aspects.temporality.as_deref() == Some("snapshot") && aspects.as_of.is_none() {
         aspects.as_of = Some(txn[..10].to_string()); // a snapshot is "as of now" unless told otherwise
     }
-    let id = content_id(&format!("{claim}|{txn}"));
     let slug = slugify(&claim);
     let mut md = belief_md(&id, &slug, &scope, &claim, &refs, &body, &txn, &aspects, &author);
     if !also_in.is_empty() {
@@ -1765,6 +1787,33 @@ fn consolidate_pass(dir: &PathBuf, scopes: &[String], limit: usize) -> Result<(u
     Ok((targets.len(), total, n_review))
 }
 
+
+/// Link one new memory to its nearest neighbours: what `consolidate_pass` does for each of its
+/// targets, reading only what is near it. For a hosted store, where every save gets its own turn.
+pub(crate) fn link_one(dir: &std::path::Path, id: &str) -> Result<usize, String> {
+    let store = memory_store::open(dir);
+    let oll = memory_embed::Ollama::from_env();
+    let own = store.around(&[id])?;
+    let Some(new) = own.by_id(id) else { return Ok(0) };
+    let scopes = worker::place_of(dir, new);
+    let scope = context::stored_scope(store.scopes()?, &scopes);
+    let (g, vectors) = store.near(&scope, &oll.model, id, 24)?;
+    if !vectors.contains_key(id) {
+        return Err("not embedded yet".into());
+    }
+    let sg = strict_graph(&g, &scopes);
+    let Some(new) = sg.by_id(id) else { return Ok(0) };
+    let before = memory_embed::counters();
+    let props = Orchestrator::deep().run(&LinkCtx { new, graph: &sg, vectors: &vectors, hints: &[] }, &[Cadence::Nrem, Cadence::Rem]);
+    let drawn = Consolidator::commit(dir, &props, &belief_scope(new));
+    // The counters are the whole server's, so another job's failure can send this one round again.
+    // That costs a repeat of a few calls and never a second copy of an edge.
+    let d = memory_embed::counters().delta(&before);
+    if d.chat_calls > 0 && d.chat_errors == d.chat_calls {
+        return Err("the judge gave no answer".into());
+    }
+    Ok(drawn)
+}
 
 /// `mem sweep [--limit N] [--threshold T] [--dry-run]` — the staleness sweep (V8): find beliefs
 /// the store has silently outgrown and mark them superseded, WITHOUT losing history.

@@ -217,6 +217,7 @@ fn tools() -> Value {
                 "toolchains": { "type": "array", "items": { "type": "string" }, "description": "Set when the claim is about a language or tool itself and holds wherever it is used, e.g. rust." },
                 "supersedes": { "type": "string", "description": "Slug of a memory this one replaces because it is no longer true." },
                 "kind": { "type": "string", "description": "Optional: what sort of claim it is. Left out, it is worked out for you.", "enum": memory_core::Aspects::VOCAB[0].1 },
+                "split_of": { "type": "string", "description": "When a save came back asking for one claim at a time: the id it gave, on each of the parts." },
                 "refs": { "type": "array", "items": { "type": "string" }, "description": "Files, commits, PRs or links that back it." }
             }, "required": ["claim"], "additionalProperties": false },
             "annotations": { "title": "Save a memory", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
@@ -307,17 +308,28 @@ fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>) -
             }
             let scope: Vec<String> = toolchains.iter().map(|t| format!("toolchain:{t}")).collect();
             let body = json!({
-                "claim": claim, "body": text("evidence"), "supersedes": text("supersedes"), "kind": text("kind"), "refs": list("refs"),
+                "claim": claim, "body": text("evidence"), "split_of": text("split_of"), "supersedes": text("supersedes"), "kind": text("kind"), "refs": list("refs"),
                 "global": everywhere, "scope": scope, "view": "mcp",
                 "author": { "kind": "agent", "id": "mcp", "source": "mcp", "session": format!("mcp-{session}") },
             });
             let resp = super::api_remember(s, &req("remember", "", Some(body)));
+            let v: Value = serde_json::from_slice(&resp.body).unwrap_or_default();
+            if resp.status == 202 {
+                return Some(Ok("Stored safely, and still being checked because the checker is slow right now. You don't have to do anything: it will be filed, and split up first if it packs several claims. Until then recall won't find it.".into()));
+            }
+            if resp.status == 422 && v["state"] == "split" {
+                let claims: Vec<String> = strs(&v["claims"]).iter().map(|c| format!("- {c}")).collect();
+                let id = v["save"].as_str().unwrap_or("");
+                return Some(Err(format!("Stored, but not filed yet: this packs several claims. {}\nSave each on its own, with detail in `evidence` and `split_of`: \"{id}\". If you don't, they will be filed in about an hour as worded here:\n{}", v["reason"].as_str().unwrap_or(""), claims.join("\n"))));
+            }
             if resp.status == 422 {
-                let v: Value = serde_json::from_slice(&resp.body).unwrap_or_default();
                 let claims: Vec<String> = strs(&v["claims"]).iter().map(|c| format!("- {c}")).collect();
                 return Some(Err(format!("Not saved: this packs several claims. {}\nSave each on its own, with detail in `evidence`:\n{}", v["reason"].as_str().unwrap_or(""), claims.join("\n"))));
             }
             answer(resp).map(|v| {
+                if let Some(parts) = v["parts"].as_array() {
+                    return format!("Already saved, as {} separate memories: {}.", parts.len(), parts.iter().map(|p| format!("[{}]", p["slug"].as_str().unwrap_or("?"))).collect::<Vec<_>>().join(" "));
+                }
                 let mut note = v["note"].as_str().map(|n| format!("\n{n}")).unwrap_or_default();
                 if let Some(old) = text("supersedes").filter(|_| v["linked"] == 0) {
                     note.push_str(&format!("\nBut there is no memory [{old}] here to replace, so the old one still stands. Check the slug with `recall`."));

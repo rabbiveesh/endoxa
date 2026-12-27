@@ -83,6 +83,10 @@
     app.compose = null;
     app.tick++;
     const r = rs[rs.length - 1];
+    if (r.state === 'checking') {
+      toast('Saved. It is still being checked, and shows up here once that is done.');
+      return;
+    }
     const note = rs.map((x) => x.note).filter(Boolean)[0];
     toast(rs.length > 1 ? `Saved ${rs.length} memories.` : `Saved as ${r.slug}${r.linked && c.about ? `, with a ${rel} edge` : ''}.${note ? ' ' + note : ''}`);
     go('library', { id: r.id });

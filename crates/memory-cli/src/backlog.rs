@@ -9,7 +9,8 @@
 //!   - makes the same save twice at once wait for the first ([`alone`]).
 
 use crate::analytics;
-use std::collections::HashSet;
+use memory_store::{Job, Queue, Save};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex};
@@ -100,6 +101,10 @@ pub fn on() -> bool {
 
 /// Memories are being embedded right now (not when the model doesn't answer).
 pub fn busy() -> bool {
+    if let Some(q) = memory_store::queue().filter(|_| on()) {
+        // A database that doesn't answer has no work for us either, and the next start asks again.
+        return RUNNING.load(SeqCst) > 0 || q.backlog().is_ok_and(|b| b.open > 0);
+    }
     BUSY.load(SeqCst) || (on() && *WAKE.0.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -130,6 +135,10 @@ pub fn start(dir: PathBuf) {
     if ON.swap(true, SeqCst) {
         return;
     }
+    if memory_store::queue().is_some() {
+        std::thread::spawn(move || work(&dir));
+        return;
+    }
     wake();
     std::thread::spawn(move || loop {
         {
@@ -148,6 +157,156 @@ pub fn start(dir: PathBuf) {
     });
 }
 
+// --- jobs (a store in Postgres) -------------------------------------------------------------
+//
+// Work is rows in the database, so it survives this process, and any number of servers share it.
+// One thread hands jobs out; each runs in a thread of its own, so a slow judge holds up nothing else.
+
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// What there is to do, and how much of it at once.
+const LANES: [(&str, usize); 5] = [("check", 16), ("embed", 4), ("link", 4), ("split", 1), ("embed_all", 1)];
+/// A job stays ours while we say so this often; a server that dies leaves its jobs to others this
+/// long after.
+const LEASE_SECS: f64 = 20.0;
+static MINE: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+
+fn mine() -> std::sync::MutexGuard<'static, Vec<i64>> {
+    MINE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn work(dir: &std::path::Path) {
+    let Some(q) = memory_store::queue() else { return };
+    static HELD: [AtomicUsize; LANES.len()] = [const { AtomicUsize::new(0) }; LANES.len()];
+    // Whatever was imported, or saved under another embedding model.
+    let _ = q.add(&[("embed_all", String::new(), 0.0)]);
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_secs_f64(LEASE_SECS / 4.0));
+        let ids = mine().clone();
+        if let Some(q) = memory_store::queue().filter(|_| !ids.is_empty()) {
+            let _ = q.hold(&ids, LEASE_SECS);
+        }
+    });
+    loop {
+        let mut took = 0;
+        for (i, (kind, most)) in LANES.iter().enumerate() {
+            let free = most.saturating_sub(HELD[i].load(SeqCst));
+            if free == 0 {
+                continue;
+            }
+            let jobs = q.take(kind, free as i64, LEASE_SECS).unwrap_or_else(|e| {
+                eprintln!("(can't read the job queue: {e})");
+                Vec::new()
+            });
+            took += jobs.len();
+            for job in jobs {
+                HELD[i].fetch_add(1, SeqCst);
+                RUNNING.fetch_add(1, SeqCst);
+                mine().push(job.id);
+                let dir = dir.to_path_buf();
+                std::thread::spawn(move || {
+                    struct Done(usize, i64);
+                    impl Drop for Done {
+                        fn drop(&mut self) {
+                            mine().retain(|id| *id != self.1);
+                            HELD[self.0].fetch_sub(1, SeqCst);
+                            RUNNING.fetch_sub(1, SeqCst);
+                            wake();
+                        }
+                    }
+                    let _done = Done(i, job.id);
+                    let Some(q) = memory_store::queue() else { return };
+                    if let Err(e) = run(&*q, &job, &dir) {
+                        let _ = q.again(&job, crate::serve::saves::backoff(job.tries), &e);
+                        eprintln!("job {} {} failed, try {}: {e}", job.kind, job.target, job.tries);
+                        let mut ev = analytics::Event::start("job_failed");
+                        ev.set("kind", job.kind);
+                        ev.set("tries", job.tries);
+                    }
+                });
+            }
+        }
+        if took == 0 {
+            // Another server may have added work, so look again soon even if nobody here says so.
+            let w = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut w, _) = WAKE.1.wait_timeout_while(w, Duration::from_secs(2), |w| !*w).unwrap_or_else(|e| e.into_inner());
+            *w = false;
+        }
+    }
+}
+
+fn run(q: &dyn Queue, job: &Job, dir: &std::path::Path) -> Result<(), String> {
+    match job.kind.as_str() {
+        "check" => crate::serve::saves::check(q, job),
+        "split" => crate::serve::saves::split(q, job),
+        "embed" => {
+            let store = memory_store::open(dir);
+            let oll = memory_embed::Ollama::from_env();
+            let g = store.around(&[&job.target])?;
+            if let Some(b) = g.by_id(&job.target) {
+                let v = oll.embed(&[format!("search_document: {}", b.claim)])?.into_iter().next().ok_or("no vector came back")?;
+                store.save_vectors(&oll.model, &[(b.id.clone(), v)].into(), &[b.id.clone()])?;
+            }
+            q.done(job, None, &[("link", job.target.clone(), 0.0)])
+        }
+        "link" => {
+            let mut ev = analytics::Event::start("link");
+            let drawn = crate::link_one(dir, &job.target);
+            ev.set("edges", drawn.as_ref().copied().unwrap_or(0));
+            ev.set("ok", drawn.is_ok());
+            drop(ev);
+            match drawn {
+                // Links are a help, not the memory: a judge that stays away doesn't hold them forever.
+                Err(e) if job.tries < 20 => Err(e),
+                _ => q.done(job, None, &[]),
+            }
+        }
+        _ => {
+            if embed_missing(dir) {
+                return Err("the embedding model didn't answer".into());
+            }
+            q.done(job, None, &[])
+        }
+    }
+}
+
+/// Saves decided by this process, for the calls waiting to hear.
+static DECIDED: (Mutex<Option<HashMap<i64, Save>>>, Condvar) = (Mutex::new(None), Condvar::new());
+
+pub fn note_decided(s: Save) {
+    let mut d = DECIDED.0.lock().unwrap_or_else(|e| e.into_inner());
+    let m = d.get_or_insert_with(HashMap::new);
+    if m.len() > 500 {
+        m.clear(); // a waiter that misses it here reads the database within a second
+    }
+    m.insert(s.id, s);
+    DECIDED.1.notify_all();
+}
+
+/// The save once it is no longer being checked, or None when that takes longer than `patience`.
+pub fn decided(q: &dyn Queue, id: i64, patience: Duration) -> Option<Save> {
+    let end = Instant::now() + patience;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        let d = DECIDED.0.lock().unwrap_or_else(|e| e.into_inner());
+        let none = |d: &mut Option<HashMap<i64, Save>>| d.as_ref().is_none_or(|m| !m.contains_key(&id));
+        let (d, _) = DECIDED.1.wait_timeout_while(d, left.min(Duration::from_secs(1)), none).unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = d.as_ref().and_then(|m| m.get(&id)) {
+            return Some(s.clone());
+        }
+        drop(d);
+        // Another server may have checked it.
+        if let Ok(Some(s)) = q.save(id) {
+            if s.state != "checking" {
+                return Some(s);
+            }
+        }
+        if left.is_zero() {
+            return None;
+        }
+    }
+}
+
 /// Embed everything in the store without a vector, newest first. Says whether the model failed.
 fn embed_missing(dir: &std::path::Path) -> bool {
     let oll = memory_embed::Ollama::from_env();
@@ -160,7 +319,7 @@ fn embed_missing(dir: &std::path::Path) -> bool {
         if need.is_empty() {
             break;
         }
-        let mut new = std::collections::HashMap::new();
+        let mut new = HashMap::new();
         for (id, claim) in need {
             // Recalls first, but not forever: a memory without a vector is only found by its words.
             let t = Instant::now();

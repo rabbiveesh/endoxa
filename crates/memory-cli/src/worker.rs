@@ -449,6 +449,9 @@ pub fn note_writes_and_kick(dir: &Path, n: usize) {
 /// Start a worker if a pass is due, without a write to trip it: the last check before a hosted
 /// server sleeps. Says whether it started one.
 pub fn kick_if_due(dir: &Path) -> bool {
+    if memory_store::queue().is_some() && crate::backlog::on() {
+        return false; // every save there has a job of its own (`backlog`)
+    }
     let w = crate::load_settings().worker;
     worker_allowed(&w) && consolidate_due(&load_state(dir), &w, epoch_now()) && spawn_detached(dir).is_ok()
 }
@@ -800,6 +803,28 @@ struct Passes {
     swept: bool,
 }
 
+/// The tags active where `b` was written, on a hosted store, as far as the memory itself says.
+fn tags_around(map: &crate::context::ScopeMap, b: &memory_core::Belief) -> Vec<String> {
+    let mut tags = vec!["global".to_string()];
+    let mut add = |t: String| {
+        if !tags.contains(&t) {
+            tags.push(t);
+        }
+    };
+    for t in b.also_in.iter().cloned().chain([crate::belief_scope(b).into_owned()]) {
+        if let Some(repo) = t.strip_prefix("repo:").map(|r| r.split('@').next().unwrap_or(r).to_string()) {
+            map.products_of(&repo).into_iter().for_each(|p| add(format!("product:{p}")));
+            add(format!("repo:{repo}"));
+        }
+        add(t);
+    }
+    tags
+}
+
+pub fn place_of(dir: &Path, b: &memory_core::Belief) -> Vec<String> {
+    tags_around(&crate::context::ScopeMap::load(dir), b)
+}
+
 /// On a hosted store writes arrive from many repos, and each must be linked among its own: the
 /// scopes of the newest `limit` beliefs, each distinct set with how many of them it covers.
 fn hosted_places(dir: &Path, limit: usize) -> Vec<(Vec<String>, usize)> {
@@ -809,19 +834,7 @@ fn hosted_places(dir: &Path, limit: usize) -> Vec<(Vec<String>, usize)> {
     newest.sort_by(|a, b| b.txn_time.cmp(&a.txn_time));
     let mut places: Vec<(Vec<String>, usize)> = Vec::new();
     for b in newest.into_iter().take(limit) {
-        let mut tags = vec!["global".to_string()];
-        let mut add = |t: String| {
-            if !tags.contains(&t) {
-                tags.push(t);
-            }
-        };
-        for t in b.also_in.iter().cloned().chain([crate::belief_scope(b).into_owned()]) {
-            if let Some(repo) = t.strip_prefix("repo:").map(|r| r.split('@').next().unwrap_or(r).to_string()) {
-                map.products_of(&repo).into_iter().for_each(|p| add(format!("product:{p}")));
-                add(format!("repo:{repo}"));
-            }
-            add(t);
-        }
+        let tags = tags_around(&map, b);
         match places.iter_mut().find(|(p, _)| *p == tags) {
             Some((_, n)) => *n += 1,
             None => places.push((tags, 1)),

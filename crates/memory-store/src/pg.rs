@@ -8,12 +8,14 @@ use memory_core::{content_id, keyword, Aspects, Belief, Graph, Id, Semantic, REN
 use postgres::types::ToSql;
 use postgres::{Client, Config, GenericClient, NoTls, Transaction};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
+
+mod queue;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 /// Bump when `schema.sql` changes shape.
-const SCHEMA: &str = "1";
+const SCHEMA: &str = "2";
 /// Bump when what we derive from a belief's text changes (tokenizer, edge semantics, columns): the
 /// next connection rebuilds the derived tables.
 const DERIVED: &str = "1";
@@ -25,8 +27,47 @@ struct Inner {
     config: Config,
     tls: bool,
     schema: String,
-    idle: Mutex<Vec<Client>>,
+    pool: Mutex<Pool>,
+    freed: Condvar,
 }
+
+/// Connections at once. A small database slows down for everyone well before it runs out of them.
+const MOST: usize = 10;
+/// How long a caller waits for a connection, and for a database that stopped answering.
+const PATIENCE: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct Pool {
+    idle: Vec<Client>,
+    out: usize,
+}
+
+/// A place among the `MOST`, given back however its holder ends.
+struct Place<'a>(&'a Inner);
+
+impl Inner {
+    fn pool(&self) -> std::sync::MutexGuard<'_, Pool> {
+        self.pool.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn place(&self) -> Result<(Place<'_>, Option<Client>)> {
+        let (mut p, _) = self.freed.wait_timeout_while(self.pool(), PATIENCE, |p| p.out >= MOST).unwrap_or_else(|e| e.into_inner());
+        if p.out >= MOST {
+            return Err(format!("{BUSY}: every connection to the database is in use"));
+        }
+        p.out += 1;
+        Ok((Place(self), p.idle.pop()))
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0.pool().out -= 1;
+        self.0.freed.notify_one();
+    }
+}
+
+/// How an error for want of a free connection starts.
+pub const BUSY: &str = "busy";
 
 /// The process-wide store for `MEM_DATABASE_URL`, connected and migrated once.
 pub fn shared(url: &str) -> Result<Pg> {
@@ -62,9 +103,11 @@ impl Pg {
             config.connect_timeout(Duration::from_secs(30)); // a paused cluster takes a while to wake
         }
         let tls = config.get_ssl_mode() != postgres::config::SslMode::Disable;
-        let pg = Pg(Arc::new(Inner { config, tls, schema: schema.into(), idle: Mutex::new(Vec::new()) }));
-        pg.migrate()?;
-        Ok(pg)
+        let schema = schema.to_string();
+        Pg(Arc::new(Inner { config: config.clone(), tls, schema: schema.clone(), pool: Mutex::default(), freed: Condvar::new() })).migrate()?;
+        // It answered, so from here on a slow connection is an outage, and a caller should hear so.
+        config.connect_timeout(PATIENCE);
+        Ok(Pg(Arc::new(Inner { config, tls, schema, pool: Mutex::default(), freed: Condvar::new() })))
     }
 
     fn client(&self) -> Result<Client> {
@@ -79,15 +122,14 @@ impl Pg {
         } else {
             self.0.config.connect(NoTls).map_err(say)?
         };
-        c.batch_execute(&format!("SET search_path TO {}, public; SET jit TO off", self.0.schema)).map_err(say)?;
+        c.batch_execute(&format!("SET search_path TO {}, public; SET jit TO off; SET statement_timeout TO '30s'", self.0.schema)).map_err(say)?;
         Ok(c)
     }
 
     /// Run `f` on a pooled connection. A connection that died while idle (the server restarted, or
     /// paused) is replaced once; everything we run is safe to run twice.
     fn with<T>(&self, mut f: impl FnMut(&mut Client) -> std::result::Result<T, postgres::Error>) -> Result<T> {
-        let idle = || self.0.idle.lock().unwrap_or_else(|e| e.into_inner());
-        let pooled = idle().pop();
+        let (_place, pooled) = self.0.place()?;
         let reused = pooled.is_some();
         let mut c = match pooled {
             Some(c) => c,
@@ -95,12 +137,12 @@ impl Pg {
         };
         let mut r = f(&mut c);
         if r.is_err() && reused && c.is_closed() {
-            idle().clear();
+            self.0.pool().idle.clear();
             c = self.client()?;
             r = f(&mut c);
         }
         if !c.is_closed() {
-            idle().push(c);
+            self.0.pool().idle.push(c);
         }
         r.map_err(say)
     }
@@ -124,7 +166,8 @@ impl Pg {
         if !is("schema", SCHEMA) {
             self.with(|c| {
                 let mut t = c.transaction()?;
-                lock(&mut t)?;
+                set_timeout(&mut t, "0")?;
+            lock(&mut t)?;
                 t.batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))?;
                 if t.query_opt("SELECT 1 FROM pg_extension WHERE extname = 'vector'", &[])?.is_none() {
                     t.batch_execute("CREATE EXTENSION vector SCHEMA public")?;
@@ -147,6 +190,7 @@ impl Pg {
     pub fn reindex(&self) -> Result<usize> {
         self.with(|c| {
             let mut t = c.transaction()?;
+            set_timeout(&mut t, "0")?;
             lock(&mut t)?;
             t.batch_execute("TRUNCATE beliefs, edges, terms")?;
             let mut n = 0;
@@ -252,6 +296,10 @@ fn lock(t: &mut Transaction) -> std::result::Result<(), postgres::Error> {
 }
 fn share(t: &mut Transaction) -> std::result::Result<(), postgres::Error> {
     t.execute("SELECT pg_advisory_xact_lock_shared($1)", &[&LOCK]).map(|_| ())
+}
+
+fn set_timeout(t: &mut Transaction, limit: &str) -> std::result::Result<(), postgres::Error> {
+    t.batch_execute(&format!("SET LOCAL statement_timeout = '{limit}'"))
 }
 
 fn set_meta(t: &mut Transaction, k: &str, v: &str) -> std::result::Result<(), postgres::Error> {
@@ -408,6 +456,21 @@ impl Store for Pg {
     fn scopes(&self) -> Result<Vec<String>> {
         self.read_renames()?;
         self.with(|c| Ok(c.query("SELECT DISTINCT scope FROM beliefs", &[])?.iter().map(|r| r.get(0)).collect()))
+    }
+
+    fn near(&self, scope: &Scope, model: &str, id: &str, k: usize) -> Result<(Graph, HashMap<Id, Vec<f32>>)> {
+        let sql = format!(
+            "SELECT e.belief, e.vec::real[] FROM embeddings e JOIN beliefs b ON b.id = e.belief
+             WHERE e.model = $5 AND (b.id = $6 OR {}) ORDER BY e.vec <=> (SELECT vec FROM embeddings WHERE model = $5 AND belief = $6) LIMIT $7",
+            visible(false)
+        );
+        let private = Aspects::audience_rank("private") as i16;
+        self.with(|c| {
+            let rows = c.query(&sql, &[&scope.home, &scope.tags, &scope.soft, &private, &model, &id, &(k as i64 + 1)])?;
+            let vectors: HashMap<Id, Vec<f32>> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+            let seeds: Vec<Id> = vectors.keys().cloned().chain([id.to_string()]).collect();
+            Ok((closure(c, &seeds)?, vectors))
+        })
     }
 
     fn claimed(&self, claim: &str) -> Result<Graph> {

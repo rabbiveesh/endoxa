@@ -1,0 +1,255 @@
+//! Saving on a server whose store is in Postgres. A save is committed before anything slow happens,
+//! so no answer is ever "maybe": the call stores what was sent, and a job checks it.
+//!
+//! The caller usually still hears the verdict, because the check takes a couple of seconds and the
+//! call waits that long. When the judge is slower it hears that the save is stored and being checked.
+//! A save that packs several claims is sent back with the split. An agent that never returns to it
+//! loses nothing: after an hour the split is filed as it stands (`split`).
+
+use super::{aspects_json, busy, ctx_from, Resp};
+use crate::{analytics, backlog, Aspects, Author, EdgeKind, RememberErr, RememberReq};
+use memory_store::{Job, NotAccepted, Queue, Save};
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+
+/// How long a call waits for its check. Claude's client gives up at 60 s; a caller learns more from
+/// "stored, being checked" than from a long silence.
+fn patience(agent: bool) -> Duration {
+    let set = std::env::var("MEM_SAVE_WAIT_SECS").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| (0.0..=50.0).contains(s));
+    // A person at the viewer or a terminal gets no second message, so they wait for the verdict.
+    Duration::from_secs_f64(set.unwrap_or(if agent { 4.0 } else { 25.0 }))
+}
+
+/// How long the author has to send the parts of a split itself.
+fn split_after() -> f64 {
+    std::env::var("MEM_SPLIT_AFTER_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3600.0)
+}
+
+/// How long a save waits for a judge that doesn't answer before it is filed unchecked.
+const JUDGE_DOWN_SECS: i64 = 600;
+
+/// The request to `remember_core` for a save, from the JSON a caller sent.
+pub fn request(v: &Value, author: Author, ctx: Option<crate::context::Context>) -> Result<RememberReq, String> {
+    let str_of = |k: &str| v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let Some(claim) = str_of("claim") else { return Err("a memory needs a claim".into()) };
+    let mut aspects = Aspects::default();
+    for key in ["kind", "grounding", "force", "temporality", "generality", "audience", "context", "until", "as_of"] {
+        if let Some(val) = str_of(key) {
+            aspects.set(key, &val)?;
+        }
+    }
+    let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
+    aspects.negative = flag("negative");
+    let link = match (str_of("rel"), str_of("about")) {
+        (Some(rel), Some(about)) if rel != "none" => Some((EdgeKind::parse(&rel), about)),
+        _ => None,
+    };
+    let strs = |k: &str| -> Vec<String> {
+        match v.get(k) {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(String::from).collect(),
+            Some(Value::String(x)) if !x.trim().is_empty() => vec![x.trim().to_string()],
+            _ => vec![],
+        }
+    };
+    Ok(RememberReq {
+        claim,
+        supersedes: str_of("supersedes"),
+        global: flag("global"),
+        scope_flags: strs("scope"),
+        refs: strs("refs"),
+        body: str_of("body").unwrap_or_default(),
+        aspects,
+        no_prejudge: flag("no_prejudge"),
+        keep_bundle: flag("keep_bundle"),
+        author,
+        link,
+        ctx,
+        at: None,
+        must_judge: false,
+    })
+}
+
+/// A save as `saves.req` keeps it: everything needed to finish it on another machine.
+pub struct Sent<'a> {
+    pub body: &'a Value,
+    pub author: &'a Author,
+    pub context: Option<&'a str>,
+    pub session: Option<&'a str>,
+    pub via: &'a str,
+}
+
+impl Sent<'_> {
+    fn agent(&self) -> bool {
+        self.via == "mcp"
+    }
+    fn json(&self) -> Value {
+        let a = self.author;
+        json!({ "body": self.body, "context": self.context, "session": self.session, "via": self.via,
+                "author": { "kind": a.kind, "id": a.id, "source": a.source, "session": a.session } })
+    }
+    /// The same thing sent again is the same save: who sent it and when don't count.
+    fn key(&self) -> String {
+        let what = json!([self.body["claim"], self.body["body"], self.body["scope"], self.body["global"], self.body["supersedes"], self.body["keep_bundle"], self.body["about"], self.context]);
+        memory_core::hash::sha256_hex(what.to_string().as_bytes())
+    }
+}
+
+/// Store a save, then wait a little for its check.
+pub(super) fn accept(q: &dyn Queue, sent: &Sent) -> Resp {
+    let mut ev = analytics::Event::start("accept");
+    ev.set("via", sent.via.to_string());
+    if let Some(s) = sent.session {
+        ev.set("session", s.to_string());
+    }
+    let start = Instant::now();
+    let (save, new) = match q.accept(&sent.key(), &sent.json().to_string()) {
+        Ok(x) => x,
+        Err(NotAccepted::No(e)) => {
+            eprintln!("save not stored: {e}");
+            ev.set("stored", "no");
+            return busy(Some(&mut ev), "This memory was NOT saved: the memory's database is overloaded or down. Send it again in 30 seconds.");
+        }
+        Err(NotAccepted::Unknown(e)) => {
+            eprintln!("save in doubt: {e}");
+            ev.set("stored", "unknown");
+            return busy(Some(&mut ev), "The connection to the memory's database broke while saving, so this memory may or may not be saved. Send it again: it won't be stored twice.");
+        }
+    };
+    ev.set("stored", if new { "yes" } else { "already" });
+    ev.set("save", save.id);
+    ev.set("stored_ms", start.elapsed().as_millis() as u64);
+    if let Some(of) = sent.body["split_of"].as_str().and_then(save_id) {
+        let _ = q.resaved(of);
+    }
+    backlog::wake();
+    let decided = if save.state == "checking" { backlog::decided(q, save.id, patience(sent.agent()).saturating_sub(start.elapsed())) } else { Some(save.clone()) };
+    ev.set("state", decided.as_ref().map_or("checking", |s| s.state.as_str()).to_string());
+    answer(decided.as_ref().unwrap_or(&save))
+}
+
+/// What a caller is told about a save as it stands.
+pub(super) fn answer(s: &Save) -> Resp {
+    let mut v: Value = serde_json::from_str(&s.result).unwrap_or_default();
+    if !v.is_object() {
+        v = json!({});
+    }
+    v["save"] = json!(save_ref(s.id));
+    v["state"] = json!(s.state);
+    let status = match s.state.as_str() {
+        "checking" => 202,
+        "split" | "returned" => 422,
+        "refused" => 400,
+        _ => 200,
+    };
+    Resp::json(status, v)
+}
+
+pub fn save_ref(id: i64) -> String {
+    format!("s{id}")
+}
+
+fn save_id(s: &str) -> Option<i64> {
+    s.trim().strip_prefix('s')?.parse().ok()
+}
+
+fn sent_of(s: &Save) -> Result<(Value, RememberReq), String> {
+    let sent: Value = serde_json::from_str(&s.req).map_err(|e| e.to_string())?;
+    let a = |k: &str| sent["author"][k].as_str().unwrap_or("").to_string();
+    let author = Author { kind: a("kind"), id: a("id"), source: a("source"), session: a("session") };
+    let mut req = request(&sent["body"], author, sent["context"].as_str().and_then(ctx_from))?;
+    // The moment it was accepted, so that running this twice makes one memory, not two.
+    req.at = Some(s.at.clone());
+    Ok((sent, req))
+}
+
+fn event(sent: &Value) -> analytics::Event {
+    let mut ev = analytics::Event::start("remember");
+    ev.set("via", sent["via"].clone());
+    if sent["session"].is_string() {
+        ev.set("session", sent["session"].clone());
+    }
+    if let Some(c) = sent["context"].as_str().and_then(ctx_from) {
+        ev.set("repo", c.repo.unwrap_or_default());
+        ev.set("branch", c.branch.unwrap_or_default());
+    }
+    ev
+}
+
+fn filed(o: &crate::RememberOut) -> Value {
+    json!({ "id": o.id, "slug": o.slug, "scope": o.tags, "linked": o.linked, "again": o.again, "prejudge": o.prejudge, "note": o.note, "aspects": aspects_json(&o.aspects) })
+}
+
+/// Seconds until the next try: 5, 10, 20 … up to 5 minutes.
+pub fn backoff(tries: i32) -> f64 {
+    (5.0 * 2f64.powi((tries - 1).clamp(0, 10))).min(300.0)
+}
+
+/// The `check` job: judge an accepted save and file it.
+pub fn check(q: &dyn Queue, job: &Job) -> Result<(), String> {
+    let Some(save) = job.target.parse().ok().map(|id| q.save(id)).transpose()?.flatten().filter(|s| s.state == "checking") else {
+        return q.done(job, None, &[]);
+    };
+    let decide = |state: &str, result: Value, next: &[memory_store::Todo]| {
+        let r = result.to_string();
+        q.done(job, Some((save.id, state, &r)), next)?;
+        backlog::note_decided(Save { state: state.into(), result: r, ..save.clone() });
+        Ok(())
+    };
+    let (sent, mut req) = match sent_of(&save) {
+        Ok(x) => x,
+        Err(e) => return decide("refused", json!({ "error": e }), &[]),
+    };
+    req.must_judge = save.age_secs < JUDGE_DOWN_SECS;
+    let agent = sent["via"] == "mcp";
+    let mut ev = event(&sent);
+    ev.set("save", save.id);
+    ev.set("tries", job.tries);
+    ev.set("age", save.age_secs);
+    match crate::remember_core(req, &mut ev) {
+        Ok(o) => {
+            let next = [("embed", o.id.clone(), 0.0)];
+            decide("filed", filed(&o), if o.again { &[] } else { &next })
+        }
+        Err(RememberErr::Bundle { claims, reason }) => {
+            let v = json!({ "error": "bundle", "claims": claims, "reason": reason });
+            // A person is looking at the split and chooses; an agent may never come back.
+            if agent { decide("split", v, &[("split", save.id.to_string(), split_after())]) } else { decide("returned", v, &[]) }
+        }
+        Err(RememberErr::Usage(e)) => decide("refused", json!({ "error": e }), &[]),
+        Err(e) => {
+            let why = match e {
+                RememberErr::Unjudged(e) | RememberErr::Io(e) => e,
+                _ => "busy".into(),
+            };
+            ev.set("retry", true);
+            Err(why)
+        }
+    }
+}
+
+/// The `split` job: nobody came back for this one, so file each claim in it.
+pub fn split(q: &dyn Queue, job: &Job) -> Result<(), String> {
+    let Some(save) = job.target.parse().ok().map(|id| q.save(id)).transpose()?.flatten().filter(|s| s.state == "split") else {
+        return q.done(job, None, &[]);
+    };
+    let verdict: Value = serde_json::from_str(&save.result).unwrap_or_default();
+    let mut parts = Vec::new();
+    for claim in verdict["claims"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let (sent, mut req) = sent_of(&save)?;
+        let whole = std::mem::replace(&mut req.claim, claim.to_string());
+        req.body = format!("{}\n\nPart of a memory saved as: {whole}", req.body).trim().to_string();
+        // What it replaced, it replaced as a whole. Which part does so now is a guess, so all do.
+        req.keep_bundle = true;
+        req.must_judge = save.age_secs < JUDGE_DOWN_SECS + split_after() as i64;
+        let mut ev = event(&sent);
+        ev.set("save", save.id);
+        ev.set("part", true);
+        match crate::remember_core(req, &mut ev) {
+            Ok(o) => parts.push(filed(&o)),
+            Err(RememberErr::Unjudged(e) | RememberErr::Io(e) | RememberErr::Usage(e)) => return Err(e),
+            Err(_) => return Err("busy".into()),
+        }
+    }
+    let next: Vec<memory_store::Todo> = parts.iter().filter_map(|p| Some(("embed", p["id"].as_str()?.to_string(), 0.0))).collect();
+    q.done(job, Some((save.id, "filed", &json!({ "parts": parts, "claims": verdict["claims"], "reason": verdict["reason"] }).to_string())), &next)
+}

@@ -22,6 +22,8 @@ use std::time::SystemTime;
 
 #[cfg(feature = "postgres")]
 pub mod pg;
+mod queue;
+pub use queue::*;
 
 /// Set to a Postgres URL to keep beliefs there. Deliberately not `DATABASE_URL`: `mem` runs inside
 /// other projects' checkouts, whose own `DATABASE_URL` must never become the memory store.
@@ -99,6 +101,11 @@ pub trait Store {
     /// The neighbourhood of a query.
     fn gather(&self, _q: &Query) -> Result<Neighborhood> {
         Err("this store has no index".into())
+    }
+    /// The `k` beliefs in scope nearest to `id` by vector, with it, and whatever decides their
+    /// standing; and their vectors.
+    fn near(&self, _scope: &Scope, model: &str, _id: &str, _k: usize) -> Result<(Graph, HashMap<Id, Vec<f32>>)> {
+        Ok((self.load()?, self.vectors(model)))
     }
     /// Every belief with this very claim, and whatever decides its standing. A store without an index
     /// returns everything.

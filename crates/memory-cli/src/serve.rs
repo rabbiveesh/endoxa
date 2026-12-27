@@ -13,7 +13,7 @@
 //! Set `MEM_PUBLIC_URL` and it is a hosted store: `/mcp` (`serve/mcp.rs`) takes Claude's cloud
 //! sessions, which sign in with Google (`serve/oauth.rs`). See docs/hosting.md.
 
-use crate::{analytics, context, AskMiss, Author, RecallMiss, RecallOut, RememberErr, RememberReq};
+use crate::{analytics, context, AskMiss, Author, RecallMiss, RecallOut, RememberErr};
 use memory_core::{Aspects, Belief, EdgeKind, Graph};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 mod mcp;
 mod oauth;
+pub(crate) mod saves;
 
 const RECENT_RECALLS: usize = 50;
 
@@ -487,14 +488,17 @@ fn clearance(r: &Req) -> Option<u8> {
 /// machine, toolchains, extra tags); products come from this store's scope map. Without the
 /// header (the browser, a local viewer), it is wherever `mem serve` runs.
 fn ctx_of(r: &Req) -> context::Context {
-    let Some(v) = r.headers.get("x-mem-context").and_then(|h| serde_json::from_str::<Value>(h).ok()) else {
-        return context::Context::detect();
-    };
+    r.headers.get("x-mem-context").and_then(|h| ctx_from(h)).unwrap_or_else(context::Context::detect)
+}
+
+/// The place an `X-Mem-Context` header names.
+fn ctx_from(header: &str) -> Option<context::Context> {
+    let v = serde_json::from_str::<Value>(header).ok()?;
     let st = |k: &str| v.get(k).and_then(Value::as_str).filter(|x| !x.is_empty()).map(String::from);
     let list = |k: &str| v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
     let repo = st("repo");
     let products = repo.as_deref().map(|rp| context::ScopeMap::load(&crate::store_dir()).products_of(rp)).unwrap_or_default();
-    context::Context { machine: st("machine"), toolchains: list("toolchains"), products, repo, branch: st("branch"), extra: list("extra") }
+    Some(context::Context { machine: st("machine"), toolchains: list("toolchains"), products, repo, branch: st("branch"), extra: list("extra") })
 }
 
 fn remote(r: &Req) -> bool {
@@ -1189,33 +1193,10 @@ fn api_recalls() -> Resp {
 fn api_remember(s: &Server, r: &Req) -> Resp {
     let Ok(v) = serde_json::from_slice::<Value>(&r.body) else { return Resp::err(400, "send a JSON body") };
     let str_of = |k: &str| v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
-    let Some(claim) = str_of("claim") else { return Resp::err(400, "a memory needs a claim") };
-    let mut aspects = Aspects::default();
-    for key in ["kind", "grounding", "force", "temporality", "generality", "audience", "context", "until", "as_of"] {
-        if let Some(val) = str_of(key) {
-            if let Err(e) = aspects.set(key, &val) {
-                return Resp::err(400, &e);
-            }
-        }
-    }
-    if v.get("negative").and_then(Value::as_bool).unwrap_or(false) {
-        aspects.negative = true;
-    }
-    let link = match (str_of("rel"), str_of("about")) {
-        (Some(rel), Some(about)) if rel != "none" => Some((EdgeKind::parse(&rel), about)),
-        _ => None,
-    };
     let view = str_of("view").unwrap_or_else(|| "library".into());
     let session = match str_of("about") {
         Some(a) => format!("{view} of {a}"),
         None => view.clone(),
-    };
-    let strs = |k: &str| -> Vec<String> {
-        match v.get(k) {
-            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(String::from).collect(),
-            Some(Value::String(x)) if !x.trim().is_empty() => vec![x.trim().to_string()],
-            _ => vec![],
-        }
     };
     // The viewer writes as the human at the keyboard; a thin client says who it writes as
     // (default: the agent CLI, like a local `mem remember`).
@@ -1227,21 +1208,19 @@ fn api_remember(s: &Server, r: &Req) -> Resp {
     } else {
         Author { kind: "human".into(), id: s.author.clone(), source: "viewer".into(), session: session.replace(['\n', ':'], " ") }
     };
-    let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
-    let req = RememberReq {
-        claim,
-        supersedes: str_of("supersedes"),
-        global: flag("global"),
-        scope_flags: strs("scope"),
-        refs: strs("refs"),
-        body: str_of("body").unwrap_or_default(),
-        aspects,
-        no_prejudge: flag("no_prejudge"),
-        keep_bundle: flag("keep_bundle"),
-        author,
-        link,
-        ctx: remote(r).then(|| ctx_of(r)),
+    let req = match saves::request(&v, author.clone(), remote(r).then(|| ctx_of(r))) {
+        Ok(req) => req,
+        Err(e) => return Resp::err(400, &e),
     };
+    if let Some(q) = memory_store::queue() {
+        // What can be told wrong now is told now, not after it is stored.
+        if let Err(RememberErr::Usage(e)) = crate::check_place(&req) {
+            return Resp::err(400, &e);
+        }
+        let via = if remote(r) { r.headers.get("x-mem-via").map_or("client", String::as_str) } else { "viewer" };
+        let sent = saves::Sent { body: &v, author: &author, context: r.headers.get("x-mem-context").map(String::as_str), session: r.headers.get("x-mem-session").map(String::as_str), via };
+        return saves::accept(&*q, &sent);
+    }
     let mut ev = analytics::Event::start("remember");
     caller(&mut ev, r);
     if !remote(r) {
@@ -1257,7 +1236,7 @@ fn api_remember(s: &Server, r: &Req) -> Resp {
         }
         Err(RememberErr::Busy) => busy(Some(&mut ev), "This memory was NOT saved: the memory server is busy. Send it again in a minute."),
         Err(RememberErr::Underway) => busy(Some(&mut ev), "An earlier call is still saving this very memory. Send it again in a minute to hear how that went; it won't be stored twice."),
-        Err(RememberErr::Io(e)) => Resp::err(500, &e),
+        Err(RememberErr::Io(e) | RememberErr::Unjudged(e)) => Resp::err(500, &e),
     }
 }
 

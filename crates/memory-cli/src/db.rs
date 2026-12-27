@@ -65,6 +65,8 @@ fn run(action: DbCmd, ev: &mut crate::analytics::Event) -> Result<(), String> {
             let keep: Vec<(&str, &[f32])> =
                 vectors.iter().filter(|(id, _)| there.contains(id.as_str()) && !differ.contains(id)).map(|(id, v)| (id.as_str(), v.as_slice())).collect();
             db.put_vectors(&model, &keep)?;
+            // A server embeds what came without a vector for its model.
+            memory_store::Queue::add(&db, &[("embed_all", String::new(), 0.0)])?;
             ev.set("added", added);
             ev.set("skipped", items.len() - added);
             ev.set("conflicts", differ.len());
