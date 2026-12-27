@@ -93,6 +93,15 @@ If the sign-in to Claude fails or the account is out of credit, saves still work
 
 Fly snapshots the volume daily and `fly.toml` keeps 30 days of them.
 
+## Memories filed under another name
+
+A session names its repo as GitHub does (`owner/name`, filed under `name`). Memories copied from a
+computer are filed under the checkout's folder name, so where the two differ, link them:
+
+    fly ssh console -a <app> -C "mem scope rename <folder-name> <github-name>"
+
+`mem scope renames` lists the links and `mem scope unrename <folder-name>` removes one.
+
 ## Signing in to Claude
 
 A Fly machine can prove which app it is, and the Claude API accepts that proof

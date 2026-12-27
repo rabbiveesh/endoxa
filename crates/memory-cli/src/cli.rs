@@ -302,6 +302,14 @@ pub enum ScopeCmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Say that a repo's memories were filed under an old name: from now on they show under the new
+    /// one, branches included. Memories are untouched; the rename is a record in the store beside
+    /// them. Works from anywhere, and takes `name` or `owner/name`
+    Rename { old: String, new: String },
+    /// Take a rename back
+    Unrename { old: String },
+    /// List the renames in force
+    Renames,
     /// Put this repo (or --repo) in a product, so beliefs filed under `product:<name>` show in
     /// every repo of it. The map lives in scope-map.json in the store
     Join {

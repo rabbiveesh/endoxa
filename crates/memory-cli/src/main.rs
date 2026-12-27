@@ -180,6 +180,9 @@ fn main() {
         }
         Cmd::Scope { action: None } => promote::cmd_scope(),
         Cmd::Scope { action: Some(cli::ScopeCmd::Adopt { ids, dry_run }) } => promote::cmd_scope_adopt(ids, dry_run),
+        Cmd::Scope { action: Some(cli::ScopeCmd::Rename { old, new }) } => context::cmd_rename(&old, &new),
+        Cmd::Scope { action: Some(cli::ScopeCmd::Unrename { old }) } => context::cmd_unrename(&old),
+        Cmd::Scope { action: Some(cli::ScopeCmd::Renames) } => context::cmd_renames(),
         Cmd::Scope { action: Some(cli::ScopeCmd::Join { product, repo }) } => context::cmd_join(&product, repo, true),
         Cmd::Scope { action: Some(cli::ScopeCmd::Leave { product, repo }) } => context::cmd_join(&product, repo, false),
         Cmd::Serve { host, port, open, world, store } => serve::cmd_serve(host, port, open, world, store),
@@ -2912,8 +2915,29 @@ fn home_scope(raw: &str) -> std::borrow::Cow<'_, str> {
     if raw.is_empty() {
         return "global".into();
     }
+    let renames = memory_store::renames();
     let aliases = scope_aliases().read().unwrap_or_else(|e| e.into_inner());
-    normalize_scope(raw, &aliases)
+    if renames.is_empty() {
+        return normalize_scope(raw, &aliases);
+    }
+    // A worktree's old name leads to its repo, whose own old name leads to its new one, and that
+    // one's default branch folds into canon.
+    let adopted = normalize_scope(raw, &aliases).into_owned();
+    normalize_scope(&renamed(&adopted, &renames), &aliases).into_owned().into()
+}
+
+/// `scope` under its repo's current name, following a chain of renames.
+fn renamed(scope: &str, renames: &memory_store::Renames) -> String {
+    let (repo, branch) = scope.split_once('@').map_or((scope, None), |(r, b)| (r, Some(b)));
+    let mut at = repo;
+    // At most one step per rename, so a loop two writers made between them ends too.
+    for _ in 0..renames.len() {
+        match renames.get(at) {
+            Some(to) => at = to,
+            None => break,
+        }
+    }
+    branch.map_or_else(|| at.to_string(), |b| format!("{at}@{b}"))
 }
 
 const SCOPE_ALIASES_FILE: &str = "scope-aliases.json";

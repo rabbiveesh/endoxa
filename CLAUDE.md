@@ -36,7 +36,7 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   - `src/bin/recall.rs` — recall harness.
 - **`crates/memory-cli`** (`mem`) — the user surface. Subcommands: `remember`, `recall`, `expand`,
   `ask` (the one LLM-on-read path), `forget` (reified `retracts` edge, non-destructive), `promote`
-  (lift a branch's beliefs into repo canon), `scope [adopt|join|leave]` (scope = typed tags, `src/context.rs`,
+  (lift a branch's beliefs into repo canon), `scope [adopt|rename|unrename|renames|join|leave]` (scope = typed tags, `src/context.rs`,
   `docs/design/scopes.md`: a belief has a home `scope` + `also_in` tags — `product:`/`machine:`/`toolchain:`/
   `repo:`/`repo:@branch`/`global` — and shows where ANY tag is active; `remember --scope`, the prejudge
   picks otherwise; other branches are soft (discounted, their defeats shown as `⚑` contests) in reads,
@@ -45,7 +45,8 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   positions in the list kept per session), fed by the plugin in `plugins/endoxa` via `mem plan hook`; investigative plan items → `lead`/`hypothesis`
   beliefs, closing one asks once for its outcome, `resolve` supersedes the lead with a dead end/finding/drop;
   steps stay in `.plan-state.json`); repo id = main checkout name via the git
-  common dir; `adopt` maps old per-worktree ids through `scope-aliases.json` in the store; `src/promote.rs`
+  common dir; `adopt` maps old per-worktree ids through `scope-aliases.json` in the store; `rename <old> <new>` makes two repo ids one, as a `renamed-to`
+  edge-belief between the scope names (`Graph::renames`, resolved in `home_scope`); `src/promote.rs`
   also holds the worker's auto-promotion pass: reads in a repo kick `mem __worker --promote` every
   `worker.promote_interval_mins`, merged branches promote, closed/gone ones are mentioned once;
   merge evidence lives in `memory_onboard::MergeIndex`; `MEM_NO_GH=1` = local git only), `consolidate` (LLM judge draws edges; detached by
@@ -180,6 +181,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - resolve (`mem plan resolve`): `outcome` (dead_end|confirmed|dropped), `id` (the lead), `settled`
     (it already was), `found`/`empty` on the error exits.
   - ask, forget.
+  - scope (`mem scope rename|unrename`): `action`, `changed`, `memories` (how many moved), `replaced`.
   - mcp: any of the above from `/mcp` has `via: mcp`. A call refused before its tool ran is `mcp`
     (`tool`, `refused`: repo|no_place). `signin` has `ok` and `why` (expired|declined|google|not_allowed).
   - sleep (a hosted server stopping itself when idle): `up` (seconds it ran), `served` (requests that kept it up).
