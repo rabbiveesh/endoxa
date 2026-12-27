@@ -26,7 +26,7 @@
 //! canon belief stays current and is shown as contested on `feat/x`, with the branch's belief
 //! beside it. `recall.branches = "strict"` (env `MEM_RECALL_BRANCHES=strict`) restores the wall.
 
-use crate::{belief_scope, content_id, Belief, EdgeKind, Graph};
+use crate::{belief_scope, content_id, home_scope, Belief, Confidence, Consolidator, EdgeKind, Graph, LinkProposal};
 use memory_onboard::BranchStatus;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -167,6 +167,110 @@ pub fn cmd_join(product: &str, repo: Option<String>, join: bool) {
         println!("Beliefs filed with --scope product now show in every repo of it; the prejudge can pick it too.");
     } else {
         println!("{repo} left product:{p}. Its product beliefs stay on disk and still show in the other repos.");
+    }
+}
+
+// --- repos that changed their name -----------------------------------------------------------
+
+/// `name`, `owner/name` or `repo:name` → `repo:name`.
+fn repo_scope(given: &str) -> String {
+    let given = given.trim().trim_end_matches('/');
+    let name = given.strip_prefix("repo:").unwrap_or(given).trim_end_matches(".git");
+    let name = name.rsplit('/').next().unwrap_or(name);
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
+        eprintln!("`{given}` isn't a repository name");
+        std::process::exit(2);
+    }
+    format!("repo:{name}")
+}
+
+fn load_or_exit(dir: &Path) -> Graph {
+    memory_store::load(dir).unwrap_or_else(|e| {
+        eprintln!("could not read the store: {e}");
+        std::process::exit(1);
+    })
+}
+
+/// Memories (not edges) filed under `scope` or a branch of it, as written.
+fn filed_under(g: &Graph, scope: &str) -> usize {
+    g.content().filter(|b| b.scope == scope || b.scope.strip_prefix(scope).is_some_and(|r| r.starts_with('@'))).count()
+}
+
+fn relation(kind: EdgeKind, subject: &str, object: &str, why: String) -> LinkProposal {
+    LinkProposal { kind, subject: subject.into(), object: object.into(), confidence: Confidence::Strong, rationale: why, linker: "mem-scope@1".into() }
+}
+
+/// Retract the renames of `old` in force. Returns how many there were.
+fn retract_renames(dir: &Path, g: &Graph, old: &str, ev: &mut crate::analytics::Event) -> usize {
+    let gone: Vec<LinkProposal> = g
+        .renames()
+        .into_iter()
+        .filter(|(_, from, _)| from == old)
+        .map(|(id, _, _)| relation(EdgeKind::Retracts, &id, &id, "mem scope unrename".into()))
+        .collect();
+    if Consolidator::commit(dir, &gone, "global") != gone.len() {
+        eprintln!("could not take the old rename back");
+        ev.finish();
+        std::process::exit(1);
+    }
+    gone.len()
+}
+
+/// `mem scope rename <old> <new>`.
+pub fn cmd_rename(old: &str, new: &str) {
+    let (from, to) = (repo_scope(old), repo_scope(new));
+    let mut ev = crate::analytics::Event::start("scope");
+    ev.set("action", "rename");
+    ev.set("changed", false);
+    let dir = crate::store_dir();
+    let g = load_or_exit(&dir);
+    let now: memory_store::Renames = g.renames().into_iter().map(|(_, f, t)| (f, t)).collect();
+    if crate::renamed(&to, &now) == from || from == to {
+        eprintln!("{to} already leads to {from}: a repo can't be renamed to itself");
+        ev.finish();
+        std::process::exit(2);
+    }
+    if now.get(&from) == Some(&to) {
+        println!("{from} already leads to {to}.");
+        return;
+    }
+    let moved = retract_renames(&dir, &g, &from, &mut ev);
+    let rename = relation(EdgeKind::parse(memory_core::RENAMED_TO), &from, &to, format!("mem scope rename: {from} is now {to}"));
+    if Consolidator::commit_again(&dir, &rename, "global") != Ok(true) {
+        eprintln!("could not record the rename");
+        ev.finish();
+        std::process::exit(1);
+    }
+    let n = filed_under(&g, &from);
+    ev.set("changed", true);
+    ev.set("replaced", moved);
+    ev.set("memories", n);
+    println!("{from} → {to}: {n} memor{} now show there. Undo: mem scope unrename {}", if n == 1 { "y" } else { "ies" }, &from[5..]);
+    if n == 0 {
+        println!("note: nothing is filed under {from}");
+    }
+}
+
+/// `mem scope unrename <old>`.
+pub fn cmd_unrename(old: &str) {
+    let from = repo_scope(old);
+    let mut ev = crate::analytics::Event::start("scope");
+    ev.set("action", "unrename");
+    let dir = crate::store_dir();
+    let n = retract_renames(&dir, &load_or_exit(&dir), &from, &mut ev);
+    ev.set("changed", n > 0);
+    println!("{}", if n > 0 { format!("{from} stands on its own again.") } else { format!("{from} has no rename.") });
+}
+
+/// `mem scope renames`.
+pub fn cmd_renames() {
+    let g = load_or_exit(&crate::store_dir());
+    let all = g.renames();
+    if all.is_empty() {
+        println!("No renames.");
+    }
+    for (_, from, to) in all {
+        println!("{from} → {to}  ({} memories)", filed_under(&g, &from));
     }
 }
 
@@ -361,36 +465,46 @@ pub fn branches_soft() -> bool {
     std::env::var("MEM_RECALL_BRANCHES").map(|v| v.trim() != "strict").unwrap_or_else(|_| crate::load_settings().recall.branches != "strict")
 }
 
+/// The active tags, with a renamed repo under its current name: a checkout may still have the old one.
+fn current_names(scopes: &[String]) -> Vec<String> {
+    scopes.iter().map(|s| home_scope(s).into_owned()).collect()
+}
+
 /// `view`'s visibility rule as a filter for an indexed store: which of the scopes written in its
 /// beliefs (`stored`) are active from `scopes`, and which are other branches seen softly.
 pub fn stored_scope(stored: Vec<String>, scopes: &[String]) -> memory_store::Scope {
-    let repo = scopes.iter().filter_map(|s| s.strip_prefix("repo:")).find(|s| !s.contains('@'));
-    let current = scopes.iter().filter_map(|s| s.strip_prefix("repo:")).find_map(|s| s.split_once('@')).map(|(_, b)| b);
+    let named = current_names(scopes);
+    let repo = named.iter().filter_map(|s| s.strip_prefix("repo:")).find(|s| !s.contains('@'));
+    let current = named.iter().filter_map(|s| s.strip_prefix("repo:")).find_map(|s| s.split_once('@')).map(|(_, b)| b);
     let soft_reach = branches_soft();
     let (mut home, mut soft) = (Vec::new(), Vec::new());
     for raw in stored {
         let at = crate::home_scope(&raw).into_owned();
-        if scopes.contains(&at) {
+        if named.contains(&at) {
             home.push(raw);
         } else if soft_reach && repo.is_some_and(|r| other_branch(&at, r, current).is_some()) {
             soft.push(raw);
         }
     }
-    memory_store::Scope { home, soft, tags: scopes.to_vec(), canon: repo.map(|r| format!("repo:{r}")) }
+    // `also_in` is matched as written, so a renamed repo is asked for by its old names too.
+    let old = memory_store::renames().keys().filter(|o| named.contains(&home_scope(o).into_owned())).cloned().collect::<Vec<_>>();
+    let tags = named.iter().cloned().chain(old).collect();
+    memory_store::Scope { home, soft, tags, canon: repo.map(|r| format!("repo:{r}")) }
 }
 
 /// The beliefs visible from `scopes` (an active tag list), with other branches folded in softly.
 pub fn view(g: &Graph, scopes: &[String], reach: Reach) -> View {
-    let active: HashSet<&str> = scopes.iter().map(String::as_str).collect();
-    let repo = scopes.iter().filter_map(|s| s.strip_prefix("repo:")).find(|s| !s.contains('@'));
-    let current = scopes.iter().filter_map(|s| s.strip_prefix("repo:")).find_map(|s| s.split_once('@')).map(|(_, b)| b);
+    let named = current_names(scopes);
+    let active: HashSet<&str> = named.iter().map(String::as_str).collect();
+    let repo = named.iter().filter_map(|s| s.strip_prefix("repo:")).find(|s| !s.contains('@'));
+    let current = named.iter().filter_map(|s| s.strip_prefix("repo:")).find_map(|s| s.split_once('@')).map(|(_, b)| b);
     let soft = reach == Reach::Soft && repo.is_some() && branches_soft();
 
     let mut kept: Vec<Belief> = Vec::new();
     let mut off_branch: HashMap<String, String> = HashMap::new();
     for b in g.iter() {
         let home = belief_scope(b);
-        if active.contains(home.as_ref()) || b.also_in.iter().any(|t| active.contains(t.as_str())) {
+        if active.contains(home.as_ref()) || b.also_in.iter().any(|t| active.contains(home_scope(t).as_ref())) {
             kept.push(b.clone());
             continue;
         }

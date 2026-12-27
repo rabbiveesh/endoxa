@@ -135,6 +135,9 @@ impl EdgeKind {
     }
 }
 
+/// The edge kind that says a repo id is now called something else (`Graph::renames`).
+pub const RENAMED_TO: &str = "renamed-to";
+
 #[derive(Debug, Clone)]
 pub struct Edge {
     pub kind: EdgeKind,
@@ -778,6 +781,38 @@ impl Graph {
     /// Edge-beliefs, each with its reified relation.
     pub fn relations(&self) -> impl Iterator<Item = (&Belief, &Relation)> {
         self.beliefs.iter().filter_map(|b| b.relation.as_ref().map(|r| (b, r)))
+    }
+
+    /// The repo renames in force: (edge-belief id, old scope, new scope), both `repo:<id>`. A rename is
+    /// an edge-belief of kind [`RENAMED_TO`] between two scope names instead of two beliefs, and a
+    /// retraction takes it back, as for any edge. Works on a graph that holds only the renames and
+    /// what can defeat them, which is all this resolves.
+    pub fn renames(&self) -> Vec<(Id, String, String)> {
+        let mut near: HashSet<&str> =
+            self.relations().filter(|(_, r)| r.kind.as_str() == RENAMED_TO).map(|(b, _)| b.id.as_str()).collect();
+        if near.is_empty() {
+            return Vec::new();
+        }
+        loop {
+            let more: Vec<&str> = self
+                .relations()
+                .filter(|(b, r)| r.kind.is_defeating() && near.contains(r.object.as_str()) && !near.contains(b.id.as_str()))
+                .map(|(b, _)| b.id.as_str())
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            near.extend(more);
+        }
+        let part = Graph::from_beliefs(self.iter().filter(|b| near.contains(b.id.as_str())).cloned().collect());
+        let defeated = part.defeated();
+        let mut out: Vec<(&str, Id, String, String)> = part
+            .relations()
+            .filter(|(b, r)| r.kind.as_str() == RENAMED_TO && !defeated.contains(&b.id))
+            .map(|(b, r)| (b.txn_time.as_str(), b.id.clone(), r.subject.clone(), r.object.clone()))
+            .collect();
+        out.sort(); // oldest first, so the newest of two wins in a map
+        out.into_iter().map(|(_, id, from, to)| (id, from, to)).collect()
     }
 
     /// The surfaced set: undefeated content beliefs. Takes `defeated` so a caller that also

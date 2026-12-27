@@ -3,8 +3,8 @@
 //!
 //! Uses the blocking client, which must not be called from inside an async runtime.
 
-use crate::{Neighborhood, Query, Result, Scope, Store};
-use memory_core::{content_id, keyword, Aspects, Belief, Graph, Id, Semantic};
+use crate::{note_renames, Neighborhood, Query, Result, Scope, Store};
+use memory_core::{content_id, keyword, Aspects, Belief, Graph, Id, Semantic, RENAMED_TO};
 use postgres::types::ToSql;
 use postgres::{Client, Config, GenericClient, NoTls, Transaction};
 use std::collections::{HashMap, HashSet};
@@ -220,6 +220,16 @@ impl Pg {
         })
     }
 
+    /// The reads that don't load everything fetch the repo renames on the side.
+    fn read_renames(&self) -> Result<()> {
+        let g = self.with(|c| {
+            let ids: Vec<Id> = c.query("SELECT carrier FROM edges WHERE kind = $1", &[&RENAMED_TO])?.iter().map(|r| r.get(0)).collect();
+            if ids.is_empty() { Ok(graph(std::iter::empty())) } else { closure(c, &ids) }
+        })?;
+        note_renames(&g);
+        Ok(())
+    }
+
     pub fn put_vectors(&self, model: &str, items: &[(&str, &[f32])]) -> Result<()> {
         if items.is_empty() {
             return Ok(());
@@ -361,7 +371,9 @@ impl Store for Pg {
     }
 
     fn load(&self) -> Result<Graph> {
-        self.with(|c| Ok(graph(c.query("SELECT md FROM log ORDER BY seq", &[])?.iter().map(|r| r.get(0)))))
+        let g = self.with(|c| Ok(graph(c.query("SELECT md FROM log ORDER BY seq", &[])?.iter().map(|r| r.get(0)))))?;
+        note_renames(&g);
+        Ok(g)
     }
 
     fn put(&self, id: &str, md: &str) -> Result<bool> {
@@ -382,6 +394,7 @@ impl Store for Pg {
     }
 
     fn around(&self, refs: &[&str]) -> Result<Graph> {
+        self.read_renames()?;
         self.with(|c| {
             let seeds: Vec<Id> = c.query("SELECT id FROM beliefs WHERE id = ANY($1) OR slug = ANY($1)", &[&refs])?.iter().map(|r| r.get(0)).collect();
             closure(c, &seeds)
@@ -393,6 +406,7 @@ impl Store for Pg {
     }
 
     fn scopes(&self) -> Result<Vec<String>> {
+        self.read_renames()?;
         self.with(|c| Ok(c.query("SELECT DISTINCT scope FROM beliefs", &[])?.iter().map(|r| r.get(0)).collect()))
     }
 

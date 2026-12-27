@@ -38,6 +38,13 @@ impl Consolidator {
         }
         written
     }
+
+    /// Commit one proposal as a record of its own even if the same relation was recorded before, for a
+    /// relation that can be taken back and made again.
+    pub fn commit_again(dir: &Path, p: &LinkProposal, scope: &str) -> Result<bool, String> {
+        let id = content_id(&format!("{}|{}|{}|{}", p.kind.as_str(), p.subject, p.object, iso_now()));
+        memory_store::open(dir).put(&id, &relation_belief_md(&id, p, scope))
+    }
 }
 
 fn relation_belief_md(edge_id: &str, p: &LinkProposal, scope: &str) -> String {

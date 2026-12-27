@@ -180,3 +180,30 @@ fn a_working_session_reads_the_same_on_both() {
     let n = std::fs::read_dir(&out).unwrap().filter(|f| f.as_ref().unwrap().path().extension().is_some_and(|e| e == "md")).count();
     assert_eq!(n, std::fs::read_dir(p.files.store()).unwrap().filter(|f| f.as_ref().unwrap().path().extension().is_some_and(|e| e == "md")).count());
 }
+
+/// Renames are read on the side there, and travel with an import.
+#[test]
+fn a_repo_rename_works_the_same_on_both() {
+    let Some(p) = Pair::new("rename") else { return };
+    let (old, new) = (p.repo("folder"), p.repo("app"));
+    p.both(&old, &["remember", "app ships with make ship", "--scope", "repo"]);
+    p.both(&old, &["scope", "rename", "folder", "app"]);
+    let mine = |s: &str| s.split("elsewhere").next().unwrap().contains("make ship");
+    let found = |cwd: &[PathBuf; 2]| p.both(cwd, &["recall", "how does app ship"]).map(|s| mine(&s));
+    assert_eq!((found(&new), found(&old)), ([true; 2], [true; 2]));
+    let [f, d] = p.both(&new, &["expand", "app-ships-with-make-ship"]);
+    assert!(f.contains("make ship") && d.contains("make ship"), "{f}\n{d}");
+    p.both(&old, &["scope", "unrename", "folder"]);
+    assert_eq!(found(&new), [false; 2]);
+    p.both(&old, &["scope", "rename", "folder", "app"]);
+
+    let schema = format!("{}_in", p.schema);
+    let mut fresh = Sandbox::new("rename-import");
+    fresh.env = p.pg.env.iter().filter(|(k, _)| k != "MEM_DATABASE_SCHEMA").cloned().collect();
+    fresh.env.push(("MEM_DATABASE_SCHEMA".into(), schema.clone()));
+    let here = fresh.repo("app");
+    fresh.mem(&here, &["db", "import", p.files.store().to_str().unwrap()]);
+    let got = fresh.mem(&here, &["recall", "how does app ship"]);
+    let _ = postgres::Client::connect(&p.url, postgres::NoTls).unwrap().batch_execute(&format!("DROP SCHEMA {schema} CASCADE"));
+    assert!(mine(&got), "{got}");
+}

@@ -582,3 +582,23 @@ fn an_idle_server_finishes_its_judging_and_exits() {
     let again = h.token(&format!("grant_type=refresh_token&refresh_token={refresh}"));
     assert_eq!(again.status, 200, "{}", again.text);
 }
+
+/// A rename made while the server runs reaches its next call, and the memories join the right repo.
+#[test]
+fn a_renamed_repo_answers_under_its_new_name() {
+    let sb = Sandbox::new("mcp-rename");
+    let srv = start(&sb, free_port(), &[("MEM_SERVE_TOKEN", "sekrit")]);
+    let ask = |tool_repo: &str| tool(srv.1, "sekrit", "recall", json!({ "query": "widget cache", "repo": tool_repo })).0;
+    let (out, err) = tool(srv.1, "sekrit", "remember", json!({ "claim": "The widget cache expires after an hour.", "repo": "widgets-folder" }));
+    assert!(!err, "{out}");
+    let slug = out.split(['[', ']']).nth(1).unwrap().to_string();
+    let mine = |s: &str| s.split("elsewhere").next().unwrap().contains(&slug);
+    assert!(!mine(&ask("dana/widgets")));
+    sb.mem(&sb.root, &["scope", "rename", "widgets-folder", "dana/widgets"]);
+    assert!(mine(&ask("dana/widgets")), "{}", ask("dana/widgets"));
+    let (out, _) = tool(srv.1, "sekrit", "expand", json!({ "ref": slug, "repo": "dana/widgets" }));
+    assert!(out.contains("expires after an hour"), "{out}");
+    sb.mem(&sb.root, &["scope", "unrename", "widgets-folder"]);
+    assert!(!mine(&ask("dana/widgets")));
+    assert!(events(&sb).iter().any(|e| e["cmd"] == "scope" && e["action"] == "rename" && e["memories"] == 1));
+}

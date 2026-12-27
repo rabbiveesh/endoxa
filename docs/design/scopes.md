@@ -49,6 +49,15 @@ guarded the same way: `--scope repo:<other>` is refused, and so is `--scope prod
 repo isn't in `p` (it wouldn't even show here). A product is an explicit, shared declaration
 (`scope-map.json` in the store, beside `scope-aliases.json`), never inferred.
 
+**A repo can change its name.** Memories saved from a checkout folder named `perl-tree-sitter-lsp` sit
+under that name, while a cloud session asks for `perl-lsp`. `mem scope rename <old> <new>` says the two
+are one repo: everything under the old name, branches included, shows under the new one, and a checkout
+that still has the old name sees the new one's. The rename is an edge-belief in the store, kind
+`renamed-to` between two scope names (`Graph::renames`). So no memory is edited, `mem scope unrename
+<old>` retracts it, and `mem db import` carries it along. Every read of the store brings the renames
+with it; there is no file or table of their own. (`mem scope adopt` is older and keeps its map of
+worktree names in `scope-aliases.json`.)
+
 ## Writing
 
 `mem remember` files a belief by, in order of precedence:

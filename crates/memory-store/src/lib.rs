@@ -16,6 +16,7 @@
 use memory_core::{Graph, Id};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 #[cfg(feature = "postgres")]
 pub mod pg;
@@ -103,6 +104,27 @@ pub trait Store {
     }
 }
 
+/// Repo renames, old scope to new (`Graph::renames`).
+pub type Renames = HashMap<String, String>;
+
+fn seen_renames() -> &'static RwLock<Arc<Renames>> {
+    static SEEN: std::sync::OnceLock<RwLock<Arc<Renames>>> = std::sync::OnceLock::new();
+    SEEN.get_or_init(Default::default)
+}
+
+/// The renames as of this process's last read of the store. They are beliefs, so every read brings
+/// them along, and resolving a scope needs no read of its own. Same `Arc` until they change.
+pub fn renames() -> Arc<Renames> {
+    seen_renames().read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn note_renames(g: &Graph) {
+    let now: Renames = g.renames().into_iter().map(|(_, from, to)| (from, to)).collect();
+    if *renames() != now {
+        *seen_renames().write().unwrap_or_else(|e| e.into_inner()) = Arc::new(now);
+    }
+}
+
 /// Beliefs as markdown files in a directory.
 pub struct Files(pub PathBuf);
 
@@ -111,7 +133,9 @@ impl Store for Files {
         "files"
     }
     fn load(&self) -> Result<Graph> {
-        Graph::load_dir(&self.0).map_err(|e| e.to_string())
+        let g = Graph::load_dir(&self.0).map_err(|e| e.to_string())?;
+        note_renames(&g);
+        Ok(g)
     }
     fn put(&self, id: &str, md: &str) -> Result<bool> {
         use std::io::Write;
