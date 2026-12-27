@@ -281,7 +281,10 @@ pub struct Metric {
     pub review: u64,
     pub probes: u64,
     pub bridges: u64,
+    /// The model that judged (empty when the pass doesn't judge).
+    pub judge: String,
     pub chat_calls: u64,
+    pub chat_errors: u64,
     pub chat_ms: u64,
     pub embed_texts: u64,
     pub duration_ms: u64,
@@ -304,6 +307,12 @@ impl Meter {
     pub fn finish(self, m: &mut Metric) {
         let d = memory_embed::counters().delta(&self.c0);
         m.chat_calls = d.chat_calls;
+        m.chat_errors = d.chat_errors;
+        m.judge = match m.job.as_str() {
+            "sweep" => std::env::var("SWEEP_MODEL").unwrap_or_else(|_| memory_embed::background_judge()),
+            "consolidate" | "dream" => memory_embed::background_judge(),
+            _ => String::new(),
+        };
         m.chat_ms = d.chat_ms;
         m.embed_texts = d.embed_texts;
         m.duration_ms = self.t0.elapsed().as_millis() as u64;
@@ -313,10 +322,10 @@ impl Meter {
 
 fn metric_json(m: &Metric) -> String {
     format!(
-        "{{\"at\":\"{}\",\"job\":\"{}\",\"trigger\":\"{}\",\"scopes\":\"{}\",\"pending\":{},\"targets\":{},\"new_edges\":{},\"review\":{},\"probes\":{},\"bridges\":{},\"chat_calls\":{},\"chat_ms\":{},\"embed_texts\":{},\"duration_ms\":{},\"ok\":{},\"error\":\"{}\"}}\n",
+        "{{\"at\":\"{}\",\"job\":\"{}\",\"trigger\":\"{}\",\"scopes\":\"{}\",\"pending\":{},\"targets\":{},\"new_edges\":{},\"review\":{},\"probes\":{},\"bridges\":{},\"judge\":\"{}\",\"chat_calls\":{},\"chat_errors\":{},\"chat_ms\":{},\"embed_texts\":{},\"duration_ms\":{},\"ok\":{},\"error\":\"{}\"}}\n",
         sanitize(&m.at), sanitize(&m.job), sanitize(&m.trigger), sanitize(&m.scopes),
         m.pending, m.targets, m.new_edges, m.review, m.probes, m.bridges,
-        m.chat_calls, m.chat_ms, m.embed_texts, m.duration_ms, m.ok, sanitize(&m.error)
+        sanitize(&m.judge), m.chat_calls, m.chat_errors, m.chat_ms, m.embed_texts, m.duration_ms, m.ok, sanitize(&m.error)
     )
 }
 
@@ -332,7 +341,9 @@ fn parse_metric(line: &str) -> Option<Metric> {
         review: jget_u64(line, "\"review\":").unwrap_or(0),
         probes: jget_u64(line, "\"probes\":").unwrap_or(0),
         bridges: jget_u64(line, "\"bridges\":").unwrap_or(0),
+        judge: crate::jget(line, "\"judge\":\"").unwrap_or_default(),
         chat_calls: jget_u64(line, "\"chat_calls\":").unwrap_or(0),
+        chat_errors: jget_u64(line, "\"chat_errors\":").unwrap_or(0),
         chat_ms: jget_u64(line, "\"chat_ms\":").unwrap_or(0),
         embed_texts: jget_u64(line, "\"embed_texts\":").unwrap_or(0),
         duration_ms: jget_u64(line, "\"duration_ms\":").unwrap_or(0),
@@ -1217,6 +1228,8 @@ mod tests {
             review: 2,
             probes: 0,
             bridges: 0,
+            judge: "claude:haiku".into(),
+            chat_errors: 2,
             chat_calls: 17,
             chat_ms: 42_000,
             embed_texts: 5,

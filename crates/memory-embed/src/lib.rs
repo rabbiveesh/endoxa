@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // wall-clock and a curl.
 
 static CHAT_CALLS: AtomicU64 = AtomicU64::new(0);
+static CHAT_ERRORS: AtomicU64 = AtomicU64::new(0);
 static CHAT_MS: AtomicU64 = AtomicU64::new(0);
 static EMBED_CALLS: AtomicU64 = AtomicU64::new(0);
 static EMBED_TEXTS: AtomicU64 = AtomicU64::new(0);
@@ -34,6 +35,8 @@ static EMBED_MS: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct LlmCounters {
     pub chat_calls: u64,
+    /// Of `chat_calls`, how many came back with no usable answer.
+    pub chat_errors: u64,
     pub chat_ms: u64,
     pub embed_calls: u64,
     pub embed_texts: u64,
@@ -44,6 +47,7 @@ impl LlmCounters {
     pub fn delta(&self, earlier: &LlmCounters) -> LlmCounters {
         LlmCounters {
             chat_calls: self.chat_calls.saturating_sub(earlier.chat_calls),
+            chat_errors: self.chat_errors.saturating_sub(earlier.chat_errors),
             chat_ms: self.chat_ms.saturating_sub(earlier.chat_ms),
             embed_calls: self.embed_calls.saturating_sub(earlier.embed_calls),
             embed_texts: self.embed_texts.saturating_sub(earlier.embed_texts),
@@ -55,6 +59,7 @@ impl LlmCounters {
 pub fn counters() -> LlmCounters {
     LlmCounters {
         chat_calls: CHAT_CALLS.load(Ordering::Relaxed),
+        chat_errors: CHAT_ERRORS.load(Ordering::Relaxed),
         chat_ms: CHAT_MS.load(Ordering::Relaxed),
         embed_calls: EMBED_CALLS.load(Ordering::Relaxed),
         embed_texts: EMBED_TEXTS.load(Ordering::Relaxed),
@@ -154,6 +159,16 @@ impl Ollama {
     }
 }
 
+/// The judge for background passes (consolidate, dream, sweep) when `JUDGE_MODEL` is unset. On 458
+/// real pairs it disagreed with Sonnet 5.6 on 25, none of them seriously, and it beat the local
+/// judges (docs/design/judges.md). Saves keep a Sonnet judge: there Haiku rejects good memories.
+pub const BACKGROUND_JUDGE: &str = "claude:haiku";
+
+/// `JUDGE_MODEL`, else [`BACKGROUND_JUDGE`].
+pub fn background_judge() -> String {
+    std::env::var("JUDGE_MODEL").ok().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| BACKGROUND_JUDGE.into())
+}
+
 // --- pluggable chat providers ------------------------------------------------------------
 
 /// Where a chat/judgment call goes — THE provider seam. Parsed from the one string every
@@ -211,6 +226,9 @@ pub fn chat_json(url: &str, model: &str, system: &str, user: &str) -> Result<Val
         ChatBackend::Ollama { model } => ollama_chat_json(url, &model, system, user),
     };
     CHAT_CALLS.fetch_add(1, Ordering::Relaxed);
+    if r.is_err() {
+        CHAT_ERRORS.fetch_add(1, Ordering::Relaxed);
+    }
     CHAT_MS.fetch_add(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
     r
 }
@@ -222,6 +240,9 @@ pub const CHILD_ENV: &str = "MEM_CHILD";
 /// Chat via the **Claude Code CLI** — the frontier-agent-as-model-provider path (the N4
 /// "maximum judge" made ambient). Design choices, each load-bearing:
 ///   - `--tools ""` + `--max-turns 1`: a pure model call — the judge must not browse the repo;
+///   - `--safe-mode`: no MCP servers, CLAUDE.md, plugins or hooks. `--tools ""` drops only the
+///     built-in tools, so without this every connector on the account sends its tool definitions
+///     with each judgment (measured: 790k input tokens a call on one account, 2k with it);
 ///   - `--system-prompt` REPLACES the CLI's default agent prompt (and with it the project
 ///     context), and the child runs from a neutral temp cwd so the surrounding repo's
 ///     CLAUDE.md can't leak into a judgment;
@@ -237,7 +258,7 @@ pub const CHILD_ENV: &str = "MEM_CHILD";
 pub fn claude_chat_json(model: Option<&str>, system: &str, user: &str) -> Result<Value, String> {
     let bin = std::env::var("CLAUDE_BIN").unwrap_or_else(|_| "claude".into());
     let mut cmd = Command::new(&bin);
-    cmd.args(["-p", "--output-format", "json", "--max-turns", "1", "--tools", ""]);
+    cmd.args(["-p", "--output-format", "json", "--max-turns", "1", "--tools", "", "--safe-mode"]);
     cmd.args(["--system-prompt", system]);
     if let Some(m) = model {
         cmd.args(["--model", m]);
@@ -641,6 +662,7 @@ mod counter_tests {
         let _ = oll.embed(&["a".into(), "b".into()]);
         let d = counters().delta(&before);
         assert_eq!(d.chat_calls, 1, "failed chat still counts as an attempt");
+        assert_eq!(d.chat_errors, 1);
         assert_eq!(d.embed_calls, 1);
         assert_eq!(d.embed_texts, 2, "texts counted per input, not per call");
     }

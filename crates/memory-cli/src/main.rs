@@ -1599,7 +1599,7 @@ fn cmd_consolidate(limit: usize, fg: bool) {
     worker::finish_foreground_pass(&dir, claimed, did_work);
 
     match result {
-        Err(e) => eprintln!("{e}; can't run candidate generation"),
+        Err(e) => eprintln!("consolidate failed: {e}"),
         // 0 targets with a real limit = empty scope; `--limit 0` falls through to the normal
         // report (0 consolidated + the review nudge), as before the pass extraction.
         Ok((0, _, _)) if limit > 0 => println!("Nothing to consolidate in scope ({}).", scopes.join(", ")),
@@ -1652,7 +1652,7 @@ fn consolidate_pass(dir: &PathBuf, scopes: &[String], limit: usize) -> Result<(u
         }
     }
 
-    let judge = std::env::var("JUDGE_MODEL").unwrap_or_else(|_| "qwen2.5:7b".into());
+    let judge = memory_embed::background_judge();
     // newest-first: consolidate the most recently remembered beliefs (they're the unlinked ones)
     let mut targets: Vec<&Belief> = content.iter().copied().collect();
     targets.sort_by(|a, b| b.txn_time.cmp(&a.txn_time));
@@ -1660,10 +1660,17 @@ fn consolidate_pass(dir: &PathBuf, scopes: &[String], limit: usize) -> Result<(u
     eprintln!("consolidating {} belief(s) with judge={judge} ...", targets.len());
     let orch = Orchestrator::deep();
     let mut total = 0;
+    let before = memory_embed::counters();
     for t in &targets {
         let ctx = LinkCtx { new: t, graph: &sg, vectors: &vectors, hints: &[] };
         let props = orch.run(&ctx, &[Cadence::Nrem, Cadence::Rem]);
         total += Consolidator::commit(dir, &props, &belief_scope(t));
+        // The linker skips a pair its judge can't answer. When nothing has answered, stop and fail
+        // the pass, so the worker keeps these writes pending instead of counting them as judged.
+        let d = memory_embed::counters().delta(&before);
+        if d.chat_calls > 0 && d.chat_errors == d.chat_calls {
+            return Err(format!("judge {judge} gave no answer ({} call(s) failed); is it installed and signed in? JUDGE_MODEL picks another", d.chat_calls));
+        }
     }
     // Reload to count depends_on candidates (the edges just drawn may have created some).
     let n_review = match Graph::load_dir(dir) {
@@ -1689,7 +1696,7 @@ fn consolidate_pass(dir: &PathBuf, scopes: &[String], limit: usize) -> Result<(u
 ///   - a per-run `--limit` caps LLM spend; the ledger makes repeat runs incremental.
 /// `--dry-run` judges and fills the ledger but commits nothing; the next real run commits the
 /// already-confirmed pairs without re-paying for judgment.
-/// Judge model: `SWEEP_MODEL` > `JUDGE_MODEL` > `claude:sonnet` (V8: qwen-class judges are why
+/// Judge model: `SWEEP_MODEL` > `JUDGE_MODEL` > `claude:haiku` (V8: qwen-class judges are why
 /// V7's from-scratch linker failed; sweeping wants the strongest judge available).
 fn cmd_sweep(limit: usize, threshold: f32, dry: bool) {
     if let Err(e) = sweep_pass(&store_dir(), &active_scopes(), limit, threshold, dry, true) {
@@ -1801,9 +1808,7 @@ pub fn sweep_pass(dir: &PathBuf, scopes: &[String], limit: usize, threshold: f32
         }
     }
 
-    let model = std::env::var("SWEEP_MODEL")
-        .or_else(|_| std::env::var("JUDGE_MODEL"))
-        .unwrap_or_else(|_| "claude:sonnet".into());
+    let model = std::env::var("SWEEP_MODEL").unwrap_or_else(|_| memory_embed::background_judge());
     // Independent refuter seam (V8 open item): proposer and refuter share one model's blind
     // spots by default; `REFUTE_MODEL` (any provider ref) breaks the correlation.
     let refute_model = std::env::var("REFUTE_MODEL").unwrap_or_else(|_| model.clone());

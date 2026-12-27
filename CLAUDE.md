@@ -99,7 +99,10 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   `ollama:<m>` or any bare ref (e.g. `qwen2.5:7b`) → ollama. Since every
   LLM call goes through `chat_json` and every caller reads its model from env, a provider switch
   is just e.g. `JUDGE_MODEL=claude:sonnet` / `ASK_MODEL=claude:opus` — no code changes. Embeddings
-  stay ollama-only (Claude Code has no embedding endpoint).
+  stay ollama-only (Claude Code has no embedding endpoint). `claude -p` runs in `--safe-mode`, or
+  every connector on the account rides along with each call. Defaults: saves are judged by
+  `claude:sonnet` (`PREJUDGE_MODEL`), background passes by `claude:haiku` (`background_judge()`,
+  `JUDGE_MODEL`); why is in `docs/design/judges.md`.
 - **`crates/memory-consolidate`** — Linker impls (proximity heuristic + LLM judge), Reducer
   (duplicate fold), NoveltyDreamer, the `Consolidator` (SOLE edge writer — linkers only *propose*).
 - **`crates/memory-onboard`** — deterministic git-history harvest → lead files → judge-drafted claims.
