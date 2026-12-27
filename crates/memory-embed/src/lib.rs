@@ -1,5 +1,5 @@
 //! Ollama-backed embeddings + a tiny on-disk vector cache + **pluggable chat providers**.
-//! Shells out (curl for ollama, the `claude` CLI for Claude Code) — no HTTP crate.
+//! Shells out (curl for ollama and the Claude API, the `claude` CLI for Claude Code) — no HTTP crate.
 //! nomic-embed-text is asymmetric: callers prefix docs with `search_document: ` and
 //! queries with `search_query: `.
 //!
@@ -165,10 +165,14 @@ pub enum ChatBackend {
     /// The Claude Code CLI (`claude -p`), tools disabled, custom system prompt, JSON envelope.
     /// `None` model = the CLI's configured default.
     ClaudeCode { model: Option<String> },
+    /// The Claude API itself (`POST /v1/messages`, curl), billed to `ANTHROPIC_API_KEY`. For a
+    /// hosted store: no CLI to install or sign in, and API credits apply.
+    Anthropic { model: String },
 }
 
 /// Parse a model ref: `<provider>:<model>` with known provider prefixes, else ollama.
 ///   - `claude` / `claude:<m>` / `claude-code[:<m>]` → Claude Code (`<m>` e.g. sonnet/opus/haiku)
+///   - `anthropic:<m>` → the Claude API; `sonnet`/`haiku`/`opus` name the current one of each
 ///   - `ollama:<m>` → ollama, explicitly
 ///   - anything else → ollama with the ref verbatim (bare ollama tags like `qwen2.5:7b`
 ///     contain `:`, so ONLY the known prefixes above are treated as providers)
@@ -177,6 +181,15 @@ pub fn parse_model_ref(model: &str) -> ChatBackend {
         Some(("claude" | "claude-code", m)) => {
             ChatBackend::ClaudeCode { model: (!m.is_empty()).then(|| m.to_string()) }
         }
+        Some(("anthropic", m)) => ChatBackend::Anthropic {
+            model: match m {
+                "" | "sonnet" => "claude-sonnet-5-6",
+                "haiku" => "claude-haiku-5-5",
+                "opus" => "claude-opus-5-6",
+                id => id,
+            }
+            .to_string(),
+        },
         Some(("ollama", m)) => ChatBackend::Ollama { model: m.to_string() },
         None if model == "claude" || model == "claude-code" => ChatBackend::ClaudeCode { model: None },
         _ => ChatBackend::Ollama { model: model.to_string() },
@@ -194,6 +207,7 @@ pub fn chat_json(url: &str, model: &str, system: &str, user: &str) -> Result<Val
     let t0 = std::time::Instant::now();
     let r = match parse_model_ref(model) {
         ChatBackend::ClaudeCode { model } => claude_chat_json(model.as_deref(), system, user),
+        ChatBackend::Anthropic { model } => anthropic_chat_json(&model, system, user),
         ChatBackend::Ollama { model } => ollama_chat_json(url, &model, system, user),
     };
     CHAT_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -250,6 +264,75 @@ pub fn claude_chat_json(model: Option<&str>, system: &str, user: &str) -> Result
         .and_then(Value::as_str)
         .ok_or("no `result` in claude envelope")?;
     extract_json(content)
+}
+
+/// A curl config string: quoted, with `\` and `"` escaped (curl's config syntax).
+fn curl_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t"))
+}
+
+/// One HTTP request through curl; `(status, body)`. Everything (URL, headers, body) goes to curl
+/// as a config on stdin, never on the command line, so keys and tokens don't show up in `ps`.
+/// Redirects are not followed. `Err` only when no HTTP answer came back.
+pub fn http_request(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>, secs: u32) -> Result<(u16, String), String> {
+    let mut cfg = format!("url = {}\nrequest = {}\nsilent\nshow-error\nmax-time = {secs}\n", curl_quote(url), curl_quote(method));
+    cfg.push_str(&format!("write-out = {}\n", curl_quote("\n%{http_code}")));
+    for (k, v) in headers {
+        cfg.push_str(&format!("header = {}\n", curl_quote(&format!("{k}: {v}"))));
+    }
+    if let Some(b) = body {
+        // data-raw: a body that starts with `@` is a body, not a file name
+        cfg.push_str(&format!("data-raw = {}\n", curl_quote(b)));
+    }
+    let mut child = Command::new("curl")
+        .args(["--config", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("curl spawn failed: {e}"))?;
+    child.stdin.take().ok_or("no curl stdin")?.write_all(cfg.as_bytes()).map_err(|e| e.to_string())?;
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (body, code) = text.rsplit_once('\n').unwrap_or(("", text.as_str()));
+    match code.trim().parse::<u16>().unwrap_or(0) {
+        0 => Err(String::from_utf8_lossy(&out.stderr).trim().chars().take(200).collect()),
+        status => Ok((status, body.to_string())),
+    }
+}
+
+/// Chat via the Claude API. `ANTHROPIC_API_KEY` is the key, `ANTHROPIC_BASE_URL` overrides the
+/// host, `ANTHROPIC_EFFORT` (low…max) sets the effort; unset leaves the model's default.
+fn anthropic_chat_json(model: &str, system: &str, user: &str) -> Result<Value, String> {
+    let key = std::env::var("ANTHROPIC_API_KEY").ok().filter(|k| !k.trim().is_empty()).ok_or("ANTHROPIC_API_KEY is not set")?;
+    let base = std::env::var("ANTHROPIC_BASE_URL").ok().filter(|b| !b.is_empty()).unwrap_or_else(|| "https://api.anthropic.com".into());
+    let mut body = json!({
+        "model": model,
+        "max_tokens": 16000, // thinking counts toward it
+        "system": system,
+        "messages": [{ "role": "user", "content": user }],
+    });
+    if let Some(e) = std::env::var("ANTHROPIC_EFFORT").ok().filter(|e| !e.trim().is_empty()) {
+        body["output_config"] = json!({ "effort": e.trim() });
+    }
+    let headers = [("Content-Type", "application/json"), ("x-api-key", key.trim()), ("anthropic-version", "2026-10-21")];
+    let (status, text) = http_request("POST", &format!("{}/v1/messages", base.trim_end_matches('/')), &headers, Some(&body.to_string()), 120)?;
+    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    if status != 200 {
+        return Err(format!("Claude API {status}: {}", v["error"]["message"].as_str().unwrap_or("no message").chars().take(300).collect::<String>()));
+    }
+    anthropic_reply(&v)
+}
+
+/// The JSON object in a Messages API response. Thinking blocks are skipped; a refusal or a reply
+/// cut off by `max_tokens` is an error, not a verdict.
+fn anthropic_reply(v: &Value) -> Result<Value, String> {
+    let stop = v["stop_reason"].as_str().unwrap_or("");
+    if stop != "end_turn" && stop != "stop_sequence" {
+        return Err(format!("Claude API stopped early: {stop}"));
+    }
+    let text: String = v["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
+    extract_json(&text)
 }
 
 /// Tolerant "the model was asked for JSON" parsing: direct → fenced (```json … ```) →
@@ -386,6 +469,19 @@ mod tests {
             parse_model_ref("claude:claude-haiku-4-5-20251001"),
             ChatBackend::ClaudeCode { model: Some("claude-haiku-4-5-20251001".into()) }
         );
+    }
+
+    #[test]
+    fn the_claude_api_is_its_own_provider() {
+        let m = |s: &str| ChatBackend::Anthropic { model: s.into() };
+        assert_eq!(parse_model_ref("anthropic:sonnet"), m("claude-sonnet-5-6"));
+        assert_eq!(parse_model_ref("anthropic:haiku"), m("claude-haiku-5-5"));
+        assert_eq!(parse_model_ref("anthropic:claude-opus-5-5"), m("claude-opus-5-5"));
+
+        let reply = json!({ "stop_reason": "end_turn", "content": [{ "type": "thinking", "thinking": "{\"no\":1}" }, { "type": "text", "text": "```json\n{\"ok\":true}\n```" }] });
+        assert_eq!(anthropic_reply(&reply).unwrap()["ok"], true);
+        assert!(anthropic_reply(&json!({ "stop_reason": "refusal", "content": [] })).is_err());
+        assert!(anthropic_reply(&json!({ "stop_reason": "max_tokens", "content": [{ "type": "text", "text": "{}" }] })).is_err());
     }
 
     fn tmpdir(tag: &str) -> std::path::PathBuf {

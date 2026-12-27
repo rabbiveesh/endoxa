@@ -78,6 +78,13 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   cores the CLI and the viewer both call (`ask_core` too). Reads take `?world=`/`?as_of=`. With `MEM_URL`
   (+ `MEM_TOKEN`) set, `mem` is a thin client of a hosted `mem serve` (`src/client.rs`: remember, recall,
   expand, ask, rate, world; place in `X-Mem-Context`). See `docs/design/viewer.md`.
+- **`/mcp`** (`src/serve/mcp.rs`, `src/serve/oauth.rs`, `docs/hosting.md`): the hosted store for Claude's
+  cloud sessions. Five tools (recall, expand, ask, remember, rate; no delete), each a synthesized
+  request to the viewer API's own handler with `X-Mem-Via: mcp`, so nothing about storage or ranking
+  lives there. The caller names `repo` (`owner/name`, checked against `MEM_ALLOWED_REPOS`) and
+  `branch`. `MEM_PUBLIC_URL` = hosted: Google sign-in for `MEM_ALLOWED_EMAILS`, our own OAuth server
+  (grants hashed in `.oauth.json`), and the worker consolidates each repo recently written to
+  (`worker::hosted_places`), since a server has no "here". `Dockerfile` + `fly.toml` package it.
 - **`crates/endoxa-ui`** — the viewer's Svelte 5 + Vite SPA in `ui/`, embedded by `build.rs`: it runs
   `npm run build` when `ui/node_modules` exists (`npm ci` once), else embeds a prebuilt `ui/dist` or
   a "UI not built" placeholder. Never fetches. `ENDOXA_UI_SKIP_BUILD=1` skips npm; `MEM_UI_DIR=<dist>`
@@ -94,7 +101,8 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   `nomic-embed-text` (asymmetric: docs prefixed `search_document: `, queries `search_query: `).
   **Chat providers dispatch on the model ref** (`parse_model_ref`): `claude:sonnet` /
   `claude-code[:m]` → the Claude Code CLI (`claude -p`, tools off, neutral cwd, `CLAUDE_BIN`/
-  `CLAUDE_CHAT_ARGS` env); `ollama:<m>` or any bare ref (e.g. `qwen2.5:7b`) → ollama. Since every
+  `CLAUDE_CHAT_ARGS` env); `anthropic:sonnet|haiku|opus|<id>` → the Claude API (`ANTHROPIC_API_KEY`, for servers);
+  `ollama:<m>` or any bare ref (e.g. `qwen2.5:7b`) → ollama. Since every
   LLM call goes through `chat_json` and every caller reads its model from env, a provider switch
   is just e.g. `JUDGE_MODEL=claude:sonnet` / `ASK_MODEL=claude:opus` — no code changes. Embeddings
   stay ollama-only (Claude Code has no embedding endpoint).
@@ -166,6 +174,8 @@ better instead of guessing, so **anything a change does that could matter must b
   - resolve (`mem plan resolve`): `outcome` (dead_end|confirmed|dropped), `id` (the lead), `settled`
     (it already was), `found`/`empty` on the error exits.
   - ask, forget.
+  - mcp: any of the above from `/mcp` has `via: mcp`. A call refused before its tool ran is `mcp`
+    (`tool`, `refused`: repo|no_place). `signin` has `ok` and `why` (expired|declined|google|not_allowed).
 - **Sessions and arms.** The session id comes from `MEM_SESSION`, else `CLAUDE_SESSION_ID`, else
   `CLAUDE_CODE_SESSION_ID`. Set `[analytics] experiment = "<name>"` and each session gets the arm
   "on" or "off" from a hash of its id. `MEM_ARM` forces the arm. A feature under A/B test reads
@@ -185,6 +195,7 @@ better instead of guessing, so **anything a change does that could matter must b
     lifted hits vs the rest
   - plan: leads filed, closings that asked for an outcome, resolutions by outcome
   - remember: count, prejudge rejected/unavailable %
+  - mcp: calls by tool, refused calls, sign-ins
   - ask and forget counts
 
 Rules when you change `mem`:

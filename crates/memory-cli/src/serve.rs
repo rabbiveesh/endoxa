@@ -9,6 +9,9 @@
 //! `Connection: close`. It binds to 127.0.0.1 by default; binding anywhere else needs
 //! `MEM_SERVE_TOKEN`, sent as `Authorization: Bearer <token>` (or once as `/?token=`, which sets
 //! a cookie for the browser).
+//!
+//! Set `MEM_PUBLIC_URL` and it is a hosted store: `/mcp` (`serve/mcp.rs`) takes Claude's cloud
+//! sessions, which sign in with Google (`serve/oauth.rs`). See docs/hosting.md.
 
 use crate::{analytics, context, AskMiss, Author, RecallMiss, RecallOut, RememberErr, RememberReq};
 use memory_core::{Aspects, Belief, EdgeKind, Graph};
@@ -19,6 +22,9 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod mcp;
+mod oauth;
+
 const RECENT_RECALLS: usize = 50;
 
 struct Server {
@@ -27,6 +33,13 @@ struct Server {
     token: Option<String>,
     ui_dir: Option<PathBuf>,
     author: String,
+    /// Sign-in for `/mcp`, when hosted.
+    oauth: Option<oauth::OAuth>,
+}
+
+/// The https origin a hosted store is reached at (`MEM_PUBLIC_URL`); None on a laptop.
+pub fn public_url() -> Option<String> {
+    std::env::var("MEM_PUBLIC_URL").ok().map(|u| u.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty())
 }
 
 pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<String>, store: Option<PathBuf>) {
@@ -44,6 +57,21 @@ pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<Stri
         eprintln!("refusing to serve on {host} without MEM_SERVE_TOKEN: anyone who can reach it could read and write your memory.");
         eprintln!("Set MEM_SERVE_TOKEN=<a long random string>, or serve on 127.0.0.1 (the default).");
         std::process::exit(2);
+    }
+    let oauth = oauth::OAuth::from_env().unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    if oauth.is_some() {
+        // A public URL can sit in front of a loopback bind (a tunnel, a proxy), so ask here too.
+        if token.is_none() {
+            eprintln!("MEM_PUBLIC_URL is set, so the viewer and API need MEM_SERVE_TOKEN=<a long random string>: sign-in only covers /mcp.");
+            std::process::exit(2);
+        }
+        if std::env::var("MEM_ALLOWED_REPOS").is_err() {
+            eprintln!("MEM_PUBLIC_URL is set, so say which repositories this store takes: MEM_ALLOWED_REPOS=owner/*,owner/name (or * for any).");
+            std::process::exit(2);
+        }
     }
     if let Some(w) = &world {
         match crate::worlds::load(&crate::store_dir()) {
@@ -86,7 +114,7 @@ pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<Stri
         std::process::exit(1);
     };
     let ui_dir = std::env::var("MEM_UI_DIR").ok().map(PathBuf::from);
-    let server = Arc::new(Server { world: world.clone(), token, ui_dir, author: human_id() });
+    let server = Arc::new(Server { world: world.clone(), token, ui_dir, author: human_id(), oauth });
     let url = format!("http://{}:{port}/", if loopback { "127.0.0.1" } else { host.as_str() });
     let mut ev = analytics::Event::start("serve");
     ev.set("loopback", loopback);
@@ -99,6 +127,11 @@ pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<Stri
     }
     if server.token.is_some() {
         println!("auth: bearer token required (open {url}?token=… once in a browser)");
+    }
+    if let Some(o) = &server.oauth {
+        println!("mcp: {}  (sign-in with Google)", o.resource());
+    } else {
+        println!("mcp: {url}mcp");
     }
     println!("writes from the viewer are authored as human:{}  (set MEM_AUTHOR to change)", server.author);
     println!("stop with Ctrl-C");
@@ -159,14 +192,15 @@ impl Resp {
 fn handle(s: &Server, stream: TcpStream) -> std::io::Result<()> {
     stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
+    let mut head = reader.by_ref().take(64 << 10); // the request line and headers, together
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    head.read_line(&mut line)?;
     let mut parts = line.split_whitespace();
     let (Some(method), Some(target)) = (parts.next(), parts.next()) else { return Ok(()) };
     let mut headers = HashMap::new();
     loop {
         let mut h = String::new();
-        if reader.read_line(&mut h)? == 0 || h.trim().is_empty() {
+        if head.read_line(&mut h)? == 0 || h.trim().is_empty() {
             break;
         }
         if let Some((k, v)) = h.split_once(':') {
@@ -188,9 +222,12 @@ fn handle(s: &Server, stream: TcpStream) -> std::io::Result<()> {
 fn write_resp(mut stream: TcpStream, r: Resp) -> std::io::Result<()> {
     let reason = match r.status {
         200 => "OK",
+        202 => "Accepted",
         302 => "Found",
+        303 => "See Other",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
@@ -247,11 +284,24 @@ fn authorized(s: &Server, r: &Req) -> bool {
         c.split(';').filter_map(|kv| kv.trim().split_once('=')).find(|(k, _)| *k == "mem_token").map(|(_, v)| v)
     });
     let given = bearer.or(cookie).unwrap_or("");
-    // constant-time compare
-    given.len() == t.len() && given.bytes().zip(t.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    same(t, given)
+}
+
+/// Constant-time compare.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn route(s: &Server, r: &Req) -> Resp {
+    // These carry their own authentication (or are what a client reads to find out how).
+    match r.path.as_str() {
+        "/healthz" => return Resp::json(200, json!({ "ok": true })),
+        "/mcp" => return mcp::route(s, r),
+        _ => {}
+    }
+    if let Some(resp) = s.oauth.as_ref().and_then(|o| o.route(r)) {
+        return resp;
+    }
     // A one-time token in the URL becomes an HttpOnly cookie, then the URL is cleaned.
     if let (Some(t), Some(given)) = (&s.token, r.query.get("token")) {
         if given == t {
@@ -361,6 +411,11 @@ fn ctx_of(r: &Req) -> context::Context {
 
 fn remote(r: &Req) -> bool {
     r.headers.contains_key("x-mem-context")
+}
+
+/// The session of a call that came in over MCP.
+fn over_mcp(r: &Req) -> Option<String> {
+    (r.headers.get("x-mem-via").map(String::as_str) == Some("mcp")).then(|| r.headers.get("x-mem-session").cloned().unwrap_or_default())
 }
 
 /// Log a remote caller's session and place, not the server's.
@@ -663,11 +718,19 @@ fn api_belief(r: &Req, reference: &str) -> Resp {
     out["valid_from"] = json!(b.valid_from);
     out["valid_until"] = json!(b.valid_until);
     out["why"] = json!(why(&l, b));
-    let mut ev = analytics::Event::start("view");
+    let others: Vec<String> = out["edges"].as_array().into_iter().flatten().filter_map(|e| e["other"]["id"].as_str().map(String::from)).collect();
+    // Over MCP this is an agent's `expand`, and part of its drill-down; in the viewer, a page read.
+    let mcp = over_mcp(r);
+    let mut ev = analytics::Event::start(if mcp.is_some() { "expand" } else { "view" });
     caller(&mut ev, r);
-    ev.set("what", "detail");
-    ev.set("id", id.clone());
-    ev.set("neighbors", out["edges"].as_array().map(|a| a.len()).unwrap_or(0));
+    if let Some(session) = mcp {
+        ev.set("found", true);
+        analytics::note_expand_in(&mut ev, session, &id, &others);
+    } else {
+        ev.set("what", "detail");
+        ev.set("id", id.clone());
+        ev.set("neighbors", others.len());
+    }
     Resp::json(200, out)
 }
 
@@ -749,7 +812,7 @@ fn api_recall(r: &Req) -> Resp {
         Err(RecallMiss::NoHits { dropped, lexical }) => {
             ev.set("mode", if lexical { "lexical" } else { "semantic" });
             ev.set("dropped", dropped);
-            let id = note(&mut ev, r, &q, &[]);
+            let (id, _) = note(&mut ev, r, &q, &[]);
             return Resp::json(200, json!({ "recall": id, "hits": [], "dropped": dropped, "mode": if lexical { "lexical" } else { "semantic" } }));
         }
     };
@@ -804,21 +867,28 @@ fn api_recall(r: &Req) -> Resp {
     if let Some(top) = top_cosine {
         ev.set("top", (top as f64 * 1000.0).round() / 1000.0);
     }
-    let id = note(&mut ev, r, &q, &ids);
+    let (id, rate) = note(&mut ev, r, &q, &ids);
     Resp::json(
         200,
-        json!({ "recall": id, "hits": rows, "elsewhere": away, "dropped": dropped, "floor": floor, "floored": floored, "below": best_below,
+        json!({ "recall": id, "hits": rows, "elsewhere": away, "dropped": dropped, "floor": floor, "floored": floored, "below": best_below, "rate": rate,
                 "mode": if lexical { "lexical" } else { "semantic" } }),
     )
 }
 
-/// Records the recall like the CLI does (rateable later) and returns its id.
-fn note(ev: &mut analytics::Event, r: &Req, q: &str, ids: &[String]) -> String {
-    let _ = analytics::note_recall(ev, q, ids);
+/// Records the recall like the CLI does (rateable later); its id, and whether to ask an MCP
+/// caller for a rating (the viewer has buttons, the thin client keeps its own count).
+fn note(ev: &mut analytics::Event, r: &Req, q: &str, ids: &[String]) -> (String, bool) {
+    let ask = match over_mcp(r) {
+        Some(session) => analytics::note_recall_in(ev, session, q, ids).is_some(),
+        None => {
+            let _ = analytics::note_recall(ev, q, ids);
+            false
+        }
+    };
     let id = ev.get_str("recall").unwrap_or_default();
     let via = if remote(r) { r.headers.get("x-mem-via").cloned().unwrap_or_else(|| "client".into()) } else { "viewer".into() };
     remember_recent(&crate::store_dir(), &id, q, ids, &via);
-    id
+    (id, ask)
 }
 
 /// The hooks' fast recall for a thin client: only already-embedded beliefs, a 2 s embed budget,
@@ -1141,13 +1211,13 @@ mod tests {
 
     #[test]
     fn static_paths_never_escape() {
-        let s = Server { world: None, token: None, ui_dir: Some(std::env::temp_dir()), author: "t".into() };
+        let s = Server { world: None, token: None, ui_dir: Some(std::env::temp_dir()), author: "t".into(), oauth: None };
         assert_eq!(static_file(&s, "/../etc/passwd").status, 404);
     }
 
     #[test]
     fn tokens_gate_everything() {
-        let s = Server { world: None, token: Some("sekrit".into()), ui_dir: None, author: "t".into() };
+        let s = Server { world: None, token: Some("sekrit".into()), ui_dir: None, author: "t".into(), oauth: None };
         let mk = |h: &[(&str, &str)]| Req {
             method: "GET".into(),
             path: "/api/context".into(),

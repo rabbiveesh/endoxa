@@ -1,0 +1,402 @@
+//! `/mcp`: the tools over both protocol eras, and signing in with Google, driven the way Claude
+//! drives them. Google, the client's metadata document and the Claude API are one local fake.
+
+mod common;
+use common::Sandbox;
+use memory_core::hash::sha256;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+struct Server(Child, u16);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn start(sb: &Sandbox, port: u16, env: &[(&str, &str)]) -> Server {
+    let child = sb
+        .cmd(&sb.root)
+        .envs(env.iter().copied())
+        .env("NO_PROXY", "127.0.0.1")
+        .args(["serve", "--port", &port.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(t.elapsed() < Duration::from_secs(10), "mem serve never came up");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Server(child, port)
+}
+
+struct Reply {
+    status: u16,
+    headers: HashMap<String, String>,
+    text: String,
+    json: Value,
+}
+
+fn http(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Reply {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let extra: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+    write!(s, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{extra}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let (head, text) = out.split_once("\r\n\r\n").unwrap();
+    Reply {
+        status: head[9..12].parse().unwrap(),
+        headers: head.lines().skip(1).filter_map(|l| l.split_once(": ")).map(|(k, v)| (k.to_lowercase(), v.to_string())).collect(),
+        text: text.to_string(),
+        json: serde_json::from_str(text).unwrap_or(Value::Null),
+    }
+}
+
+/// A 2025-11-25 call, as a client past its `initialize` sends it.
+fn rpc(port: u16, auth: &str, method: &str, params: Value) -> Reply {
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
+    let bearer = format!("Bearer {auth}");
+    http(port, "POST", "/mcp", &[("MCP-Protocol-Version", "2025-11-25"), ("Mcp-Session-Id", "abc"), ("Authorization", &bearer)], &body)
+}
+
+/// A tool's text, and whether it is an error.
+fn tool(port: u16, auth: &str, name: &str, args: Value) -> (String, bool) {
+    let r = rpc(port, auth, "tools/call", json!({ "name": name, "arguments": args }));
+    assert_eq!(r.status, 200, "{}", r.text);
+    let res = &r.json["result"];
+    (res["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{}", r.text)).to_string(), res["isError"] == true)
+}
+
+fn events(sb: &Sandbox) -> Vec<Value> {
+    std::fs::read_to_string(sb.store().join(".events.jsonl")).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+fn b64url(b: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let bits: String = b.iter().map(|x| format!("{x:08b}")).collect();
+    bits.as_bytes().chunks(6).map(|c| T[usize::from_str_radix(&format!("{:0<6}", std::str::from_utf8(c).unwrap()), 2).unwrap()] as char).collect()
+}
+
+fn param(url: &str, k: &str) -> String {
+    url.split(['?', '&']).find_map(|p| p.strip_prefix(&format!("{k}="))).unwrap_or_else(|| panic!("no {k} in {url}")).to_string()
+}
+
+/// Everything the server calls out to. Google's code is `<email>|<nonce>`, handed back as claims.
+struct Fake {
+    port: u16,
+    seen: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+fn fake() -> Fake {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let log = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let (mut head, mut len) = (String::new(), 0);
+            loop {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    len = n.trim().parse().unwrap();
+                }
+                head.push_str(&line);
+            }
+            let mut body = vec![0; len];
+            r.read_exact(&mut body).unwrap();
+            let body = String::from_utf8(body).unwrap();
+            let path = head.split(' ').nth(1).unwrap().to_string();
+            let out = match path.as_str() {
+                "/client.json" => json!({ "client_id": format!("http://127.0.0.1:{port}/client.json"), "redirect_uris": ["http://localhost/callback"] }),
+                "/google" => {
+                    let code = param(&format!("?{body}"), "code").replace("%7C", "|").replace("%40", "@");
+                    let (email, nonce) = code.split_once('|').unwrap();
+                    let claims = json!({ "iss": "https://accounts.google.com", "aud": "gid", "exp": 4102444800u64, "nonce": nonce, "email": email, "email_verified": "true" });
+                    json!({ "id_token": format!("e30.{}.sig", b64url(claims.to_string().as_bytes())) })
+                }
+                _ => json!({ "stop_reason": "end_turn", "content": [{ "type": "thinking", "thinking": "" }, { "type": "text", "text":
+                    r#"{"single_claim": true, "claims": [], "reason": "", "aspects": {"kind": "decision"}, "scopes": ["repo"]}"# }] }),
+            }
+            .to_string();
+            log.lock().unwrap().push((head, body));
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+        }
+    });
+    Fake { port, seen }
+}
+
+#[test]
+fn a_cloud_session_saves_and_recalls() {
+    let sb = Sandbox::new("mcp");
+    let srv = start(&sb, free_port(), &[("MEM_SERVE_TOKEN", "sekrit"), ("MEM_ALLOWED_REPOS", "dana/*")]);
+    let (p, t) = (srv.1, "sekrit");
+
+    let hello = rpc(p, t, "initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "x", "version": "1" } }));
+    assert_eq!(hello.json["result"]["protocolVersion"], "2025-06-18");
+    assert!(hello.json["result"]["instructions"].as_str().unwrap().contains("recall"));
+    assert!(hello.headers.contains_key("mcp-session-id"));
+    let note = http(p, "POST", "/mcp", &[("Authorization", "Bearer sekrit")], r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    assert_eq!((note.status, note.text.as_str()), (202, ""));
+    let names: Vec<String> = rpc(p, t, "tools/list", json!({})).json["result"]["tools"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap().to_string()).collect();
+    assert_eq!(names, ["recall", "expand", "ask", "remember", "rate"]);
+
+    // It has to say where a memory holds, and only the listed repos are taken.
+    let (out, err) = tool(p, t, "remember", json!({ "claim": "The widget cache expires after an hour." }));
+    assert!(err && out.contains("everywhere"), "{out}");
+    let (out, err) = tool(p, t, "remember", json!({ "claim": "The widget cache expires after an hour.", "repo": "acme/site" }));
+    assert!(err && out.contains("acme/site"), "{out}");
+    assert_eq!(std::fs::read_dir(sb.store()).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "md")).count(), 0, "nothing was saved");
+
+    let (out, err) = tool(p, t, "remember", json!({ "claim": "The widget cache expires after an hour.", "evidence": "Read off the CDN config.", "repo": "dana/widgets" }));
+    assert!(!err && out.contains("repo:widgets"), "{out}");
+    let slug = out.split(['[', ']']).nth(1).unwrap().to_string();
+
+    let (out, _) = tool(p, t, "recall", json!({ "query": "widget cache", "repo": "dana/widgets", "branch": "claude/some-work" }));
+    assert!(out.contains(&slug) && out.contains("rate"), "{out}");
+    let recall = out.split('"').nth(1).unwrap().to_string();
+    let (out, err) = tool(p, t, "expand", json!({ "ref": slug, "repo": "dana/widgets" }));
+    assert!(!err && out.contains("CDN config"), "{out}");
+    let (out, err) = tool(p, t, "rate", json!({ "recall": recall, "labels": [{ "rank": 1, "label": "used" }], "verdict": "answered" }));
+    assert!(!err, "{out}");
+
+    // Replacing it works from another place than the server's own.
+    let (out, _) = tool(p, t, "remember", json!({ "claim": "The widget cache now expires after a day.", "repo": "dana/widgets", "supersedes": slug }));
+    assert!(!out.contains("no memory"), "{out}");
+    let (out, _) = tool(p, t, "expand", json!({ "ref": slug, "repo": "dana/widgets" }));
+    assert!(out.contains("superseded by"), "{out}");
+    let (out, _) = tool(p, t, "remember", json!({ "claim": "The widget cache is warmed at boot.", "repo": "dana/widgets", "supersedes": "no-such-thing" }));
+    assert!(out.contains("no memory [no-such-thing]"), "{out}");
+
+    let md: Vec<String> = std::fs::read_dir(sb.store()).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "md")).map(|e| std::fs::read_to_string(e.path()).unwrap()).collect();
+    assert!(md.iter().any(|m| m.contains("kind: mcp\n    session: mcp-abc")), "{md:?}");
+
+    // Logged as MCP, with the drill-down tied to the recall it came from.
+    let ev = events(&sb);
+    let one = |cmd: &str| ev.iter().find(|e| e["cmd"] == cmd).unwrap_or_else(|| panic!("no {cmd} event"));
+    assert_eq!((&one("recall")["via"], &one("recall")["repo"], &one("recall")["session"]), (&json!("mcp"), &json!("widgets"), &json!("mcp-abc")));
+    assert_eq!((&one("expand")["from"], &one("expand")["recall"]), (&json!("hit"), &json!(recall)));
+    assert_eq!(ev.iter().filter(|e| e["cmd"] == "mcp").map(|e| e["refused"].as_str().unwrap()).collect::<Vec<_>>(), ["no_place", "repo"]);
+    let stats = sb.mem(&sb.root, &["stats"]);
+    assert!(stats.contains("mcp       1 recalls · 2 expands · 0 asks · 3 memories written · 1 ratings · 2 refused"), "{stats}");
+}
+
+#[test]
+fn the_stateless_protocol_checks_its_headers() {
+    let sb = Sandbox::new("mcp-modern");
+    let srv = start(&sb, free_port(), &[]);
+    let send = |headers: &[(&str, &str)], method: &str, params: Value| {
+        let mut params = params;
+        params["_meta"] = json!({ "io.modelcontextprotocol/protocolVersion": headers[0].1, "io.modelcontextprotocol/clientCapabilities": {} });
+        http(srv.1, "POST", "/mcp", headers, &json!({ "jsonrpc": "2.0", "id": "a", "method": method, "params": params }).to_string())
+    };
+    let v = ("MCP-Protocol-Version", "2026-07-28");
+    let d = send(&[v, ("Mcp-Method", "server/discover")], "server/discover", json!({}));
+    assert_eq!(d.status, 200, "{}", d.text);
+    assert_eq!((&d.json["result"]["supportedVersions"][0], &d.json["result"]["resultType"]), (&json!("2026-07-28"), &json!("complete")));
+    assert_eq!(d.json["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "endoxa");
+
+    let call = json!({ "name": "recall", "arguments": { "query": "anything" } });
+    assert_eq!(send(&[v, ("Mcp-Method", "tools/call"), ("Mcp-Name", "=?base64?cmVjYWxs?=")], "tools/call", call.clone()).status, 200);
+    for bad in [vec![v], vec![v, ("Mcp-Method", "tools/list")], vec![v, ("Mcp-Method", "tools/call"), ("Mcp-Name", "remember")]] {
+        let r = send(&bad, "tools/call", call.clone());
+        assert_eq!((r.status, &r.json["error"]["code"]), (400, &json!(-32020)), "{bad:?}");
+    }
+    let r = send(&[("MCP-Protocol-Version", "2031-01-01"), ("Mcp-Method", "tools/list")], "tools/list", json!({}));
+    assert_eq!((r.status, &r.json["error"]["code"], &r.json["error"]["data"]["requested"]), (400, &json!(-32022), &json!("2031-01-01")));
+    let r = send(&[v, ("Mcp-Method", "initialize")], "initialize", json!({}));
+    assert_eq!((r.status, &r.json["error"]["code"]), (404, &json!(-32601)));
+
+    assert_eq!(http(srv.1, "GET", "/mcp", &[], "").status, 405);
+    assert_eq!(http(srv.1, "POST", "/mcp", &[("Origin", "https://evil.example")], "{}").status, 403);
+}
+
+struct Hosted {
+    srv: Server,
+    fake: Fake,
+    client: String,
+}
+
+fn hosted(sb: &Sandbox, extra: &[(&str, &str)]) -> Hosted {
+    let fake = fake();
+    let port = free_port();
+    let (origin, base) = (format!("http://127.0.0.1:{}", fake.port), format!("http://127.0.0.1:{port}"));
+    let (google, claude) = (format!("{origin}/google"), origin.clone());
+    let mut env = vec![
+        ("MEM_PUBLIC_URL", base.as_str()),
+        ("MEM_SERVE_TOKEN", "sekrit"),
+        ("MEM_ALLOWED_REPOS", "dana/*"),
+        ("MEM_ALLOWED_EMAILS", "Dana@example.com"),
+        ("MEM_GOOGLE_CLIENT_ID", "gid"),
+        ("MEM_GOOGLE_CLIENT_SECRET", "gsecret"),
+        ("MEM_GOOGLE_TOKEN_URL", &google),
+        ("MEM_OAUTH_CLIENTS", &origin),
+        ("ANTHROPIC_BASE_URL", &claude),
+        ("ANTHROPIC_API_KEY", "sk-test"),
+    ];
+    env.extend(extra);
+    let srv = start(sb, port, &env);
+    Hosted { srv, client: format!("{origin}/client.json"), fake }
+}
+
+const VERIFIER: &str = "a-verifier-long-enough-to-be-one-0123456789";
+
+impl Hosted {
+    fn authorize(&self, redirect: &str) -> Reply {
+        let enc = |s: &str| s.replace(':', "%3A").replace('/', "%2F");
+        let challenge = b64url(&sha256(VERIFIER.as_bytes()));
+        http(self.srv.1, "GET", &format!("/authorize?response_type=code&client_id={}&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&state=s%26x&resource={}", enc(&self.client), enc(redirect), enc(&format!("http://127.0.0.1:{}/mcp", self.srv.1))), &[], "")
+    }
+
+    /// Through the consent page and Google as `email`, to where the browser ends up.
+    fn sign_in(&self, email: &str) -> Reply {
+        let page = self.authorize("http://localhost:4567/callback");
+        assert_eq!(page.status, 200, "{}", page.text);
+        let id = page.text.split("name=\"request\" value=\"").nth(1).unwrap().split('"').next().unwrap();
+        let cookie = page.headers["set-cookie"].split(';').next().unwrap().to_string();
+        let form = format!("request={id}");
+        assert_eq!(http(self.srv.1, "POST", "/oauth/google", &[], &form).status, 400, "another browser can't continue it");
+        let go = http(self.srv.1, "POST", "/oauth/google", &[("Cookie", &cookie)], &form);
+        assert_eq!(go.status, 303);
+        let url = &go.headers["location"];
+        assert!(url.starts_with("https://accounts.google.com/"), "{url}");
+        let back = format!("/oauth/callback?state={}&code={email}%7C{}", param(url, "state"), param(url, "nonce"));
+        assert_eq!(http(self.srv.1, "GET", &back, &[], "").status, 400, "another browser can't finish it");
+        let end = http(self.srv.1, "GET", &back, &[("Cookie", &cookie)], "");
+        assert_eq!(http(self.srv.1, "GET", &back, &[("Cookie", &cookie)], "").status, 400, "or twice");
+        end
+    }
+
+    fn token(&self, form: &str) -> Reply {
+        http(self.srv.1, "POST", "/token", &[("Content-Type", "application/x-www-form-urlencoded")], &format!("{form}&client_id={}", self.client))
+    }
+
+    fn swap(&self, code: &str, verifier: &str) -> Reply {
+        self.token(&format!("grant_type=authorization_code&code={code}&code_verifier={verifier}&redirect_uri=http://localhost:4567/callback"))
+    }
+}
+
+#[test]
+fn signing_in_with_google() {
+    let sb = Sandbox::new("mcp-oauth");
+    let h = hosted(&sb, &[]);
+    let p = h.srv.1;
+
+    // Discovery, from the first refusal on.
+    let no = rpc(p, "nope", "tools/list", json!({}));
+    assert_eq!(no.status, 401);
+    let meta = no.headers["www-authenticate"].split("resource_metadata=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    let res = http(p, "GET", meta.split_once(&format!(":{p}")).unwrap().1, &[], "").json;
+    assert_eq!(res["resource"], format!("http://127.0.0.1:{p}/mcp"));
+    let auth = http(p, "GET", "/.well-known/oauth-authorization-server", &[], "").json;
+    assert_eq!((&auth["issuer"], &auth["client_id_metadata_document_supported"]), (&res["authorization_servers"][0], &json!(true)));
+
+    // The app can only be sent where it declares, and only listed apps are looked up at all.
+    let bad = h.authorize("https://evil.example/callback");
+    assert_eq!((bad.status, bad.headers.get("location")), (400, None));
+    let n = h.fake.seen.lock().unwrap().len();
+    assert_eq!(http(p, "GET", "/authorize?client_id=http://127.0.0.1:1/x&redirect_uri=http://localhost/callback", &[], "").status, 400);
+    assert_eq!(h.fake.seen.lock().unwrap().len(), n);
+
+    // Someone else's Google account gets nothing.
+    let other = h.sign_in("eve@example.com");
+    assert_eq!((other.status, other.headers.get("location")), (403, None));
+
+    let end = h.sign_in("dana@example.com");
+    let to = &end.headers["location"];
+    assert!(to.starts_with("http://localhost:4567/callback?") && to.contains("state=s%26x") && to.contains("iss="), "{to}");
+    let code = param(to, "code");
+    assert_eq!(h.swap(&code, "wrong").json["error"], "invalid_grant");
+    assert_eq!(h.swap(&code, VERIFIER).json["error"], "invalid_grant", "a code is spent by its first try");
+
+    let first = h.swap(&param(&h.sign_in("dana@example.com").headers["location"], "code"), VERIFIER).json;
+    let (access, refresh) = (first["access_token"].as_str().unwrap(), first["refresh_token"].as_str().unwrap());
+    assert_eq!(rpc(p, access, "tools/list", json!({})).status, 200);
+    assert_eq!(http(p, "GET", "/api/beliefs", &[("Authorization", &format!("Bearer {access}"))], "").status, 401, "it opens /mcp and nothing else");
+    assert_eq!(rpc(p, refresh, "tools/list", json!({})).status, 401);
+
+    let next = h.token(&format!("grant_type=refresh_token&refresh_token={refresh}")).json;
+    assert_ne!(next["refresh_token"], first["refresh_token"]);
+    let access = next["access_token"].as_str().unwrap().to_string();
+    assert_eq!(h.token(&format!("grant_type=refresh_token&refresh_token={refresh}")).status, 200, "a lost answer can be asked for again");
+
+    // On disk: hashes, readable by the owner only.
+    use std::os::unix::fs::PermissionsExt;
+    let file = sb.store().join(".oauth.json");
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(!saved.contains(&access) && !saved.contains("dana"), "{saved}");
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+
+    drop(h);
+    let h = hosted(&sb, &[]);
+    assert_eq!(rpc(h.srv.1, &access, "tools/list", json!({})).status, 200, "a sign-in survives a restart");
+    let ok: Vec<bool> = events(&sb).iter().filter(|e| e["cmd"] == "signin" && e["why"] != "expired").map(|e| e["ok"] == true).collect();
+    assert_eq!(ok, [false, true, true]);
+}
+
+#[test]
+fn a_replayed_refresh_token_or_a_dropped_address_ends_the_sign_in() {
+    let sb = Sandbox::new("mcp-revoke");
+    let file = sb.store().join(".oauth.json");
+    let hash = |s: &str| memory_core::hash::sha256_hex(s.as_bytes());
+    let grant = |client: &str, spent_until: u64| {
+        json!([{ "id": "g", "client": client, "who": hash("dana@example.com"), "access": [[hash("acc"), 4102444800u64]], "refresh": hash("cur"),
+                 "spent": [[hash("old"), spent_until]], "used": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() }]).to_string()
+    };
+    std::fs::write(&file, grant("x", 1)).unwrap();
+    let h = hosted(&sb, &[("MEM_OAUTH_CLIENTS", "https://claude.ai")]);
+    assert_eq!(rpc(h.srv.1, "acc", "tools/list", json!({})).status, 200);
+    let refresh = |t: &str| http(h.srv.1, "POST", "/token", &[], &format!("grant_type=refresh_token&refresh_token={t}&client_id=x"));
+    assert_eq!(refresh("old").json["error"], "invalid_grant");
+    assert_eq!(rpc(h.srv.1, "acc", "tools/list", json!({})).status, 401);
+    assert_eq!(refresh("cur").json["error"], "invalid_grant");
+
+    std::fs::write(&file, grant("x", 1)).unwrap();
+    let h = hosted(&sb, &[("MEM_ALLOWED_EMAILS", "someone@example.com")]);
+    assert_eq!(rpc(h.srv.1, "acc", "tools/list", json!({})).status, 401);
+}
+
+#[test]
+fn hosting_needs_all_of_its_settings() {
+    let sb = Sandbox::new("mcp-config");
+    let full = [("MEM_SERVE_TOKEN", "t"), ("MEM_ALLOWED_REPOS", "*"), ("MEM_ALLOWED_EMAILS", "a@b.c"), ("MEM_GOOGLE_CLIENT_ID", "i"), ("MEM_GOOGLE_CLIENT_SECRET", "s")];
+    for missing in full.map(|f| f.0) {
+        let out = sb.cmd(&sb.root).env("MEM_PUBLIC_URL", "https://m.example").envs(full.into_iter().filter(|f| f.0 != missing)).args(["serve", "--port", "0"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{missing}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(missing), "{missing}");
+    }
+}
+
+#[test]
+fn the_claude_api_judges_a_write() {
+    let sb = Sandbox::new("mcp-judge");
+    let h = hosted(&sb, &[("MEM_REMEMBER_PREJUDGE", "true"), ("PREJUDGE_MODEL", "anthropic:sonnet")]);
+    let (out, err) = tool(h.srv.1, "sekrit", "remember", json!({ "claim": "Dana picked Fly for the widgets.", "repo": "dana/widgets" }));
+    assert!(!err && !out.contains("unavailable"), "{out}");
+    let seen = h.fake.seen.lock().unwrap();
+    let (head, body) = seen.iter().find(|(h, _)| h.starts_with("POST /v1/messages")).expect("the API was called");
+    assert!(head.to_lowercase().contains("x-api-key: sk-test"), "{head}");
+    let body: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body["model"], "claude-sonnet-5-6");
+    assert!(body.get("temperature").is_none());
+    let ev = events(&sb);
+    let ev = ev.iter().find(|e| e["cmd"] == "remember").unwrap();
+    assert_eq!((&ev["prejudge"], &ev["kind"]), (&json!("accepted"), &json!("decision")), "{ev}");
+}
