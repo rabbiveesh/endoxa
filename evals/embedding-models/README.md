@@ -21,10 +21,24 @@ ninth: right answer first 84% / 86% / 86%, let through 89% / 96% / 96%, stopped 
 (nomic / Gemma / Qwen). The gaps in ranking between the retuned models are within noise.
 
 Speed, one question at a time through Cloudflare's MCP tool: Qwen median about 0.33 s and never over
-0.6 s in 177 calls. Gemma was often as fast, but 5 of 45 calls took over 1 s in a re-test, up to 2.8 s.
+0.6 s in 177 calls. 20 at once: median 0.8 s, longest 1.6 s. Gemma was often as fast, but 53 of 132 calls took
+over 1 s in the first run and 5 of 45 in a re-test, up to 2.8 s.
 
 These questions hold few of the comma lists of names that the 0.15 share was set for, so don't lower
 it on this evidence alone.
+
+Two memories next to each other (`pairs.py`, all 7,080 pairs within a corpus) set the near-duplicate
+thresholds: Qwen's is the cosine that as many pairs reach as reach nomic's.
+
+| | nomic | pairs over it | Qwen3 |
+|---|---|---|---|
+| near (sweep candidates, `relates-to`) | 0.80 | 221 | 0.68 |
+| same | 0.88 | 29 | 0.83 |
+| fold two linked memories into one row | 0.94 | 3 | 0.92 |
+
+The hooks' bars were set the same way on the questions: at nomic's 0.70 with a margin of 0.05, 48 of 132 were
+shown a memory and 45 of those were right; at Qwen's 0.56 with 0.10 it is 44 and 42. These are sample memories
+and made-up questions, so check all of it against rated recalls once Qwen is in use.
 
 `build.py` writes `calls/`, the code run in the tool; `scores/` holds what came back, `nomic.py` the
 local run.

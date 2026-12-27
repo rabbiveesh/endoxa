@@ -20,7 +20,6 @@ use super::{quick_recall, HookSettings, Session};
 use crate::plan::s;
 use serde_json::Value;
 
-const SEMANTIC_BAR: f32 = 0.70;
 const LEXICAL_BAR: f32 = 0.5;
 const RULE_BONUS: f32 = 0.04;
 const MAX: usize = 3;
@@ -32,8 +31,8 @@ pub fn handle(ev: &Value, sess: &mut Session, _cfg: &HookSettings) -> Option<Str
     let query = typed_prompt(s(ev, "prompt"))?;
     let (hits, semantic) = quick_recall(&query, &[], 8);
     let top = hits.first().map(|h| (h.4 * 1000.0).round() / 1000.0).unwrap_or(0.0);
-    let bar = if semantic { SEMANTIC_BAR } else { LEXICAL_BAR };
-    let passing: Vec<_> = hits.into_iter().filter(|h| h.4 >= bar - if h.3 == "rule" { RULE_BONUS } else { 0.0 }).collect();
+    let (bar, bonus) = semantic.map_or((LEXICAL_BAR, RULE_BONUS), |t| (t.prompt_bar, t.hook_bonus));
+    let passing: Vec<_> = hits.into_iter().filter(|h| h.4 >= bar - if h.3 == "rule" { bonus } else { 0.0 }).collect();
     let fresh = sess.fresh(passing.iter().map(|h| h.0.clone()));
     let shown: Vec<_> = passing.into_iter().filter(|h| fresh.contains(&h.0)).take(MAX).collect();
     super::note("top", top);

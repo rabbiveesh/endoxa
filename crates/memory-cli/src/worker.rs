@@ -922,7 +922,7 @@ fn passes(dir: &PathBuf, w: &WorkerSettings, trigger: &str, cli: bool, scopes: &
         let smeter = Meter::start();
         // No replay of a prior --dry-run's confirmed pairs (last arg): the preview/veto window
         // belongs to the human — only a deliberate `mem sweep` commits it (review finding).
-        match crate::sweep_pass(dir, scopes, w.sweep_limit.max(1) as usize, crate::SWEEP_DEFAULT_THRESHOLD, false, false) {
+        match crate::sweep_pass(dir, scopes, w.sweep_limit.max(1) as usize, None, false, false) {
             Ok(r) => {
                 // Advance the cadence even when judges errored: retry-per-interval (daily), not
                 // retry-per-due-pass — a dead judge must not burn sweep_limit*2 calls every ten

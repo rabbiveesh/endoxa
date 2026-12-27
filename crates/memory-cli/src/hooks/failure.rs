@@ -18,16 +18,16 @@
 //! 0.60–0.70 and only 0.75+ was reliably relevant. `quick_recall` adds the rest: 3+ content words
 //! in the query, a margin over the next hits, 3+ shared words lexically. Round 2 (80 sessions, bar
 //! 0.75 with the margin): 15 surfaced, ~11 relevant; the 0.70–0.75 band was ~50% relevant, so with
-//! the margin rule in place the bar is 0.72.
+//! the margin rule in place the bar is 0.72. Those are nomic's numbers; each model has its own in
+//! `memory_embed::Tuning`.
 
 use super::{first_error_line, quick_recall, HookSettings, Hit, Session};
 use crate::plan::s;
 use serde_json::Value;
 
-/// Similarity a hit needs (cosine when embeddings answered, word overlap otherwise).
-const SEMANTIC_BAR: f32 = 0.72;
+/// The share of words a hit needs when embeddings didn't answer (their bar is `Tuning::failure_bar`),
+/// and how much lower that is for beliefs written to be acted on.
 const LEXICAL_BAR: f32 = 0.5;
-/// How much lower the bar is for beliefs written to be acted on.
 const TRAP_BONUS: f32 = 0.04;
 const TRAP_KINDS: &[&str] = &["warning", "rule", "procedure"];
 
@@ -69,13 +69,13 @@ pub fn handle(ev: &Value, sess: &mut Session, cfg: &HookSettings) -> Option<Stri
 /// Hits above the bar, not yet shown this session (marks them shown); two at most.
 fn strong(query: &str, sess: &mut Session) -> Vec<Hit> {
     let (hits, semantic) = quick_recall(query, &[], 6);
-    let bar = if semantic { SEMANTIC_BAR } else { LEXICAL_BAR };
+    let (bar, bonus) = semantic.map_or((LEXICAL_BAR, TRAP_BONUS), |t| (t.failure_bar, t.hook_bonus));
     if let Some(top) = hits.first() {
         super::note("top", (top.4 * 1000.0).round() / 1000.0);
     }
     let passing: Vec<Hit> = hits
         .into_iter()
-        .filter(|h| h.4 >= bar - if TRAP_KINDS.contains(&h.3.as_str()) { TRAP_BONUS } else { 0.0 })
+        .filter(|h| h.4 >= bar - if TRAP_KINDS.contains(&h.3.as_str()) { bonus } else { 0.0 })
         .collect();
     let fresh = sess.fresh(passing.iter().map(|h| h.0.clone()));
     let shown: Vec<Hit> = passing.into_iter().filter(|h| fresh.contains(&h.0)).take(2).collect();

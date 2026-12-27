@@ -1,13 +1,14 @@
-//! Ollama-backed embeddings + a tiny on-disk vector cache + **pluggable chat providers**.
-//! Shells out (curl for ollama and the Claude API, the `claude` CLI for Claude Code) — no HTTP crate.
-//! nomic-embed-text is asymmetric: callers prefix docs with `search_document: ` and
-//! queries with `search_query: `.
+//! Embeddings (`embed.rs`) + a tiny on-disk vector cache + **pluggable chat providers**.
+//! Shells out (curl for ollama, Cloudflare and the Claude API, the `claude` CLI for Claude Code) — no HTTP crate.
 //!
 //! **Chat is provider-pluggable through the model ref alone**: every judgment/reduction call
 //! goes through [`chat_json`], and every caller takes its model string from env
 //! (`ASK_MODEL`/`JUDGE_MODEL`/`TIER2_MODEL`/…), so a provider switch is just
-//! `JUDGE_MODEL=claude:sonnet` — no call-site changes anywhere. Embeddings stay ollama-only
-//! (Claude Code exposes no embedding endpoint).
+//! `JUDGE_MODEL=claude:sonnet` — no call-site changes anywhere. `EMBED_MODEL` does the
+//! same for embeddings: ollama, or Cloudflare for a server.
+
+mod embed;
+pub use embed::{EmbedError, Embedder, Tuning, PATIENT};
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -31,6 +32,7 @@ static CHAT_MS: AtomicU64 = AtomicU64::new(0);
 static EMBED_CALLS: AtomicU64 = AtomicU64::new(0);
 static EMBED_TEXTS: AtomicU64 = AtomicU64::new(0);
 static EMBED_MS: AtomicU64 = AtomicU64::new(0);
+static EMBED_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 /// A snapshot of this process's cumulative LLM traffic. Subtract two snapshots for a per-pass
 /// delta (`later.delta(&earlier)`).
@@ -43,6 +45,8 @@ pub struct LlmCounters {
     pub embed_calls: u64,
     pub embed_texts: u64,
     pub embed_ms: u64,
+    /// Of `embed_calls`, how many failed.
+    pub embed_errors: u64,
 }
 
 impl LlmCounters {
@@ -54,6 +58,7 @@ impl LlmCounters {
             embed_calls: self.embed_calls.saturating_sub(earlier.embed_calls),
             embed_texts: self.embed_texts.saturating_sub(earlier.embed_texts),
             embed_ms: self.embed_ms.saturating_sub(earlier.embed_ms),
+            embed_errors: self.embed_errors.saturating_sub(earlier.embed_errors),
         }
     }
 }
@@ -66,9 +71,11 @@ pub fn counters() -> LlmCounters {
         embed_calls: EMBED_CALLS.load(Ordering::Relaxed),
         embed_texts: EMBED_TEXTS.load(Ordering::Relaxed),
         embed_ms: EMBED_MS.load(Ordering::Relaxed),
+        embed_errors: EMBED_ERRORS.load(Ordering::Relaxed),
     }
 }
 
+/// Where ollama is, for chat; embeddings go through [`Embedder`].
 pub struct Ollama {
     pub url: String,
     pub model: String,
@@ -82,16 +89,10 @@ impl Ollama {
         }
     }
 
-    /// Embed a batch in one call. Errors (ollama down, model not pulled, no curl) are returned
-    /// as strings so callers can fall back to lexical.
-    pub fn embed(&self, inputs: &[String]) -> Result<Vec<Vec<f32>>, String> {
-        self.embed_within(inputs, 180)
-    }
-
     /// Load the embedding model in the background, with no deadline, and return at once: a
     /// detached `curl` that outlives this process. For session start, so the first hook lookup
     /// finds the model warm.
-    pub fn warm(&self) {
+    fn warm(&self) {
         let keep = std::env::var("MEM_EMBED_KEEP_ALIVE").unwrap_or_else(|_| "30m".into());
         let body = json!({ "model": self.model, "input": ["warm"], "keep_alive": keep }).to_string();
         let _ = Command::new("curl")
@@ -102,26 +103,15 @@ impl Ollama {
             .spawn();
     }
 
-    /// `embed` with a deadline in seconds, for callers on a latency budget (Claude Code hooks).
-    pub fn embed_within(&self, inputs: &[String], secs: u32) -> Result<Vec<Vec<f32>>, String> {
-        if inputs.is_empty() {
-            return Ok(vec![]); // no backend touched — not counted
-        }
-        let t0 = std::time::Instant::now();
-        let r = self.embed_uncounted(inputs, secs);
-        EMBED_CALLS.fetch_add(1, Ordering::Relaxed);
-        EMBED_TEXTS.fetch_add(inputs.len() as u64, Ordering::Relaxed);
-        EMBED_MS.fetch_add(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
-        r
-    }
-
-    fn embed_uncounted(&self, inputs: &[String], secs: u32) -> Result<Vec<Vec<f32>>, String> {
+    /// Embed a batch in one call. Errors (ollama down, model not pulled, no curl) are returned
+    /// as strings so callers can fall back to lexical.
+    fn embed(&self, inputs: &[String], limit: Duration) -> Result<Vec<Vec<f32>>, String> {
         // Keep the model loaded between calls: hook lookups run on a 2 s deadline, and a cold load
         // (~14 s after an ollama restart) cancelled by that deadline never finishes, so every lookup
         // would fall back to lexical. OLLAMA_KEEP_ALIVE-style values; default 30m.
         let keep = std::env::var("MEM_EMBED_KEEP_ALIVE").unwrap_or_else(|_| "30m".into());
         let body = json!({ "model": self.model, "input": inputs, "keep_alive": keep }).to_string();
-        let max_time = secs.to_string();
+        let max_time = format!("{:.3}", limit.as_secs_f64());
         let mut child = Command::new("curl")
             .args([
                 "-s", "--max-time", &max_time, "-X", "POST",
@@ -298,13 +288,20 @@ fn curl_quote(s: &str) -> String {
 /// as a config on stdin, never on the command line, so keys and tokens don't show up in `ps`.
 /// Redirects are not followed. `Err` only when no HTTP answer came back.
 pub fn http_request(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>, secs: u32) -> Result<(u16, String), String> {
-    curl(None, method, url, headers, body, secs)
+    curl(None, method, url, headers, body, Duration::from_secs(secs.into())).map(|a| (a.status, a.body))
+}
+
+struct Answer {
+    status: u16,
+    body: String,
+    /// The Retry-After header, in seconds.
+    retry_after: Option<u64>,
 }
 
 /// [`http_request`], over a unix socket when one is given.
-fn curl(socket: Option<&str>, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>, secs: u32) -> Result<(u16, String), String> {
-    let mut cfg = format!("url = {}\nrequest = {}\nsilent\nshow-error\nmax-time = {secs}\n", curl_quote(url), curl_quote(method));
-    cfg.push_str(&format!("write-out = {}\n", curl_quote("\n%{http_code}")));
+fn curl(socket: Option<&str>, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>, limit: Duration) -> Result<Answer, String> {
+    let mut cfg = format!("url = {}\nrequest = {}\nsilent\nshow-error\nmax-time = {:.3}\n", curl_quote(url), curl_quote(method), limit.as_secs_f64());
+    cfg.push_str(&format!("write-out = {}\n", curl_quote("\n%{http_code} %header{retry-after}")));
     if let Some(s) = socket {
         cfg.push_str(&format!("unix-socket = {}\nnoproxy = \"*\"\n", curl_quote(s)));
     }
@@ -326,9 +323,10 @@ fn curl(socket: Option<&str>, method: &str, url: &str, headers: &[(&str, &str)],
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let (body, code) = text.rsplit_once('\n').unwrap_or(("", text.as_str()));
-    match code.trim().parse::<u16>().unwrap_or(0) {
+    let mut tail = code.split_whitespace(); // before curl 7.84 the header comes out as its own name
+    match tail.next().and_then(|c| c.parse::<u16>().ok()).unwrap_or(0) {
         0 => Err(String::from_utf8_lossy(&out.stderr).trim().chars().take(200).collect()),
-        status => Ok((status, body.to_string())),
+        status => Ok(Answer { status, body: body.to_string(), retry_after: tail.next().and_then(|s| s.parse().ok()) }),
     }
 }
 
@@ -408,7 +406,7 @@ fn exchange() -> Result<(String, Instant), String> {
     let json_type = ("Content-Type", "application/json");
     let socket = env("MEM_FLY_SOCKET").unwrap_or_else(|| "/.fly/api".into());
     let ask = json!({ "aud": IDENTITY_AUDIENCE }).to_string();
-    let (status, text) = curl(Some(&socket), "POST", "http://localhost/v1/tokens/oidc", &[json_type], Some(&ask), 10)
+    let Answer { status, body: text, .. } = curl(Some(&socket), "POST", "http://localhost/v1/tokens/oidc", &[json_type], Some(&ask), Duration::from_secs(10))
         .map_err(|e| format!("no Fly identity (is this a Fly machine?): {e}"))?;
     if status != 200 {
         return Err(format!("Fly refused an identity token: {status}"));
@@ -545,14 +543,25 @@ fn ollama_chat_json(url: &str, model: &str, system: &str, user: &str) -> Result<
     serde_json::from_str(content).map_err(|e| format!("judge returned non-JSON ({e}): {content}"))
 }
 
+/// Where a model's vectors are kept in a store: the sidecar and the JSON.
+pub fn cache_paths(dir: &Path, model: &str) -> [std::path::PathBuf; 2] {
+    let own: String = match model.strip_prefix("cloudflare:") {
+        Some(m) => m.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' }).collect::<String>() + ".",
+        None => String::new(),
+    };
+    let own = own.trim_start_matches('-');
+    ["bin", "json"].map(|x| dir.join(format!(".embeddings.{own}{x}")))
+}
+
 /// Load the vector cache. Fast path is the **binary sidecar** `.embeddings.bin` (ROADMAP
 /// scale-path step 1: the measured cold-start bottleneck is the embeddings-JSON *parse*, not
 /// embed compute); `.embeddings.json` stays the durable, git-committable form (corpora ship
 /// it) and the authority whenever it is newer than the sidecar — in which case the sidecar is
 /// transparently rebuilt. Both are derived caches over L0; deleting either is always safe.
+/// Models in ollama share the one pair of files, as they always have; a Cloudflare model has its own, so
+/// that switching to it and back never means embedding the store again.
 pub fn load_cache(dir: &Path, model: &str) -> HashMap<String, Vec<f32>> {
-    let json_path = dir.join(".embeddings.json");
-    let bin_path = dir.join(".embeddings.bin");
+    let [bin_path, json_path] = cache_paths(dir, model);
     let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     if let (Some(bt), jt) = (mtime(&bin_path), mtime(&json_path)) {
         if jt.map_or(true, |jt| bt >= jt) {
@@ -592,6 +601,19 @@ fn load_json(path: &Path, model: &str) -> HashMap<String, Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cloudflare_models_vectors_leave_the_local_ones_alone() {
+        let d = tmpdir("two-models");
+        let cf = "cloudflare:@cf/qwen/qwen3-embedding-0.6b";
+        save_cache(&d, "nomic-embed-text", &sample());
+        assert!(load_cache(&d, cf).is_empty());
+        save_cache(&d, cf, &HashMap::from([("b_aaa".to_string(), vec![1.0f32; 1024])]));
+        assert_eq!(load_cache(&d, "nomic-embed-text"), sample());
+        assert_eq!(load_cache(&d, cf)["b_aaa"].len(), 1024);
+        assert!(d.join(".embeddings.cf-qwen-qwen3-embedding-0.6b.json").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn a_fly_token_is_found_bare_or_in_json() {
@@ -705,20 +727,21 @@ mod tests {
 
 /// Save the vector cache: JSON (durable/committable) + the binary sidecar (fast reload).
 pub fn save_cache(dir: &Path, model: &str, cache: &HashMap<String, Vec<f32>>) {
-    let _ = save_json(&dir.join(".embeddings.json"), model, cache);
-    let _ = save_bin(&dir.join(".embeddings.bin"), model, cache);
+    let [bin, json] = cache_paths(dir, model);
+    let _ = save_json(&json, model, cache);
+    let _ = save_bin(&bin, model, cache);
 }
 
 /// [`save_cache`] after a few additions. The sidecar takes milliseconds to write, and as the newer of
 /// the two it is what the next load reads; the JSON takes most of the time and follows within ten
 /// minutes of writing.
 pub fn save_cache_soon(dir: &Path, model: &str, cache: &HashMap<String, Vec<f32>>) {
-    let json = dir.join(".embeddings.json");
+    let [bin, json] = cache_paths(dir, model);
     let fresh = std::fs::metadata(&json).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e.as_secs() < 600);
     if !fresh {
         let _ = save_json(&json, model, cache);
     }
-    let _ = save_bin(&dir.join(".embeddings.bin"), model, cache);
+    let _ = save_bin(&bin, model, cache);
 }
 
 /// Written vector by vector: the whole document as one JSON value takes ten times its size in
@@ -797,27 +820,4 @@ fn load_bin(path: &Path, model: &str) -> Option<HashMap<String, Vec<f32>>> {
         map.insert(id, vec);
     }
     Some(map)
-}
-
-#[cfg(test)]
-mod counter_tests {
-    use super::*;
-
-    /// ONE sequential test: the counters are process-global atomics, and two parallel tests
-    /// snapshotting deltas would race each other's increments.
-    #[test]
-    fn counters_track_attempts_and_skip_empty_batches() {
-        let oll = Ollama { url: "http://127.0.0.1:9".into(), model: "x".into() };
-        let before = counters();
-        assert!(oll.embed(&[]).unwrap().is_empty());
-        assert_eq!(counters().delta(&before), LlmCounters::default(), "empty batch touches no backend — not counted");
-        // a port nothing listens on: fails fast, no network needed — still one counted attempt
-        let _ = chat_json("http://127.0.0.1:9", "x", "s", "u");
-        let _ = oll.embed(&["a".into(), "b".into()]);
-        let d = counters().delta(&before);
-        assert_eq!(d.chat_calls, 1, "failed chat still counts as an attempt");
-        assert_eq!(d.chat_errors, 1);
-        assert_eq!(d.embed_calls, 1);
-        assert_eq!(d.embed_texts, 2, "texts counted per input, not per call");
-    }
 }

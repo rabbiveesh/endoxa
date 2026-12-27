@@ -920,9 +920,10 @@ fn api_recall(r: &Req) -> Resp {
             return Resp::json(200, json!({ "recall": id, "hits": [], "dropped": dropped, "mode": if lexical { "lexical" } else { "semantic" } }));
         }
     };
-    let RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine, .. } = out;
+    let RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine, no_vector, .. } = out;
     ev.set("mode", if lexical { "lexical" } else { "semantic" });
     ev.set("dropped", dropped);
+    crate::note_embedder(&mut ev, no_vector);
     crate::note_floor(&mut ev, floor, floored, best_below, &elsewhere);
     crate::note_keyword(&mut ev, keyword, &lifted);
     let rows: Vec<Value> = hits
@@ -1009,7 +1010,8 @@ fn api_quick(r: &Req) -> Resp {
     Resp::json(
         200,
         json!({
-            "semantic": semantic,
+            "semantic": semantic.is_some(),
+            "embedder": memory_embed::Embedder::from_env().model(),
             "hits": hits.iter().map(|(id, slug, claim, kind, score)| json!({ "id": id, "slug": slug, "claim": claim, "kind": kind, "score": score })).collect::<Vec<_>>(),
         }),
     )

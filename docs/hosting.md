@@ -6,7 +6,8 @@ you sign in with Google. Laptops can share it through the thin client (`MEM_URL`
 [viewer.md](design/viewer.md)).
 
 One small machine runs everything: `mem serve`, the embedding model (nomic, on the CPU) and the
-background worker. Judging goes to the Claude API.
+background worker. Judging goes to the Claude API. Embeddings can go to Cloudflare instead, which takes most of
+the work off the machine ([below](#embeddings-from-cloudflare)).
 
 ## What Claude gets
 
@@ -49,6 +50,8 @@ opens `/authorize`; you see which app is asking, continue to Google, and only an
 | `MEM_SERVE_TOKEN` | a long random string for the viewer, the API and `mem` clients |
 | `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID` | sign in to the Claude API as this Fly machine, with no key (see [below](#signing-in-to-claude)). `ANTHROPIC_WORKSPACE_ID` too, if the rule covers more than one workspace |
 | `ANTHROPIC_API_KEY` | a Claude API key instead. If both are set, the key wins |
+| `EMBED_MODEL` | what embeds. Unset is nomic on the machine; `cloudflare:@cf/qwen/qwen3-embedding-0.6b` is Cloudflare |
+| `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` | for Cloudflare: the account, and a token that can only use Workers AI |
 | `PREJUDGE_MODEL`, `ASK_MODEL`, `JUDGE_MODEL`, `SWEEP_MODEL` | who judges. `fly.toml` uses `anthropic:sonnet` for the check on each save and for `ask`, and `anthropic:haiku` for the background passes; `opus` or a full model id works too. `ANTHROPIC_EFFORT` sets the effort |
 
 A save costs about one cent in model calls with that split ($0.007 to $0.011, measured through
@@ -138,6 +141,43 @@ The app has to be deployed first, because the Console waits up to 15 minutes to 
 Calls are billed to the workspace the rule belongs to. We haven't confirmed that a plan's monthly API
 credit covers them: check the Console's usage page after the first save.
 
+## Embeddings from Cloudflare
+
+With `EMBED_MODEL=cloudflare:@cf/qwen/qwen3-embedding-0.6b` the text of each memory's claim, and of each recall
+and `ask`, goes to Cloudflare Workers AI. Evidence never does. Why this model: `evals/embedding-models`.
+
+**The token.** On the Cloudflare account that should pay for it, open
+[API tokens](https://dash.cloudflare.com/profile/api-tokens), choose **Create Token** and then **Create Custom
+Token**, with the account permissions **Workers AI: Read** and **Workers AI: Edit** and only that account under
+Account Resources. Then, in a bash terminal with `fly` signed in, so that neither value lands in a chat or in the shell's history:
+
+```
+read -rp 'Account ID: ' id && read -rsp 'Token (hidden): ' t && echo && \
+  printf 'CLOUDFLARE_ACCOUNT_ID=%s\nCLOUDFLARE_API_TOKEN=%s\n' "$id" "$t" | fly secrets import -a <app>; unset t
+```
+
+This restarts the machine and changes nothing else yet.
+
+**The switch.** Vectors are kept per model, so the new ones are made beside the old ones while the server still
+uses nomic (open `https://<app>.fly.dev/healthz` first if it is asleep):
+
+```
+fly ssh console -a <app> -C "env EMBED_MODEL=cloudflare:@cf/qwen/qwen3-embedding-0.6b mem embed"
+fly ssh console -a <app> -C "env EMBED_MODEL=cloudflare:@cf/qwen/qwen3-embedding-0.6b mem recall 'something you know is there'"
+fly secrets set -a <app> EMBED_MODEL=cloudflare:@cf/qwen/qwen3-embedding-0.6b
+```
+
+`fly secrets unset -a <app> EMBED_MODEL` goes back, with nomic's vectors as they were. Whatever was saved in
+between is embedded when the server starts.
+
+**When Cloudflare can't answer**, saves work as before and are embedded later, and a recall matches on words and
+says so. A call gets 3 s for a recall and 20 s for saved memories. After a rate limit, a used-up allowance or three
+failures in a row, the server stops asking for a while (2 s to 5 min) instead of making each caller wait. `mem stats`
+counts these on its `embedder` line.
+
+**Limits.** The free allowance is 10,000 neurons a day, about 9 million tokens of this model; a claim is around 50.
+On the free plan calls then fail until midnight UTC. Claims and questions are cut at 2,000 characters.
+
 ## Sleeping when idle
 
 The machine only runs while it is used. After 5 minutes without a request (`MEM_IDLE_EXIT_SECS` in
@@ -194,6 +234,17 @@ of a throttled `shared-cpu-2x`, with stand-ins for nomic (0.3 CPU seconds a text
 
 What it costs: while throttled, 85% of those recalls matched on words only. The script lists what it doesn't cover.
 
+**With Cloudflare** the machine has little left to do. The same test with `--cloudflare`, which puts a stand-in
+for its API (`scripts/cloudflare-standin.py`) outside the quota, answering in about 0.33 s:
+
+| 44 sessions, 182 saves and 100 recalls in about 75 s (`--quick --pace 3`) | save p50 / max | recall p50 / max | |
+|---|---|---|---|
+| Cloudflare is fine | 2.7 / 4.0 s | 0.4 / 0.5 s | no recall by words only, every memory embedded by the end |
+| 1 call in 20 hangs, and 60 calls a minute allowed | 2.9 / 4.0 s | 0.0 / 3.0 s | 62 recalls by words, 124 memories still to embed |
+| the day's allowance is used up | 2.9 / 4.0 s | 0.0 / 0.0 s | every recall by words, embedding waits |
+
+None was turned away, lost or stored twice, and the CPU quota never bit. Most of a save is its judge (2.5 s).
+
 ## Trying it locally
 
 ```
@@ -210,7 +261,7 @@ in the server's own `.events.jsonl`. `session` is the client's MCP session, or a
 the sign-in, repo and branch when the client's protocol has none. A refused call is an `mcp` event
 (`tool`, `refused`: `repo` or `no_place`); a sign-in is a `signin` event (`ok`, `why`). `mem stats`
 sums them on its `mcp` line. A call turned away because the server was busy has `busy: true`, and
-background embedding is an `embed` event (`embedded`, `failed`); `mem stats` sums both on its `load` line, which
+background embedding is an `embed` event (`embedder`, `embedded`, `refused`, `failed`, `why`); `mem stats` sums both on its `load` line, which
 is where an overload shows first. The server's own sign-in to Claude at startup is a `claude_signin` event (`ok`).
 
 ## Protocol
