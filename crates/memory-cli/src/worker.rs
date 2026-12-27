@@ -15,6 +15,10 @@ use serde::Deserialize;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Workers this process started that haven't finished.
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
 
 const STATE_FILE: &str = ".worker-state.json";
 const STATE_LOCK_FILE: &str = ".worker-state.lock";
@@ -439,6 +443,18 @@ pub fn note_writes_and_kick(dir: &Path, n: usize) {
     }
 }
 
+/// Start a worker if a pass is due, without a write to trip it: the last check before a hosted
+/// server sleeps. Says whether it started one.
+pub fn kick_if_due(dir: &Path) -> bool {
+    let w = crate::load_settings().worker;
+    worker_allowed(&w) && consolidate_due(&load_state(dir), &w, epoch_now()) && spawn_detached(dir).is_ok()
+}
+
+/// Is a worker this process started still going?
+pub fn running() -> bool {
+    RUNNING.load(Ordering::SeqCst) > 0
+}
+
 /// Called by reads inside a repo: if this repo is due a promotion check, run one detached. Cheap
 /// when not due (one git call + one small file read); never blocks or fails the foreground.
 pub fn maybe_kick_promote(dir: &Path) {
@@ -591,7 +607,11 @@ fn spawn_detached_args(dir: &Path, extra: &[&str]) -> Result<(), String> {
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     // `mem serve` outlives its workers: collect each one, or it stays behind as a zombie. A
     // command that exits first just leaves the worker to init.
-    std::thread::spawn(move || child.wait());
+    RUNNING.fetch_add(1, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        RUNNING.fetch_sub(1, Ordering::SeqCst);
+    });
     Ok(())
 }
 

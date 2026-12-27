@@ -93,6 +93,31 @@ If the key is missing or out of credit, saves still work: they skip the one-clai
 
 Fly snapshots the volume daily and `fly.toml` keeps 30 days of them.
 
+## Sleeping when idle
+
+The machine only runs while it is used. After 5 minutes without a request (`MEM_IDLE_EXIT_SECS` in
+`fly.toml`) the server runs the background pass if one is due, waits for it to finish, and exits.
+Fly then stops the machine, and starts it again at the next request.
+
+- **Why the server decides.** Fly's own autostop
+  [looks only at requests](https://docs.fly.io/blueprints/long-running-tasks), so it would cut off
+  judging halfway. A pass that is cut off anyway, by a deploy say, runs again: it counts as done
+  only at the end, and drawing the same edge twice changes nothing.
+- **The first call after a sleep waits** for the machine to start and the model to load. The "Hosted
+  image" check measures our part on every change: 1.3 s on a GitHub runner. Fly's own start comes on
+  top. Claude allows
+  [240 s for a tool call](https://claude.com/docs/connectors/building) and
+  [10 s for sign-in requests](https://claude.com/docs/connectors/building/authentication).
+- **Sign-ins survive**, because they are on the volume. A sign-in left on the Google page until the
+  server sleeps has to be started again.
+- **What counts as use.** Any request the server answers, except health checks and refused ones.
+  Someone probing the address wakes it for 5 minutes. `mem stats` shows how often it slept and how
+  long it was awake.
+- To keep it always on, delete `MEM_IDLE_EXIT_SECS` and set `min_machines_running = 1`.
+
+Awake, the machine costs about 1 cent an hour. Asleep, only storage is billed: about $0.30 a month
+for the volume and the image.
+
 ## Speed and size
 
 Measured with nomic (F16) in ollama 0.40.26 on a 2.8 GHz Xeon, not on Fly:

@@ -84,7 +84,8 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   lives there. The caller names `repo` (`owner/name`, checked against `MEM_ALLOWED_REPOS`) and
   `branch`. `MEM_PUBLIC_URL` = hosted: Google sign-in for `MEM_ALLOWED_EMAILS`, our own OAuth server
   (grants hashed in `.oauth.json`), and the worker consolidates each repo recently written to
-  (`worker::hosted_places`), since a server has no "here". `Dockerfile` + `fly.toml` package it.
+  (`worker::hosted_places`), since a server has no "here". With `MEM_IDLE_EXIT_SECS`
+  it finishes due background work and exits when idle; the host wakes it on the next request. `Dockerfile` + `fly.toml` package it.
 - **`crates/endoxa-ui`** — the viewer's Svelte 5 + Vite SPA in `ui/`, embedded by `build.rs`: it runs
   `npm run build` when `ui/node_modules` exists (`npm ci` once), else embeds a prebuilt `ui/dist` or
   a "UI not built" placeholder. Never fetches. `ENDOXA_UI_SKIP_BUILD=1` skips npm; `MEM_UI_DIR=<dist>`
@@ -179,6 +180,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - ask, forget.
   - mcp: any of the above from `/mcp` has `via: mcp`. A call refused before its tool ran is `mcp`
     (`tool`, `refused`: repo|no_place). `signin` has `ok` and `why` (expired|declined|google|not_allowed).
+  - sleep (a hosted server stopping itself when idle): `up` (seconds it ran), `served` (requests that kept it up).
 - **Sessions and arms.** The session id comes from `MEM_SESSION`, else `CLAUDE_SESSION_ID`, else
   `CLAUDE_CODE_SESSION_ID`. Set `[analytics] experiment = "<name>"` and each session gets the arm
   "on" or "off" from a hash of its id. `MEM_ARM` forces the arm. A feature under A/B test reads
@@ -199,6 +201,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - plan: leads filed, closings that asked for an outcome, resolutions by outcome
   - remember: count, prejudge rejected/unavailable %
   - mcp: calls by tool, refused calls, sign-ins
+  - server: times it slept, hours awake
   - ask and forget counts
 
 Rules when you change `mem`:
