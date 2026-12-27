@@ -163,7 +163,7 @@ belief exists.
 
 Measured on the prejudge: Sonnet and Haiku both take about 5 s per write through `claude -p`, but
 Haiku over-split a fact-with-consequence and mis-tagged context and negatives, so Sonnet is the
-default. Replaying 12 real memories (6 the experiment had flagged as bundles, 6 not), Sonnet
+default (measured again on 2026-12-27 with Haiku 5.5, same answer: [judges.md](judges.md)). Replaying 12 real memories (6 the experiment had flagged as bundles, 6 not), Sonnet
 accepted all 6 singles and rejected 3 of the 6 flagged bundles. It errs toward accepting, which is
 the right direction for a gate.
 
