@@ -9,8 +9,7 @@
 //! Both protocol eras are served: 2026-07-28 (stateless, version and method on every request) and
 //! the `initialize` handshake before it. Answers are always one JSON object, never a stream.
 //!
-//! A cloud session has no checkout to look at from here, so it names its repo. `MEM_ALLOWED_REPOS`
-//! says which ones this store takes, so work that belongs elsewhere can't land in it by accident.
+//! A cloud session has no checkout to look at from here, so it names its repo.
 
 use super::{oauth, Req, Resp, Server};
 use crate::{analytics, client::enc};
@@ -238,9 +237,8 @@ fn tools() -> Value {
     ])
 }
 
-/// The bare name a repo is filed under, if `MEM_ALLOWED_REPOS` takes it. Entries are `owner/name`,
-/// `owner/*`, a bare `name` or `*`. Unset, any repo goes (a server you run for yourself).
-fn repo_id(given: &str, allowed: Option<&str>) -> Result<String, String> {
+/// The bare name a repo is filed under.
+fn repo_id(given: &str) -> Result<String, String> {
     let given = given.trim().trim_end_matches('/').trim_end_matches(".git");
     let given = given.rsplit_once("github.com").map(|(_, p)| p.trim_start_matches(['/', ':'])).unwrap_or(given);
     let (owner, name) = given.rsplit_once('/').unwrap_or(("", given));
@@ -248,18 +246,7 @@ fn repo_id(given: &str, allowed: Option<&str>) -> Result<String, String> {
     if name.is_empty() || !plain(name) || !plain(owner) {
         return Err(format!("`{given}` isn't a repository; pass owner/name"));
     }
-    let Some(list) = allowed else { return Ok(name.to_string()) };
-    let ok = list.split(',').map(str::trim).any(|e| match e.rsplit_once('/') {
-        _ if e == "*" => true,
-        Some((o, "*")) => !owner.is_empty() && o.eq_ignore_ascii_case(owner),
-        Some((o, n)) => o.eq_ignore_ascii_case(owner) && n.eq_ignore_ascii_case(name),
-        None => e.eq_ignore_ascii_case(name),
-    });
-    if ok {
-        return Ok(name.to_string());
-    }
-    let hint = if owner.is_empty() { " If it should be, pass it as owner/name." } else { "" };
-    Err(format!("{given} isn't one of the repositories this memory keeps, so nothing was read or saved.{hint}"))
+    Ok(name.to_string())
 }
 
 /// Run a tool: its text, or what went wrong in words the model can act on. None: no such tool.
@@ -276,8 +263,7 @@ fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>) -
         ev.set("refused", why);
         Some(Err(msg))
     };
-    let allowed = std::env::var("MEM_ALLOWED_REPOS").ok();
-    let repo = match text("repo").map(|x| repo_id(x, allowed.as_deref())).transpose() {
+    let repo = match text("repo").map(repo_id).transpose() {
         Ok(x) => x,
         Err(e) => return refuse("repo", e),
     };
@@ -453,17 +439,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repos_are_filed_by_name_and_checked_by_owner() {
-        let list = Some("dana/*, acme/site, tools");
-        assert_eq!(repo_id("dana/endoxa", list).unwrap(), "endoxa");
-        assert_eq!(repo_id("https://github.com/Dana/endoxa.git", list).unwrap(), "endoxa");
-        assert_eq!(repo_id("git@github.com:acme/site.git", list).unwrap(), "site");
-        assert_eq!(repo_id("tools", list).unwrap(), "tools");
-        assert!(repo_id("acme/other", list).is_err());
-        assert!(repo_id("endoxa", list).unwrap_err().contains("owner/name"));
-        assert!(repo_id("evil/dana/x", list).is_err());
-        assert!(repo_id("a b", None).is_err());
-        assert_eq!(repo_id("any/thing", None).unwrap(), "thing");
-        assert!(repo_id("any/thing", Some("")).is_err(), "an empty list takes nothing");
+    fn repos_are_filed_by_name() {
+        assert_eq!(repo_id("dana/endoxa").unwrap(), "endoxa");
+        assert_eq!(repo_id("https://github.com/Dana/endoxa.git").unwrap(), "endoxa");
+        assert_eq!(repo_id("git@github.com:acme/site.git").unwrap(), "site");
+        assert_eq!(repo_id("tools").unwrap(), "tools");
+        assert!(repo_id("evil/dana/x").is_err());
+        assert!(repo_id("a b").unwrap_err().contains("owner/name"));
     }
 }

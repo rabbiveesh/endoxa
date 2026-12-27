@@ -416,6 +416,8 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     if !also_in.is_empty() {
         md = md.replacen(&format!("scope: {scope}\n"), &format!("scope: {scope}\nalso_in: [{}]\n", also_in.join(", ")), 1);
     }
+    let turn = turn();
+    ev.set("waited", turn.waited.as_millis() as u64);
     memory_store::open(&dir).put(&id, &md).map_err(RememberErr::Io)?;
 
     let hints: Vec<Hint> = supersedes
@@ -695,6 +697,7 @@ pub(crate) enum RecallMiss {
 /// frontier, semantic (or lexical) rank, confidence boost, branch weight, duplicate fold.
 /// `clearance` overrides the configured audience, but only downward.
 pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &str, limit: usize, clearance: Option<u8>) -> Result<RecallOut, RecallMiss> {
+    let _turn = turn();
     let mut reader = gather::Reader::new(dir, &scopes, query, clearance);
     let gather::Read { g, ranks, in_scope } = reader.read(limit).map_err(|e| {
         eprintln!("couldn't read the store: {e}");
@@ -1016,6 +1019,7 @@ pub(crate) enum AskMiss {
 /// `ask`'s core, shared by the CLI and the viewer: recall the neighborhood on this world's
 /// frontier, detect live conflicts in it, and reduce it with the ASK model.
 pub(crate) fn ask_core(dir: &std::path::Path, scopes: &[String], question: &str, limit: usize, world_name: Option<&str>, clearance: Option<u8>) -> Result<AskOut, AskMiss> {
+    let turn = turn();
     let mut reader = gather::Reader::new(dir, scopes, question, clearance);
     let gather::Read { g, ranks, in_scope } = reader.read(limit).map_err(|e| {
         eprintln!("couldn't read the store: {e}");
@@ -1095,6 +1099,7 @@ pub(crate) fn ask_core(dir: &std::path::Path, scopes: &[String], question: &str,
         .or_else(|_| std::env::var("JUDGE_MODEL"))
         .unwrap_or_else(|_| "qwen2.5:7b".into());
     let oll = memory_embed::Ollama::from_env();
+    drop(turn); // the model's answer takes seconds and no memory of ours
     let (answer, error) = match memory_embed::chat_json(&oll.url, &model, ASK_SYSTEM, &ctx) {
         Ok(v) => {
             let strs = |k: &str| -> Vec<String> {
@@ -2655,6 +2660,31 @@ fn load_bridge_insights(dir: &PathBuf) -> HashMap<String, (String, f32)> {
 // --- ranking ---------------------------------------------------------------------------
 
 type Hit = (String, String, String, Option<f32>); // (id, slug, claim, score)
+
+/// How many calls may hold the store in memory at once. Each one loads every belief and vector, so
+/// on a hosted machine with 1 GB a burst of saves would otherwise run it out of memory.
+const TURNS: usize = 2;
+static BUSY: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// A place among the [`TURNS`]; the next call waits until it is dropped. Never take one while
+/// holding one, and never hold one across a model call.
+pub(crate) struct Turn {
+    waited: std::time::Duration,
+}
+
+pub(crate) fn turn() -> Turn {
+    let t = std::time::Instant::now();
+    let held = BUSY.0.lock().unwrap_or_else(|e| e.into_inner());
+    *BUSY.1.wait_while(held, |n| *n >= TURNS).unwrap_or_else(|e| e.into_inner()) += 1;
+    Turn { waited: t.elapsed() }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *BUSY.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        BUSY.1.notify_one();
+    }
+}
 
 /// Vectors are a cache: failing to save them costs another embedding later, nothing else.
 fn keep_vectors(saved: Result<(), String>) {

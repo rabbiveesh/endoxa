@@ -141,6 +141,7 @@ fn fake() -> Fake {
                     assert!(!log.lock().unwrap().iter().any(|(_, b): &(String, String)| b.contains(&jwt)), "{jwt} was sent twice");
                     json!({ "access_token": format!("sk-ant-oat01-{jwt}"), "token_type": "Bearer", "expires_in": if jwt.contains("short") { 20 } else { 600 } })
                 }
+                "/api/embed" => json!({ "embeddings": vec![[0.6, 0.8]; serde_json::from_str::<Value>(&body).unwrap()["input"].as_array().map_or(1, Vec::len)] }),
                 _ => json!({ "stop_reason": "end_turn", "content": [{ "type": "thinking", "thinking": "" }, { "type": "text", "text":
                     r#"{"single_claim": true, "claims": [], "reason": "", "aspects": {"kind": "decision"}, "scopes": ["repo"]}"# }] }),
             }
@@ -155,7 +156,7 @@ fn fake() -> Fake {
 #[test]
 fn a_cloud_session_saves_and_recalls() {
     let sb = Sandbox::new("mcp");
-    let srv = start(&sb, free_port(), &[("MEM_SERVE_TOKEN", "sekrit"), ("MEM_ALLOWED_REPOS", "dana/*")]);
+    let srv = start(&sb, free_port(), &[("MEM_SERVE_TOKEN", "sekrit")]);
     let (p, t) = (srv.1, "sekrit");
 
     let hello = rpc(p, t, "initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "x", "version": "1" } }));
@@ -167,11 +168,11 @@ fn a_cloud_session_saves_and_recalls() {
     let names: Vec<String> = rpc(p, t, "tools/list", json!({})).json["result"]["tools"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap().to_string()).collect();
     assert_eq!(names, ["recall", "expand", "ask", "remember", "rate"]);
 
-    // It has to say where a memory holds, and only the listed repos are taken.
+    // It has to say where a memory holds, in a repo's name.
     let (out, err) = tool(p, t, "remember", json!({ "claim": "The widget cache expires after an hour." }));
     assert!(err && out.contains("everywhere"), "{out}");
-    let (out, err) = tool(p, t, "remember", json!({ "claim": "The widget cache expires after an hour.", "repo": "acme/site" }));
-    assert!(err && out.contains("acme/site"), "{out}");
+    let (out, err) = tool(p, t, "remember", json!({ "claim": "The widget cache expires after an hour.", "repo": "not a repo" }));
+    assert!(err && out.contains("owner/name"), "{out}");
     assert_eq!(std::fs::read_dir(sb.store()).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "md")).count(), 0, "nothing was saved");
 
     let (out, err) = tool(p, t, "remember", json!({ "claim": "The widget cache expires after an hour.", "evidence": "Read off the CDN config.", "repo": "dana/widgets" }));
@@ -205,6 +206,24 @@ fn a_cloud_session_saves_and_recalls() {
     assert_eq!(ev.iter().filter(|e| e["cmd"] == "mcp").map(|e| e["refused"].as_str().unwrap()).collect::<Vec<_>>(), ["no_place", "repo"]);
     let stats = sb.mem(&sb.root, &["stats"]);
     assert!(stats.contains("mcp       1 recalls · 2 expands · 0 asks · 3 memories written · 1 ratings · 2 refused"), "{stats}");
+}
+
+/// Threads that all save at once: every memory lands, and so does every vector.
+#[test]
+fn many_saves_at_once_lose_nothing() {
+    let sb = Sandbox::new("mcp-burst");
+    let fake = fake();
+    let ollama = format!("http://127.0.0.1:{}", fake.port);
+    let srv = start(&sb, free_port(), &[("MEM_SERVE_TOKEN", "sekrit"), ("OLLAMA_URL", &ollama)]);
+    let port = srv.1;
+    let saves: Vec<_> = (0..24).map(|i| std::thread::spawn(move || tool(port, "sekrit", "remember", json!({ "claim": format!("Widget {i} is blue."), "repo": "dana/widgets" })))).collect();
+    for s in saves {
+        let (out, err) = s.join().unwrap();
+        assert!(!err, "{out}");
+    }
+    let cache: Value = serde_json::from_str(&std::fs::read_to_string(sb.store().join(".embeddings.json")).unwrap()).unwrap();
+    assert_eq!(cache["vectors"].as_object().unwrap().len(), 24);
+    assert!(events(&sb).iter().filter(|e| e["cmd"] == "remember").all(|e| e["waited"].is_u64()));
 }
 
 #[test]
@@ -255,7 +274,6 @@ fn hosted_server(sb: &Sandbox, fake: &Fake, port: u16, extra: &[(&str, &str)]) -
     let mut env = vec![
         ("MEM_PUBLIC_URL", base.as_str()),
         ("MEM_SERVE_TOKEN", "sekrit"),
-        ("MEM_ALLOWED_REPOS", "dana/*"),
         ("MEM_ALLOWED_EMAILS", "Dana@example.com"),
         ("MEM_GOOGLE_CLIENT_ID", "gid"),
         ("MEM_GOOGLE_CLIENT_SECRET", "gsecret"),
@@ -388,7 +406,7 @@ fn a_replayed_refresh_token_or_a_dropped_address_ends_the_sign_in() {
 #[test]
 fn hosting_needs_all_of_its_settings() {
     let sb = Sandbox::new("mcp-config");
-    let full = [("MEM_SERVE_TOKEN", "t"), ("MEM_ALLOWED_REPOS", "*"), ("MEM_ALLOWED_EMAILS", "a@b.c"), ("MEM_GOOGLE_CLIENT_ID", "i"), ("MEM_GOOGLE_CLIENT_SECRET", "s")];
+    let full = [("MEM_SERVE_TOKEN", "t"), ("MEM_ALLOWED_EMAILS", "a@b.c"), ("MEM_GOOGLE_CLIENT_ID", "i"), ("MEM_GOOGLE_CLIENT_SECRET", "s")];
     for missing in full.map(|f| f.0) {
         let out = sb.cmd(&sb.root).env("MEM_PUBLIC_URL", "https://m.example").envs(full.into_iter().filter(|f| f.0 != missing)).args(["serve", "--port", "0"]).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{missing}");

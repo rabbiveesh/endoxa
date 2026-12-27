@@ -700,11 +700,25 @@ mod tests {
 
 /// Save the vector cache: JSON (durable/committable) + the binary sidecar (fast reload).
 pub fn save_cache(dir: &Path, model: &str, cache: &HashMap<String, Vec<f32>>) {
-    let vectors: serde_json::Map<String, Value> =
-        cache.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-    let doc = json!({ "model": model, "vectors": vectors });
-    let _ = std::fs::write(dir.join(".embeddings.json"), doc.to_string());
+    let _ = save_json(&dir.join(".embeddings.json"), model, cache);
     let _ = save_bin(&dir.join(".embeddings.bin"), model, cache);
+}
+
+/// Written vector by vector: the whole document as one JSON value takes ten times its size in
+/// memory. Renamed into place, so a reader never sees half of it.
+fn save_json(path: &Path, model: &str, cache: &HashMap<String, Vec<f32>>) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+    write!(w, "{{\"model\":{},\"vectors\":{{", json!(model))?;
+    let mut ids: Vec<&String> = cache.keys().collect();
+    ids.sort();
+    for (i, id) in ids.into_iter().enumerate() {
+        write!(w, "{}{}:", if i > 0 { "," } else { "" }, json!(id))?;
+        serde_json::to_writer(&mut w, &cache[id])?;
+    }
+    w.write_all(b"}}")?;
+    w.flush()?;
+    std::fs::rename(&tmp, path)
 }
 
 // Sidecar format (little-endian, length-prefixed; no alignment games):
@@ -727,7 +741,7 @@ fn save_bin(path: &Path, model: &str, cache: &HashMap<String, Vec<f32>>) -> std:
         }
     }
     // write-then-rename so a killed process never leaves a truncated sidecar in place
-    let tmp = path.with_extension("bin.tmp");
+    let tmp = path.with_extension(format!("bin.{}.tmp", std::process::id()));
     std::fs::write(&tmp, &buf)?;
     std::fs::rename(&tmp, path)
 }
