@@ -435,6 +435,11 @@ fn find_jwt(text: &str) -> Option<&str> {
 
 /// Chat via the Claude API, signed in by [`anthropic_auth`]. `ANTHROPIC_BASE_URL` overrides the
 /// host, `ANTHROPIC_EFFORT` (low…max) sets the effort; unset leaves the model's default.
+/// How long one Claude API call may take. A server whose callers give up sooner sets `MEM_CHAT_SECS`.
+fn chat_secs() -> u32 {
+    env("MEM_CHAT_SECS").and_then(|s| s.parse().ok()).unwrap_or(120)
+}
+
 fn anthropic_chat_json(model: &str, system: &str, user: &str) -> Result<Value, String> {
     let auth = anthropic_auth()?;
     let mut body = json!({
@@ -448,7 +453,7 @@ fn anthropic_chat_json(model: &str, system: &str, user: &str) -> Result<Value, S
     }
     let mut headers = vec![("Content-Type", "application/json"), ("anthropic-version", "2026-10-21")];
     headers.extend(auth.iter().map(|(k, v)| (*k, v.as_str())));
-    let (status, text) = http_request("POST", &anthropic_url("/v1/messages"), &headers, Some(&body.to_string()), 120)?;
+    let (status, text) = http_request("POST", &anthropic_url("/v1/messages"), &headers, Some(&body.to_string()), chat_secs())?;
     if status == 401 {
         // Revoked early, or the rule changed: the next call signs in again.
         *ACCESS.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -701,6 +706,18 @@ mod tests {
 /// Save the vector cache: JSON (durable/committable) + the binary sidecar (fast reload).
 pub fn save_cache(dir: &Path, model: &str, cache: &HashMap<String, Vec<f32>>) {
     let _ = save_json(&dir.join(".embeddings.json"), model, cache);
+    let _ = save_bin(&dir.join(".embeddings.bin"), model, cache);
+}
+
+/// [`save_cache`] after a few additions. The sidecar takes milliseconds to write, and as the newer of
+/// the two it is what the next load reads; the JSON takes most of the time and follows within ten
+/// minutes of writing.
+pub fn save_cache_soon(dir: &Path, model: &str, cache: &HashMap<String, Vec<f32>>) {
+    let json = dir.join(".embeddings.json");
+    let fresh = std::fs::metadata(&json).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e.as_secs() < 600);
+    if !fresh {
+        let _ = save_json(&json, model, cache);
+    }
     let _ = save_bin(&dir.join(".embeddings.bin"), model, cache);
 }
 

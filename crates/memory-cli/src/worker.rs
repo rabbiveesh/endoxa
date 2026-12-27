@@ -437,6 +437,9 @@ pub fn note_writes_and_kick(dir: &Path, n: usize) {
         save_state(dir, &s);
         s
     }; // lock released before the (slower) spawn
+    if crate::backlog::on() {
+        return; // a server judges once the new memories are embedded (`backlog::start`)
+    }
     let w = crate::load_settings().worker;
     if worker_allowed(&w) && consolidate_due(&s, &w, epoch_now()) {
         let _ = spawn_detached(dir);

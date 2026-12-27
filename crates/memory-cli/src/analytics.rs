@@ -463,6 +463,12 @@ struct Group {
     mcp: [usize; 7], // over MCP: recalls, expands, asks, memories written, ratings, refused calls, sign-ins
     sleeps: usize,  // times a hosted server stopped itself when idle
     awake: u64,     // ... and the seconds it had been up
+    busy: usize,         // calls a server turned away, too many at once
+    again: usize,        // saves of what was already on file
+    by_words: usize,     // recalls over MCP that had no vector for the query
+    embedded: u64,       // memories a server embedded after answering
+    embed_ms: u64,
+    embed_failed: usize, // times the model didn't answer it
     claude_signins: [usize; 2], // sign-ins to the Claude API as a Fly machine, at startup: all, failed
     floor_on: usize,     // recalls that ran with a score floor
     floor_empty: usize,  // ... and came back "nothing on file"
@@ -620,7 +626,15 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 g.mcp[i] += 1;
             }
         }
+        g.busy += usize::from(e["busy"] == true);
+        g.again += usize::from(e["again"] == true);
+        g.by_words += usize::from(e["cmd"] == "recall" && e["mode"] == "lexical" && e["via"] == "mcp");
         match e["cmd"].as_str().unwrap_or("") {
+            "embed" => {
+                g.embedded += e["embedded"].as_u64().unwrap_or(0);
+                g.embed_ms += e["ms"].as_u64().unwrap_or(0);
+                g.embed_failed += usize::from(e["failed"] == true);
+            }
             "claude_signin" => {
                 g.claude_signins[0] += 1;
                 g.claude_signins[1] += usize::from(e["ok"] == false);
@@ -629,6 +643,9 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 g.sleeps += 1;
                 g.awake += e["up"].as_u64().unwrap_or(0);
             }
+            // Turned away, or already on file: not a recall that found nothing, nor a memory written.
+            "recall" | "remember" if e["busy"] == true => {}
+            "remember" if e["again"] == true => {}
             "recall" => {
                 g.recalls += 1;
                 g.recall_ms.push(e["ms"].as_u64().unwrap_or(0));
@@ -833,6 +850,12 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
         }
         if g.sleeps > 0 {
             println!("  server    slept {} times · {:.1} hours awake before that", g.sleeps, g.awake as f64 / 3600.0);
+        }
+        if g.busy + g.embed_failed > 0 || g.embedded > 0 {
+            println!(
+                "  load      {} call(s) turned away busy · {} repeated save(s) · {} recall(s) by words only · {} memories embedded afterwards in {:.0}s · model failed {} times",
+                g.busy, g.again, g.by_words, g.embedded, g.embed_ms as f64 / 1000.0, g.embed_failed
+            );
         }
         if g.claude_signins[0] > 0 {
             println!("  claude    signed in as the Fly machine at {} starts · {} failed", g.claude_signins[0] - g.claude_signins[1], g.claude_signins[1]);

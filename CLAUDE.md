@@ -87,6 +87,10 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   (grants hashed in `.oauth.json`), and the worker consolidates each repo recently written to
   (`worker::hosted_places`), since a server has no "here". With `MEM_IDLE_EXIT_SECS`
   it finishes due background work and exits when idle; the host wakes it on the next request. `Dockerfile` + `fly.toml` package it.
+- **Load on a server** (`src/backlog.rs`): a call that can't get a turn in 2 s is told the server is busy and
+  whether its save was stored; saves are embedded after the answer; a repeated save stores nothing new.
+  `scripts/load-hosted.py <mem>` replays 44 sessions under Fly's CPU quota (needs root): run it before and after
+  any change to how a server saves or recalls.
 - **`crates/endoxa-ui`** — the viewer's Svelte 5 + Vite SPA in `ui/`, embedded by `build.rs`: it runs
   `npm run build` when `ui/node_modules` exists (`npm ci` once), else embeds a prebuilt `ui/dist` or
   a "UI not built" placeholder. Never fetches. `ENDOXA_UI_SKIP_BUILD=1` skips npm; `MEM_UI_DIR=<dist>`
@@ -173,7 +177,10 @@ better instead of guessing, so **anything a change does that could matter must b
   - expand: `id`, `neighbors`, `from` (hit|neighbor|cold), `rank`, `depth`, `recall`.
     These chain into drill-downs.
   - remember: `scope`, `kind`, `prejudge` (accepted|rejected|unavailable), `linked`, `supersedes`,
-    `waited` (ms in line for `turn()`, which lets two calls at a time hold the store in memory).
+    `waited` (ms in line for its turns), `again` (the same memory was already on file, so nothing was written).
+  - `busy` on a recall, remember or ask: a server turned it away (`backlog.rs`). `mem stats` counts it as neither
+    a recall nor a memory written.
+  - embed (a server's vectors for saved memories, made after the answer): `embedded`, `failed`.
   - rate: `recall`, `labels` [{rank,id,label}], `verdict`, `note`.
   - hook: `event`, `fired`, `held`, `chars`, plus per feature; the plan hook adds `leads` (lead ids
     filed by this call) and `asked` (lead ids whose closing asked what came of it).
@@ -207,6 +214,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - remember: count, prejudge rejected/unavailable %
   - mcp: calls by tool, refused calls, sign-ins
   - server: times it slept, hours awake
+  - load: calls turned away busy, repeated saves, recalls by words only, memories embedded afterwards, model failures
   - claude: startup sign-ins as the Fly machine, failures
   - ask and forget counts
 
