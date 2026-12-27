@@ -126,8 +126,14 @@ impl Store for Files {
         memory_embed::load_cache(&self.0, model)
     }
     fn save_vectors(&self, model: &str, all: &HashMap<Id, Vec<f32>>, new: &[Id]) -> Result<()> {
+        // The file is rewritten whole, so writers in one process take turns, and each adds its own
+        // vectors to what is there now: `all` may be older than the last writer's.
+        static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         if !new.is_empty() {
-            memory_embed::save_cache(&self.0, model, all);
+            let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+            let mut now = self.vectors(model);
+            now.extend(new.iter().filter_map(|id| Some((id.clone(), all.get(id)?.clone()))));
+            memory_embed::save_cache(&self.0, model, &now);
         }
         Ok(())
     }

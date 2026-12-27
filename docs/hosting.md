@@ -25,9 +25,6 @@ There is no delete. A memory can be superseded over MCP, and the old one stays o
   `owner/name`, and `branch` when it is on one. Memories are filed under the repo's bare name, as
   they are locally. A save goes to the repo unless the session names a branch, because cloud
   branches come and go. With no repo it must say `everywhere: true`.
-- **Which repos.** `MEM_ALLOWED_REPOS` lists what this store takes: `owner/*`, `owner/name`, a bare
-  `name`, or `*`. A call that names any other repo is refused, and nothing is read or saved. It
-  can't catch a session that leaves the repo out, or misstates it.
 
 ## Sign-in
 
@@ -48,7 +45,6 @@ opens `/authorize`; you see which app is asking, continue to Google, and only an
 |---|---|
 | `MEM_PUBLIC_URL` | the https origin the server is reached at. Setting it turns hosting on, and the server won't start until the rest are set |
 | `MEM_ALLOWED_EMAILS` | who may sign in, comma-separated |
-| `MEM_ALLOWED_REPOS` | which repos it takes |
 | `MEM_GOOGLE_CLIENT_ID`, `MEM_GOOGLE_CLIENT_SECRET` | the Google OAuth client |
 | `MEM_SERVE_TOKEN` | a long random string for the viewer, the API and `mem` clients |
 | `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID` | sign in to the Claude API as this Fly machine, with no key (see [below](#signing-in-to-claude)). `ANTHROPIC_WORKSPACE_ID` too, if the rule covers more than one workspace |
@@ -72,7 +68,7 @@ If the sign-in to Claude fails or the account is out of credit, saves still work
    ```
    fly apps create <app>
    fly secrets set --stage MEM_GOOGLE_CLIENT_ID=… MEM_GOOGLE_CLIENT_SECRET=… \
-     MEM_ALLOWED_EMAILS=… 'MEM_ALLOWED_REPOS=<you>/*' \
+     MEM_ALLOWED_EMAILS=… \
      MEM_SERVE_TOKEN=$(openssl rand -hex 32)
    fly deploy --ha=false
    ```
@@ -171,6 +167,11 @@ ollama and the model hold about 350 MB. Fly's shared CPUs burst to full speed an
 [6.25% per vCPU](https://docs.fly.io/machines/cpu-performance) once a burst balance runs out. On
 `shared-cpu-2x` that makes a recall's embedding about 0.7 s at worst, and it takes more than 5,000
 recalls an hour to stay there.
+
+**Many sessions at once.** Two calls at a time hold the store in memory and the rest wait their
+turn; waiting for the judge takes no turn. With 1,457 memories, stand-in models and 2 cores, 69 saves
+at the same moment took 10 s and `mem` peaked at 133 MB. `waited` on a `remember` event is the time
+it spent in line, in ms.
 
 ## Trying it locally
 

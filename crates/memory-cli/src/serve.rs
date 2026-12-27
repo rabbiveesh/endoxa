@@ -70,10 +70,6 @@ pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<Stri
             eprintln!("MEM_PUBLIC_URL is set, so the viewer and API need MEM_SERVE_TOKEN=<a long random string>: sign-in only covers /mcp.");
             std::process::exit(2);
         }
-        if std::env::var("MEM_ALLOWED_REPOS").is_err() {
-            eprintln!("MEM_PUBLIC_URL is set, so say which repositories this store takes: MEM_ALLOWED_REPOS=owner/*,owner/name (or * for any).");
-            std::process::exit(2);
-        }
     }
     if let Some(w) = &world {
         match crate::worlds::load(&crate::store_dir()) {
@@ -772,6 +768,7 @@ fn api_beliefs(r: &Req) -> Resp {
 }
 
 fn api_belief(r: &Req, reference: &str) -> Resp {
+    let _turn = crate::turn();
     let l = match lens(r) {
         Ok(l) => l,
         Err(e) => return e,

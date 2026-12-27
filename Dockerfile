@@ -28,12 +28,14 @@ COPY --from=ollama /usr/lib/ollama /usr/lib/ollama
 COPY --from=ollama /root/.ollama/models /models
 COPY --from=mem /src/target/release/mem /usr/local/bin/mem
 COPY deploy/start.sh /usr/local/bin/start
+# MALLOC_ARENA_MAX: each request has its own thread, and glibc would keep freed memory for each.
 # The model stays loaded (-1m = no limit), so no recall waits for it to load.
 ENV MEMORY_DIR=/data/beliefs \
     OLLAMA_MODELS=/models \
     OLLAMA_HOST=127.0.0.1:11434 \
     OLLAMA_URL=http://127.0.0.1:11434 \
     MEM_EMBED_KEEP_ALIVE=-1m \
-    MEM_AUTHOR=owner
+    MEM_AUTHOR=owner \
+    MALLOC_ARENA_MAX=2
 EXPOSE 8080
 CMD ["sh", "/usr/local/bin/start"]

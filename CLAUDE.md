@@ -81,7 +81,7 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
 - **`/mcp`** (`src/serve/mcp.rs`, `src/serve/oauth.rs`, `docs/hosting.md`): the hosted store for Claude's
   cloud sessions. Five tools (recall, expand, ask, remember, rate; no delete), each a synthesized
   request to the viewer API's own handler with `X-Mem-Via: mcp`, so nothing about storage or ranking
-  lives there. The caller names `repo` (`owner/name`, checked against `MEM_ALLOWED_REPOS`) and
+  lives there. The caller names `repo` (`owner/name`) and
   `branch`. `MEM_PUBLIC_URL` = hosted: Google sign-in for `MEM_ALLOWED_EMAILS`, our own OAuth server
   (grants hashed in `.oauth.json`), and the worker consolidates each repo recently written to
   (`worker::hosted_places`), since a server has no "here". With `MEM_IDLE_EXIT_SECS`
@@ -171,7 +171,8 @@ better instead of guessing, so **anything a change does that could matter must b
     `top` is the first hit's plain cosine.
   - expand: `id`, `neighbors`, `from` (hit|neighbor|cold), `rank`, `depth`, `recall`.
     These chain into drill-downs.
-  - remember: `scope`, `kind`, `prejudge` (accepted|rejected|unavailable), `linked`, `supersedes`.
+  - remember: `scope`, `kind`, `prejudge` (accepted|rejected|unavailable), `linked`, `supersedes`,
+    `waited` (ms in line for `turn()`, which lets two calls at a time hold the store in memory).
   - rate: `recall`, `labels` [{rank,id,label}], `verdict`, `note`.
   - hook: `event`, `fired`, `held`, `chars`, plus per feature; the plan hook adds `leads` (lead ids
     filed by this call) and `asked` (lead ids whose closing asked what came of it).
