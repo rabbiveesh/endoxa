@@ -51,7 +51,10 @@ opens `/authorize`; you see which app is asking, continue to Google, and only an
 | `MEM_ALLOWED_REPOS` | which repos it takes |
 | `MEM_GOOGLE_CLIENT_ID`, `MEM_GOOGLE_CLIENT_SECRET` | the Google OAuth client |
 | `MEM_SERVE_TOKEN` | a long random string for the viewer, the API and `mem` clients |
-| `ANTHROPIC_API_KEY` | for judging, with `*_MODEL=anthropic:sonnet` (or `haiku`, `opus`, a full model id). `ANTHROPIC_EFFORT` sets the effort |
+| `ANTHROPIC_API_KEY` | for judging. `fly.toml` uses `anthropic:sonnet` for the check on each save (`PREJUDGE_MODEL`) and for `ask` (`ASK_MODEL`), and `anthropic:haiku` for the background passes (`JUDGE_MODEL`, `SWEEP_MODEL`); `opus` or a full model id works too. `ANTHROPIC_EFFORT` sets the effort |
+
+A save costs about one cent in model calls with that split ($0.007 to $0.011, measured through
+Claude Code rather than this server), so $200 covers roughly 600 to 900 saves a day.
 
 If the key is missing or out of credit, saves still work: they skip the one-claim check and say so.
 

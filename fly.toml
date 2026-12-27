@@ -6,10 +6,11 @@ primary_region = "iad"
 
 [env]
   MEM_PUBLIC_URL = "https://endoxa-memory.fly.dev"
-  # Every model call goes to the Claude API. Swap sonnet for haiku to spend about a twentieth.
+  # Every model call goes to the Claude API. Saves are checked by Sonnet, because Haiku rejects good
+  # memories there; Haiku is good enough for the background passes and costs about a twentieth.
   PREJUDGE_MODEL = "anthropic:sonnet"
-  JUDGE_MODEL = "anthropic:sonnet"
-  SWEEP_MODEL = "anthropic:sonnet"
+  JUDGE_MODEL = "anthropic:haiku"
+  SWEEP_MODEL = "anthropic:haiku"
   ASK_MODEL = "anthropic:sonnet"
 
 # One machine, always on: the store is files on one volume, and a stopped machine would make the
