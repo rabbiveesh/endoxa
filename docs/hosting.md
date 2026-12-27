@@ -177,10 +177,22 @@ ollama and the model hold about 350 MB. Fly's shared CPUs burst to full speed an
 `shared-cpu-2x` that makes a recall's embedding about 0.7 s at worst, and it takes more than 5,000
 recalls an hour to stay there.
 
-**Many sessions at once.** Two calls at a time hold the store in memory and the rest wait their
-turn; waiting for the judge takes no turn. With 1,457 memories, stand-in models and 2 cores, 69 saves
-at the same moment took 10 s and `mem` peaked at 133 MB. `waited` on a `remember` event is the time
-it spent in line, in ms.
+**Many sessions at once.** A server stores a save first and embeds it afterwards, one memory at a time,
+giving way to recalls; what is left to embed is whatever has no vector, so a restart picks it up. A call that
+can't get a turn within 2 s is told the server is busy and whether its save was stored. The same memory saved
+again (a retry) is answered with the one on file. A recall that waits 3 s for its query's vector matches on
+words instead and says so.
+
+`scripts/load-hosted.py <mem binary>` replays 44 sessions with 1,900 memories on file, under the CPU quota
+of a throttled `shared-cpu-2x`, with stand-ins for nomic (0.3 CPU seconds a text) and the judge (2.5 s):
+
+| | save p50 / p95 / max | recall p50 / p95 / max | |
+|---|---|---|---|
+| 589 saves, 304 recalls in 21 minutes | 3.0 / 4.2 / 4.9 s | 3.4 / 4.2 / 4.7 s | none turned away, lost or stored twice |
+| 3 s between calls instead of 25 | 3.5 / 6.0 / 6.9 s | 1.9 / 6.4 / 7.2 s | 11 turned away, all saved on retry |
+| server killed half way | 3.1 / 4.2 / 4.7 s | 3.4 / 4.5 / 5.3 s | no accepted save lost |
+
+What it costs: while throttled, 85% of those recalls matched on words only. The script lists what it doesn't cover.
 
 ## Trying it locally
 

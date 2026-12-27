@@ -2,7 +2,7 @@
 """Load test for the hosted store: many sessions saving and recalling over /mcp at once, on a machine
 that is only given Fly's share of the CPU. It replays what jammed the live server on 2026-12-27.
 
-    sudo scripts/load-hosted.py target/release/mem            # about 15 minutes
+    sudo scripts/load-hosted.py target/release/mem            # about 20 minutes
     sudo scripts/load-hosted.py target/release/mem --quick    # about 6
 
 Exits 1 when a caller was left hanging, a save was lost or stored twice, or recalls were too slow.
@@ -105,7 +105,8 @@ class Machine:
         base, last, t, tight = self.vcpus / 16, self.used(), time.time(), False
         while True:
             time.sleep(0.2)
-            u, n = self.used(), time.time()
+            try: u, n = self.used(), time.time()
+            except OSError: return  # the run is over
             self.balance = min(500, self.balance + base * (n - t) - (u - last))
             if tight: self.starved += n - t
             last, t = u, n
@@ -155,9 +156,10 @@ def main():
     p.add_argument("--judge", type=float, default=2.5, help="seconds the judge takes")
     p.add_argument("--store", type=int, default=1900)
     p.add_argument("--restart", action="store_true", help="kill the server half way and start it again")
+    p.add_argument("--minutes", type=float, default=30, help="give up on what isn't saved by then")
     p.add_argument("--quick", action="store_true")
     a = p.parse_args()
-    if a.quick: a.burst /= 3
+    if a.quick: a.burst, a.minutes = a.burst / 3, a.minutes / 3
     random.seed(1)
     root = tempfile.mkdtemp(prefix="mem-load-")
     store = f"{root}/store"
@@ -190,6 +192,7 @@ def main():
 
     def tell(kind, tool, args):
         for attempt in range(8):
+            if time.time() > t0 + a.minutes * 60: return False
             h, s = call(tool, args)
             with lock:
                 how[f"{kind} {h}"] += 1
