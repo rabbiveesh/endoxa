@@ -198,13 +198,22 @@ fn an_overloaded_server_shows_in_its_stats() {
         r#""cmd":"remember","again":true,"ms":30"#,
         r#""cmd":"embed","embedded":3,"ms":4000"#,
         r#""cmd":"embed","failed":true,"ms":0"#,
+        r#""cmd":"accept","stored":"yes","state":"checking","ms":4000"#,
+        r#""cmd":"accept","stored":"no","busy":true,"ms":2000"#,
+        r#""cmd":"remember","retry":true,"ms":100"#,
+        r#""cmd":"remember","recheck":true,"ms":100"#,
+        r#""cmd":"job_failed","kind":"check","tries":1,"ms":0"#,
+        r#""cmd":"link","edges":2,"ok":true,"ms":10"#,
+        r#""cmd":"cleanup","ok":true,"swept":40,"pairs":3,"stale":1,"bridges":0,"rechecked":2,"split":1,"ms":10"#,
     ] {
         lines += &format!("{{\"at\":\"2026-12-27T00:00:00.000Z\",\"t\":{t},{e}}}\n");
     }
     std::fs::write(&log, lines).unwrap();
     let out = sb.mem(&[], &["stats", "--by", "arm"]);
-    assert!(out.contains("2 call(s) turned away busy · 1 repeated save(s)"), "{out}");
+    assert!(out.contains("3 call(s) turned away busy · 1 repeated save(s)"), "{out}");
     assert!(out.contains("3 memories embedded afterwards in 4s · model failed 1 times"), "{out}");
+    assert!(out.contains("1 stored first · 1 not stored · 1 answered before the check was done · 1 linked with 2 edge(s) · 1 job tries failed"), "{out}");
+    assert!(out.contains("1 run(s), 0 stopped early · 40 memories looked at · 3 pairs judged, 1 stale · 0 connections · 2 checked late, 1 split"), "{out}");
     // A call that was turned away recalled and saved nothing.
     assert!(out.contains("remember  1") && !out.contains("recall    1"), "{out}");
 }

@@ -135,6 +135,7 @@ pub(super) fn answer(s: &Save) -> Resp {
     }
     v["save"] = json!(save_ref(s.id));
     v["state"] = json!(s.state);
+    v["task"] = json!(task_id(s));
     let status = match s.state.as_str() {
         "checking" => 202,
         "split" | "returned" => 422,
@@ -146,6 +147,23 @@ pub(super) fn answer(s: &Save) -> Resp {
 
 pub fn save_ref(id: i64) -> String {
     format!("s{id}")
+}
+
+/// The name a client polls a save under. The hash in it can't be guessed.
+fn task_id(s: &Save) -> String {
+    format!("{}-{}", save_ref(s.id), &s.key[..s.key.len().min(24)])
+}
+
+/// The save a client polls for, with when it was accepted: `Ok(None)` if there is no such one.
+pub(super) fn task(q: &dyn Queue, id: &str) -> Result<Option<Save>, String> {
+    let Some(n) = id.split('-').next().and_then(save_id) else { return Ok(None) };
+    Ok(q.save(n)?.filter(|s| task_id(s) == id))
+}
+
+/// The slug a save says it replaces.
+pub(super) fn replaces(s: &Save) -> Option<String> {
+    let sent: Value = serde_json::from_str(&s.req).ok()?;
+    sent["body"]["supersedes"].as_str().map(String::from)
 }
 
 fn save_id(s: &str) -> Option<i64> {

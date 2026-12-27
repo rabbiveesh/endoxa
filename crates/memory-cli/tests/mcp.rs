@@ -166,7 +166,7 @@ fn a_cloud_session_saves_and_recalls() {
     let note = http(p, "POST", "/mcp", &[("Authorization", "Bearer sekrit")], r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
     assert_eq!((note.status, note.text.as_str()), (202, ""));
     let names: Vec<String> = rpc(p, t, "tools/list", json!({})).json["result"]["tools"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap().to_string()).collect();
-    assert_eq!(names, ["recall", "expand", "ask", "remember", "rate"]);
+    assert_eq!(names, ["recall", "expand", "ask", "remember", "rate", "status"]);
 
     // It has to say where a memory holds, in a repo's name.
     let (out, err) = tool(p, t, "remember", json!({ "claim": "The widget cache expires after an hour." }));

@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 struct Model {
     url: String,
     down: Arc<AtomicBool>,
+    /// What was uploaded: it is the bucket too.
+    put: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
 }
 
 fn model() -> Model {
@@ -24,9 +26,11 @@ fn model() -> Model {
     let url = format!("http://{}", l.local_addr().unwrap());
     let down = Arc::new(AtomicBool::new(false));
     let off = Arc::clone(&down);
+    let put: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Arc::default();
+    let kept = Arc::clone(&put);
     std::thread::spawn(move || {
         for mut s in l.incoming().flatten() {
-            let off = Arc::clone(&off);
+            let (off, kept) = (Arc::clone(&off), Arc::clone(&kept));
             std::thread::spawn(move || {
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let (mut path, mut len) = (String::new(), 0);
@@ -46,6 +50,9 @@ fn model() -> Model {
                 let _ = r.read_exact(&mut body);
                 if off.load(SeqCst) {
                     return;
+                }
+                if path.starts_with("/copies/") && len > 0 {
+                    kept.lock().unwrap().push((path.clone(), body.clone()));
                 }
                 let v: Value = serde_json::from_slice(&body).unwrap_or_default();
                 let out = if path.contains("embed") {
@@ -78,7 +85,7 @@ fn model() -> Model {
             });
         }
     });
-    Model { url, down }
+    Model { url, down, put }
 }
 
 /// A way to the database that can be cut.
@@ -167,6 +174,7 @@ impl World {
     fn run(&self, args: &[&str]) -> String {
         let mut cmd = self.sb.cmd(&self.sb.root);
         cmd.env("MEM_DATABASE_URL", &self.url).env("MEM_DATABASE_SCHEMA", &self.schema).env("OLLAMA_URL", &self.model.url).env("NO_PROXY", "127.0.0.1");
+        cmd.env("AWS_ENDPOINT_URL_S3", &self.model.url).env("BUCKET_NAME", "copies").env("AWS_ACCESS_KEY_ID", "k").env("AWS_SECRET_ACCESS_KEY", "s");
         for k in ["PREJUDGE_MODEL", "JUDGE_MODEL"] {
             cmd.env(k, "fake");
         }
@@ -393,6 +401,19 @@ fn the_daily_clean_up_finds_what_went_stale_and_what_was_never_checked() {
     assert_eq!(w.sql("SELECT count(*) FROM edges WHERE kind = 'supersedes'"), 1);
     assert!(w.sql("SELECT count(*) FROM edges WHERE kind = 'analogous'") > 0, "{out}");
     assert_eq!(w.sql("SELECT count(*) FROM saves WHERE result->>'prejudge' = 'unavailable'"), 0);
+    // The copy opens as an ordinary store.
+    let (name, tar) = w.model.put.lock().unwrap().pop().expect("nothing was uploaded");
+    assert!(name.ends_with(".tgz"), "{name}");
+    let there = w.sb.root.join("copy");
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("s.tgz"), tar).unwrap();
+    assert!(std::process::Command::new("tar").current_dir(&there).args(["-xzf", "s.tgz"]).status().unwrap().success());
+    let g = memory_store::load(&there.join("beliefs")).unwrap();
+    assert!(g.by_id("b_01").is_some() && g.content().count() == 3, "{}", g.content().count());
+    let srv = w.start(&[]);
+    let (out, err) = tool(srv.1, "status", json!({}));
+    assert!(!err && out.starts_with("All is well."), "{out}");
+    drop(srv);
     w.age();
     let pairs = w.sql("SELECT count(*) FROM notes WHERE name LIKE 'sweep/%'");
     let edges = w.sql("SELECT count(*) FROM edges WHERE kind = 'supersedes'");
@@ -400,4 +421,42 @@ fn the_daily_clean_up_finds_what_went_stale_and_what_was_never_checked() {
     assert_eq!(w.sql("SELECT count(*) FROM edges WHERE kind = 'supersedes'"), edges);
     assert!(w.sql("SELECT count(*) FROM notes WHERE name LIKE 'sweep/%'") >= pairs);
     assert_eq!(w.sql("SELECT count(*) FROM jobs"), 0);
+}
+
+#[test]
+fn a_late_rejection_reaches_a_client_that_polls() {
+    let Some(w) = World::new("task") else { return };
+    let srv = w.start(&[("MEM_SAVE_WAIT_SECS", "0.3")]);
+    let ask = |method: &str, name: &str, mut params: Value, tasks: bool| -> Value {
+        params["_meta"] = json!({ "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": if tasks { json!({ "extensions": { "io.modelcontextprotocol/tasks": {} } }) } else { json!({}) } });
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
+        let mut s = TcpStream::connect(("127.0.0.1", srv.1)).unwrap();
+        write!(s, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: {method}\r\nMcp-Name: {name}\r\nContent-Length: {}\r\n\r\n{body}", srv.1, body.len()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        serde_json::from_str(out.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let claim = |c: &str| json!({ "name": "remember", "arguments": { "claim": c, "repo": "dana/widgets" } });
+    assert!(ask("server/discover", "", json!({}), true)["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"].is_object());
+    let v = ask("tools/call", "remember", claim("The slow bundle."), true);
+    let r = &v["result"];
+    assert_eq!((&r["resultType"], &r["status"]), (&json!("task"), &json!("working")), "{v}");
+    let id = r["taskId"].as_str().unwrap().to_string();
+    let t = Instant::now();
+    let done = loop {
+        let v = ask("tasks/get", &id, json!({ "taskId": id }), true);
+        assert_eq!(v["result"]["resultType"], "complete", "{v}");
+        if v["result"]["status"] == "completed" {
+            break v["result"]["result"].clone();
+        }
+        assert!(t.elapsed() < Duration::from_secs(15), "{v}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert!(done["isError"] == true && done["content"][0]["text"].as_str().unwrap().contains("The slow bundle. One."), "{done}");
+    // Only the whole name finds it, and calling it off changes nothing about what is stored.
+    assert_eq!(ask("tasks/get", "s1-guess", json!({ "taskId": "s1-guess" }), true)["error"]["code"], -32602);
+    assert_eq!(ask("tasks/cancel", &id, json!({ "taskId": id }), true)["result"]["resultType"], "complete");
+    // A client without the extension is told in words.
+    let v = ask("tools/call", "remember", claim("The slow widget."), false);
+    assert!(v["result"]["content"][0]["text"].as_str().unwrap().contains("still being checked"), "{v}");
 }

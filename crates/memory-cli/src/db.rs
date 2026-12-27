@@ -83,24 +83,39 @@ fn run(action: DbCmd, ev: &mut crate::analytics::Event) -> Result<(), String> {
             }
         }
         DbCmd::Export { dir } => {
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            if std::fs::read_dir(&dir).map_err(|e| e.to_string())?.next().is_some() {
-                return Err(format!("{} isn't empty", dir.display()));
-            }
-            let files = Files(dir.clone());
-            let texts = db.texts()?;
-            for (id, md) in &texts {
-                files.put(id, md)?;
-            }
-            let vectors = db.vectors(&model);
-            let ids: Vec<String> = vectors.keys().cloned().collect();
-            files.save_vectors(&model, &vectors, &ids)?;
-            export_side(&db, &dir)?;
-            ev.set("beliefs", texts.len());
-            println!("exported {} belief(s) and {} vector(s) to {}", texts.len(), ids.len(), dir.display());
+            let (beliefs, vectors) = export(&dir)?;
+            ev.set("beliefs", beliefs);
+            println!("exported {beliefs} belief(s) and {vectors} vector(s) to {}", dir.display());
         }
     }
     Ok(())
+}
+
+/// Write the whole store out as files, into an empty or new directory: (beliefs, vectors).
+#[cfg(feature = "postgres")]
+pub fn export(dir: &std::path::Path) -> Result<(usize, usize), String> {
+    use memory_store::{pg, Files, Store};
+    let db = pg::shared(&memory_store::url().ok_or("no database")?)?;
+    let model = memory_embed::Embedder::from_env().model().to_string();
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    if std::fs::read_dir(dir).map_err(|e| e.to_string())?.next().is_some() {
+        return Err(format!("{} isn't empty", dir.display()));
+    }
+    let files = Files(dir.to_path_buf());
+    let texts = db.texts()?;
+    for (id, md) in &texts {
+        files.put(id, md)?;
+    }
+    let vectors = db.vectors(&model);
+    let ids: Vec<String> = vectors.keys().cloned().collect();
+    files.save_vectors(&model, &vectors, &ids)?;
+    export_side(&db, dir)?;
+    Ok((texts.len(), ids.len()))
+}
+
+#[cfg(not(feature = "postgres"))]
+pub fn export(_: &std::path::Path) -> Result<(usize, usize), String> {
+    Err("this `mem` was built without Postgres support".into())
 }
 
 /// Notes that are one file each, and the same in both homes. Sign-ins only ever come in.

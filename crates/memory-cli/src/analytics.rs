@@ -519,6 +519,14 @@ struct Group {
     embedded: u64,       // memories a server embedded after answering
     embed_ms: u64,
     embed_failed: usize, // times the model didn't answer it
+    accepted: usize,      // saves stored before their check (a store in Postgres)
+    not_accepted: usize,  // ... and calls that couldn't be stored, or nobody can say
+    late: usize,          // answered before the verdict was in
+    jobs_failed: usize,   // tries of background jobs that failed, each made again later
+    linked_jobs: usize,
+    link_edges: usize,
+    cleanups: [usize; 2], // daily clean-ups: all, stopped early
+    cleaned: [usize; 6],  // memories looked at, pairs judged, found stale, connections, checked late, of those split
     claude_signins: [usize; 2], // sign-ins to the Claude API as a Fly machine, at startup: all, failed
     floor_on: usize,     // recalls that ran with a score floor
     floor_empty: usize,  // ... and came back "nothing on file"
@@ -692,6 +700,26 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 g.claude_signins[0] += 1;
                 g.claude_signins[1] += usize::from(e["ok"] == false);
             }
+            // A hosted save: `accept` is the call, `remember` below what became of it.
+            "accept" => {
+                g.accepted += usize::from(e["stored"] == "yes");
+                g.not_accepted += usize::from(e["stored"] == "no" || e["stored"] == "unknown");
+                g.late += usize::from(e["state"] == "checking");
+            }
+            "job_failed" => g.jobs_failed += 1,
+            "link" => {
+                g.linked_jobs += 1;
+                g.link_edges += e["edges"].as_u64().unwrap_or(0) as usize;
+            }
+            "cleanup" => {
+                g.cleanups[0] += 1;
+                g.cleanups[1] += usize::from(e["ok"] == false);
+                for (i, k) in ["swept", "pairs", "stale", "bridges", "rechecked", "split"].iter().enumerate() {
+                    g.cleaned[i] += e[*k].as_u64().unwrap_or(0) as usize;
+                }
+            }
+            // Not a new memory: a try that will be made again, or an old one checked late.
+            "remember" if e["retry"] == true || e["recheck"] == true => {}
             "sleep" => {
                 g.sleeps += 1;
                 g.awake += e["up"].as_u64().unwrap_or(0);
@@ -908,6 +936,19 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
             println!(
                 "  load      {} call(s) turned away busy · {} repeated save(s) · {} recall(s) by words only · {} memories embedded afterwards in {:.0}s · model failed {} times",
                 g.busy, g.again, g.by_words, g.embedded, g.embed_ms as f64 / 1000.0, g.embed_failed
+            );
+        }
+        if g.accepted + g.not_accepted > 0 {
+            println!(
+                "  saves     {} stored first · {} not stored · {} answered before the check was done · {} linked with {} edge(s) · {} job tries failed",
+                g.accepted, g.not_accepted, g.late, g.linked_jobs, g.link_edges, g.jobs_failed
+            );
+        }
+        if g.cleanups[0] > 0 {
+            let c = g.cleaned;
+            println!(
+                "  clean-up  {} run(s), {} stopped early · {} memories looked at · {} pairs judged, {} stale · {} connections · {} checked late, {} split",
+                g.cleanups[0], g.cleanups[1], c[0], c[1], c[2], c[3], c[4], c[5]
             );
         }
         if !g.no_vector.is_empty() {

@@ -5,10 +5,10 @@ use super::{set_timeout, Pg};
 use crate::{Backlog, Job, NotAccepted, Queue, Result, Save, Todo};
 use postgres::{Error, Row, Transaction};
 
-const SAVE: &str = "id, req::text, to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), extract(epoch FROM now() - at)::bigint, state, result::text";
+const SAVE: &str = "id, req::text, to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), extract(epoch FROM now() - at)::bigint, state, result::text, key";
 
 fn save(r: &Row) -> Save {
-    Save { id: r.get(0), req: r.get(1), at: r.get(2), age_secs: r.get(3), state: r.get(4), result: r.get(5) }
+    Save { id: r.get(0), req: r.get(1), at: r.get(2), age_secs: r.get(3), state: r.get(4), result: r.get(5), key: r.get(6) }
 }
 
 fn add(t: &mut Transaction, jobs: &[Todo]) -> std::result::Result<(), Error> {

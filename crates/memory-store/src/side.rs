@@ -20,6 +20,10 @@ pub trait Side {
     /// Add whole lines to a log.
     fn append(&self, name: &str, lines: &str) -> Result<()>;
     fn lines(&self, name: &str) -> Result<String>;
+    /// The lines of the last `secs` seconds, where that is cheaper than all of them.
+    fn since(&self, name: &str, _secs: i64) -> Result<String> {
+        self.lines(name)
+    }
     /// Keeps a note per thing (`recall/r12ab34`) cheaply, and can list the newest of a kind. A
     /// directory can't, and keeps one bounded note for all of them.
     fn many(&self) -> bool {

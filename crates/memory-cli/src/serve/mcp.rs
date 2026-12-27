@@ -1,13 +1,17 @@
 //! `/mcp` — the store as MCP tools (Streamable HTTP), for Claude sessions that can't run `mem`:
 //! cloud sessions, claude.ai chats, a phone.
 //!
-//! Five tools: recall, expand, ask, remember, rate. There is no delete: forgetting stays with a
+//! Six tools: recall, expand, ask, remember, rate, and status (how the store itself is doing). There is no delete: forgetting stays with a
 //! person at the store. Each call is handed to the viewer API's own handler as a request from a
 //! remote client (`X-Mem-Context`, `X-Mem-Via: mcp`), so scoping, the prejudge and the event log
 //! are the ones every other surface gets; this file only speaks the protocol and words the answer.
 //!
 //! Both protocol eras are served: 2026-07-28 (stateless, version and method on every request) and
 //! the `initialize` handshake before it. Answers are always one JSON object, never a stream.
+//!
+//! A save whose check is slow is answered "stored, being checked". A client with the tasks extension
+//! gets that as a task instead and polls it, so a claim sent back to be split reaches its author late
+//! rather than never.
 //!
 //! A cloud session has no checkout to look at from here, so it names its repo.
 
@@ -16,6 +20,8 @@ use crate::{analytics, client::enc};
 use serde_json::{json, Map, Value};
 
 const MODERN: &str = "2026-07-28";
+/// Lets a client come back for an answer that takes longer than a call should.
+const TASKS: &str = "io.modelcontextprotocol/tasks";
 const LEGACY: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
 const INSTRUCTIONS: &str = "endoxa is the user's long-term memory across sessions: decisions, preferences, findings and dead ends from earlier work. \
@@ -64,7 +70,7 @@ pub fn route(s: &Server, r: &Req) -> Resp {
     }
     let info = json!({ "name": "endoxa", "title": "endoxa memory", "version": env!("CARGO_PKG_VERSION") });
     let result = match method {
-        "server/discover" => json!({ "supportedVersions": versions(), "capabilities": { "tools": {} }, "instructions": INSTRUCTIONS, "ttlMs": 300_000, "cacheScope": "private" }),
+        "server/discover" => json!({ "supportedVersions": versions(), "capabilities": if memory_store::queue().is_some() { json!({ "tools": {}, "extensions": { TASKS: {} } }) } else { json!({ "tools": {} }) }, "instructions": INSTRUCTIONS, "ttlMs": 300_000, "cacheScope": "private" }),
         "initialize" if !modern => {
             let asked = params["protocolVersion"].as_str().unwrap_or("");
             let v = LEGACY.iter().find(|v| **v == asked).unwrap_or(&LEGACY[0]);
@@ -85,12 +91,30 @@ pub fn route(s: &Server, r: &Req) -> Resp {
                 _ => return rpc_err(200, id, -32602, "arguments must be an object"),
             };
             let name = params["name"].as_str().unwrap_or("");
-            match call(s, r, &caller, name, args) {
+            let mut late = None;
+            let said = call(s, r, &caller, name, args, &mut late);
+            // A verdict that isn't in yet: a client that can come back for it gets the means to.
+            let polls = modern && params["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"][TASKS].is_object();
+            if let Some(mut task) = late.filter(|_| polls).and_then(|id| get_task(&id).ok().flatten()) {
+                task["resultType"] = json!("task");
+                task["_meta"] = json!({ "io.modelcontextprotocol/serverInfo": info });
+                task.as_object_mut().unwrap().remove("result"); // decided this very moment: it is there at the first poll
+                task["status"] = json!("working");
+                return rpc(id, task);
+            }
+            match said {
                 Some(Ok(text)) => json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
                 Some(Err(text)) => json!({ "content": [{ "type": "text", "text": text }], "isError": true }),
                 None => return rpc_err(200, id, -32602, &format!("Unknown tool: {name}")),
             }
         }
+        "tasks/get" | "tasks/cancel" | "tasks/update" if modern => match get_task(params["taskId"].as_str().unwrap_or("")) {
+            Ok(Some(task)) if method == "tasks/get" => task,
+            // A stored save is finished whatever its sender does now, so there is nothing to call off.
+            Ok(Some(_)) => json!({}),
+            Ok(None) => return rpc_err(200, id, -32602, "Task not found"),
+            Err(_) => return rpc_err(200, id, -32603, "The memory's database isn't answering. The save is stored; ask again in a minute."),
+        },
         _ => return rpc_err(if modern { 404 } else { 200 }, id, -32601, "Method not found"),
     };
     let mut result = result;
@@ -132,13 +156,18 @@ fn check_modern(r: &Req, id: &Value, method: &str, params: &Value, header: Optio
     if r.headers.get("mcp-method").map(String::as_str) != Some(method) {
         return mismatch("Mcp-Method");
     }
-    if method == "tools/call" {
+    let named = match method {
+        "tools/call" => &params["name"],
+        m if m.starts_with("tasks/") => &params["taskId"],
+        _ => return Ok(()),
+    };
+    {
         let given = r.headers.get("mcp-name").cloned().unwrap_or_default();
         let given = match given.strip_prefix("=?base64?").and_then(|x| x.strip_suffix("?=")) {
             Some(b) => oauth::b64_decode(b).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default(),
             None => given,
         };
-        if given.is_empty() || params["name"] != given.as_str() {
+        if given.is_empty() || *named != given.as_str() {
             return mismatch("Mcp-Name");
         }
     }
@@ -234,6 +263,13 @@ fn tools() -> Value {
                 "verdict": { "type": "string", "enum": analytics::VERDICTS }
             }, "required": ["recall"], "additionalProperties": false },
             "annotations": { "title": "Rate a recall", "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
+        },
+        {
+            "name": "status",
+            "title": "Check the memory's health",
+            "description": "How the memory server itself is doing: work waiting, failures, slow recalls, the last clean-up and export. For a check-up or when the user asks; not needed to use the memory.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": read("Check the memory's health")
         }
     ])
 }
@@ -251,10 +287,11 @@ fn repo_id(given: &str) -> Result<String, String> {
 }
 
 /// Run a tool: its text, or what went wrong in words the model can act on. None: no such tool.
-fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>) -> Option<Result<String, String>> {
+/// `late` gets the task to ask about when a save's verdict isn't in yet.
+fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>, late: &mut Option<String>) -> Option<Result<String, String>> {
     let text = |k: &str| a.get(k).and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty());
     let list = |k: &str| a.get(k).and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>()).unwrap_or_default();
-    if !["recall", "expand", "ask", "remember", "rate"].contains(&name) {
+    if !["recall", "expand", "ask", "remember", "rate", "status"].contains(&name) {
         return None;
     }
     let refuse = |why: &'static str, msg: String| {
@@ -315,27 +352,16 @@ fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>) -
             let resp = super::api_remember(s, &req("remember", "", Some(body)));
             let v: Value = serde_json::from_slice(&resp.body).unwrap_or_default();
             if resp.status == 202 {
-                return Some(Ok("Stored safely, and still being checked because the checker is slow right now. You don't have to do anything: it will be filed, and split up first if it packs several claims. Until then recall won't find it.".into()));
+                *late = v["task"].as_str().map(String::from);
             }
-            if resp.status == 422 && v["state"] == "split" {
-                let claims: Vec<String> = strs(&v["claims"]).iter().map(|c| format!("- {c}")).collect();
-                let id = v["save"].as_str().unwrap_or("");
-                return Some(Err(format!("Stored, but not filed yet: this packs several claims. {}\nSave each on its own, with detail in `evidence` and `split_of`: \"{id}\". If you don't, they will be filed in about an hour as worded here:\n{}", v["reason"].as_str().unwrap_or(""), claims.join("\n"))));
-            }
-            if resp.status == 422 {
-                let claims: Vec<String> = strs(&v["claims"]).iter().map(|c| format!("- {c}")).collect();
-                return Some(Err(format!("Not saved: this packs several claims. {}\nSave each on its own, with detail in `evidence`:\n{}", v["reason"].as_str().unwrap_or(""), claims.join("\n"))));
-            }
-            answer(resp).map(|v| {
-                if let Some(parts) = v["parts"].as_array() {
-                    return format!("Already saved, as {} separate memories: {}.", parts.len(), parts.iter().map(|p| format!("[{}]", p["slug"].as_str().unwrap_or("?"))).collect::<Vec<_>>().join(" "));
-                }
-                let mut note = v["note"].as_str().map(|n| format!("\n{n}")).unwrap_or_default();
-                if let Some(old) = text("supersedes").filter(|_| v["linked"] == 0) {
-                    note.push_str(&format!("\nBut there is no memory [{old}] here to replace, so the old one still stands. Check the slug with `recall`."));
-                }
-                let saved = if v["again"] == true { "Already on file, so nothing new was saved:" } else { "Saved" };
-                format!("{saved} [{}] in {}.{note}", v["slug"].as_str().unwrap_or("?"), strs(&v["scope"]).join(" + "))
+            saved(resp, text("supersedes"))
+        }
+        "status" => {
+            let Some(q) = memory_store::queue() else { return Some(Ok("The store is on files, so nothing waits in a queue. No problems to report.".into())) };
+            crate::health::check(&*q, &*memory_store::side(&crate::store_dir())).map_err(|e| format!("The store's database isn't answering: {e}")).map(|v| {
+                let wrong: Vec<String> = strs(&v["problems"]).iter().map(|p| format!("- {p}")).collect();
+                let head = if wrong.is_empty() { "All is well.".to_string() } else { format!("{} problem(s):\n{}", wrong.len(), wrong.join("\n")) };
+                format!("{head}\n\n{v}")
             })
         }
         _ => {
@@ -344,6 +370,53 @@ fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>) -
             answer(super::api_rate(&req("rate", "", Some(body)))).map(|v| format!("Rated {id}: {} label(s).", v["labels"]))
         }
     })
+}
+
+/// What became of a save, in words.
+fn saved(resp: Resp, supersedes: Option<&str>) -> Result<String, String> {
+    let v: Value = serde_json::from_slice(&resp.body).unwrap_or_default();
+    let claims = || strs(&v["claims"]).iter().map(|c| format!("- {c}")).collect::<Vec<_>>().join("\n");
+    match resp.status {
+        202 => return Ok("Stored safely, and still being checked because the checker is slow right now. You don't have to do anything: it will be filed, and split up first if it packs several claims. Until then recall won't find it.".into()),
+        422 if v["state"] == "split" => {
+            let id = s(&v, "save");
+            return Err(format!("Stored, but not filed yet: this packs several claims. {}\nSave each on its own, with detail in `evidence` and `split_of`: \"{id}\". If you don't, they will be filed in about an hour as worded here:\n{}", s(&v, "reason"), claims()));
+        }
+        422 => return Err(format!("Not saved: this packs several claims. {}\nSave each on its own, with detail in `evidence`:\n{}", s(&v, "reason"), claims())),
+        _ => {}
+    }
+    let v = answer(resp)?;
+    if let Some(parts) = v["parts"].as_array() {
+        return Ok(format!("Already saved, as {} separate memories: {}.", parts.len(), parts.iter().map(|p| format!("[{}]", p["slug"].as_str().unwrap_or("?"))).collect::<Vec<_>>().join(" ")));
+    }
+    let mut note = v["note"].as_str().map(|n| format!("\n{n}")).unwrap_or_default();
+    if let Some(old) = supersedes.filter(|_| v["linked"] == 0) {
+        note.push_str(&format!("\nBut there is no memory [{old}] here to replace, so the old one still stands. Check the slug with `recall`."));
+    }
+    let said = if v["again"] == true { "Already on file, so nothing new was saved:" } else { "Saved" };
+    Ok(format!("{said} [{}] in {}.{note}", v["slug"].as_str().unwrap_or("?"), strs(&v["scope"]).join(" + ")))
+}
+
+/// A save as a task (the extension's `DetailedTask`): working until it is checked, then done, with the
+/// answer the call would have had.
+fn get_task(id: &str) -> Result<Option<Value>, String> {
+    let Some(q) = memory_store::queue() else { return Ok(None) };
+    let Some(save) = super::saves::task(&*q, id)? else { return Ok(None) };
+    let mut t = json!({
+        "taskId": id, "status": "working", "createdAt": save.at, "lastUpdatedAt": save.at, "ttlMs": 86_400_000, "pollIntervalMs": 3000,
+        "statusMessage": "Stored safely; being checked.",
+    });
+    if save.state != "checking" {
+        let (text, bad) = match saved(super::saves::answer(&save), super::saves::replaces(&save).as_deref()) {
+            Ok(x) => (x, false),
+            Err(x) => (x, true),
+        };
+        t["status"] = json!("completed");
+        t["statusMessage"] = json!("Checked.");
+        t["lastUpdatedAt"] = json!(memory_core::iso_now());
+        t["result"] = json!({ "content": [{ "type": "text", "text": text }], "isError": bad });
+    }
+    Ok(Some(t))
 }
 
 /// A handler's JSON, or its error in words.

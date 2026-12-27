@@ -99,3 +99,4 @@ CREATE TABLE IF NOT EXISTS lines (
   at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS lines_log ON lines (log, id);
+CREATE INDEX IF NOT EXISTS lines_at ON lines (log, at);

@@ -36,6 +36,12 @@ impl Side for Pg {
             Ok(out)
         })
     }
+    fn since(&self, name: &str, secs: i64) -> Result<String> {
+        self.with(|c| {
+            let rows = c.query("SELECT body FROM lines WHERE log = $1 AND at > now() - $2::float8 * interval '1 second' ORDER BY id", &[&name, &(secs as f64)])?;
+            Ok(rows.iter().map(|r| r.get::<_, String>(0) + "\n").collect())
+        })
+    }
     fn many(&self) -> bool {
         true
     }

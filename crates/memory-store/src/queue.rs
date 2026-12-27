@@ -14,6 +14,8 @@ pub struct Save {
     /// checking | filed | split | returned | resaved | refused
     pub state: String,
     pub result: String,
+    /// What it was accepted under: a hash of what was sent.
+    pub key: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]

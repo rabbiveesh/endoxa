@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const NOTE: &str = "cleanup";
+pub const NOTE: &str = "cleanup";
 /// Neighbours looked at per memory.
 const NEAR: usize = 24;
 /// Pairs judged a day. A pair costs one or two calls to the background judge.
@@ -64,7 +64,18 @@ pub fn cmd_clean() {
     backlog::start(dir.clone()); // whatever a sleeping server still owes
     let mut ev = analytics::Event::start("cleanup");
     let mut did = Did::default();
+    // The copy first: it matters more than tidiness, and doesn't depend on a judge.
+    let copied = crate::export::nightly();
+    if let Ok(Some(n)) = &copied {
+        ev.set("exported", *n);
+        done_at(&dir, "exported_at");
+        println!("exported {:.1} MB", *n as f64 / 1e6);
+    }
     let r = clean(&*q, &dir, &mut did);
+    if r.is_ok() {
+        done_at(&dir, "finished_at");
+    }
+    let r = r.and(copied.map(|_| ()).map_err(|e| format!("the export failed: {e}")));
     for (k, n) in [
         ("swept", did.swept),
         ("pairs", did.pairs),
@@ -90,6 +101,18 @@ pub fn cmd_clean() {
         eprintln!("clean-up stopped early: {e}");
         std::process::exit(1);
     }
+}
+
+pub fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn done_at(dir: &Path, what: &str) {
+    let _ = memory_store::side(dir).change(NOTE, &mut |had| {
+        let mut at: Value = had.and_then(|t| serde_json::from_str(t).ok()).unwrap_or_else(|| json!({}));
+        at[what] = json!(now());
+        Some(at.to_string())
+    });
 }
 
 fn clean(q: &dyn Queue, dir: &Path, did: &mut Did) -> Result<(), String> {
@@ -131,7 +154,7 @@ fn clean(q: &dyn Queue, dir: &Path, did: &mut Did) -> Result<(), String> {
         }
     }
 
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let now = now();
     if now.saturating_sub(at["dreamt_at"].as_u64().unwrap_or(0)) >= WEEK {
         for (seq, id) in store.after(at["dreamt"].as_i64().unwrap_or(0), DREAMS)? {
             dream(&*store, dir, &id, did)?;

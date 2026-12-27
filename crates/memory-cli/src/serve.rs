@@ -159,13 +159,26 @@ pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<Stri
     crate::backlog::start(crate::store_dir());
     for stream in listener.incoming().flatten() {
         let s = Arc::clone(&server);
-        s.traffic.lock().unwrap().open += 1;
+        let open = {
+            let mut t = s.traffic.lock().unwrap();
+            t.open += 1;
+            t.open
+        };
+        if open > MOST_OPEN {
+            let _open = Open(&s);
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+            let _ = write_resp(stream, Resp::err(503, "too many calls at once; nothing was saved, try again in 30 seconds"));
+            continue;
+        }
         std::thread::spawn(move || {
             let _open = Open(&s);
             let _ = handle(&s, stream);
         });
     }
 }
+
+/// Calls being answered at once, each in a thread of its own. Past this one is turned away at the door.
+const MOST_OPEN: usize = 500;
 
 /// What the idle check looks at.
 struct Traffic {

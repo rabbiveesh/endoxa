@@ -29,6 +29,8 @@ mod plan;
 mod prejudge;
 mod promote;
 mod clean;
+mod export;
+mod health;
 mod client;
 mod serve;
 mod worker;
