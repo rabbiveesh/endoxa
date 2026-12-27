@@ -137,6 +137,18 @@ pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<Stri
     }
     println!("writes from the viewer are authored as human:{}  (set MEM_AUTHOR to change)", server.author);
     println!("stop with Ctrl-C");
+    if memory_embed::anthropic_federated() {
+        std::thread::spawn(|| {
+            let mut ev = analytics::Event::start("claude_signin");
+            let r = memory_embed::anthropic_sign_in();
+            ev.set("ok", r.is_ok());
+            ev.finish();
+            match r {
+                Ok(()) => println!("claude: signed in as this Fly machine"),
+                Err(e) => eprintln!("claude: sign-in failed, so saves go unchecked and nothing is judged: {e}"),
+            }
+        });
+    }
     if open {
         let _ = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" }).arg(&url).spawn();
     }

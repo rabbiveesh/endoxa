@@ -51,12 +51,14 @@ opens `/authorize`; you see which app is asking, continue to Google, and only an
 | `MEM_ALLOWED_REPOS` | which repos it takes |
 | `MEM_GOOGLE_CLIENT_ID`, `MEM_GOOGLE_CLIENT_SECRET` | the Google OAuth client |
 | `MEM_SERVE_TOKEN` | a long random string for the viewer, the API and `mem` clients |
-| `ANTHROPIC_API_KEY` | for judging. `fly.toml` uses `anthropic:sonnet` for the check on each save (`PREJUDGE_MODEL`) and for `ask` (`ASK_MODEL`), and `anthropic:haiku` for the background passes (`JUDGE_MODEL`, `SWEEP_MODEL`); `opus` or a full model id works too. `ANTHROPIC_EFFORT` sets the effort |
+| `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID` | sign in to the Claude API as this Fly machine, with no key (see [below](#signing-in-to-claude)). `ANTHROPIC_WORKSPACE_ID` too, if the rule covers more than one workspace |
+| `ANTHROPIC_API_KEY` | a Claude API key instead. If both are set, the key wins |
+| `PREJUDGE_MODEL`, `ASK_MODEL`, `JUDGE_MODEL`, `SWEEP_MODEL` | who judges. `fly.toml` uses `anthropic:sonnet` for the check on each save and for `ask`, and `anthropic:haiku` for the background passes; `opus` or a full model id works too. `ANTHROPIC_EFFORT` sets the effort |
 
 A save costs about one cent in model calls with that split ($0.007 to $0.011, measured through
 Claude Code rather than this server), so $200 covers roughly 600 to 900 saves a day.
 
-If the key is missing or out of credit, saves still work: they skip the one-claim check and say so.
+If the sign-in to Claude fails or the account is out of credit, saves still work: they skip the one-claim check and say so.
 
 ## Deploying to Fly
 
@@ -71,12 +73,14 @@ If the key is missing or out of credit, saves still work: they skip the one-clai
    fly apps create <app>
    fly secrets set --stage MEM_GOOGLE_CLIENT_ID=… MEM_GOOGLE_CLIENT_SECRET=… \
      MEM_ALLOWED_EMAILS=… 'MEM_ALLOWED_REPOS=<you>/*' \
-     MEM_SERVE_TOKEN=$(openssl rand -hex 32) ANTHROPIC_API_KEY=…
+     MEM_SERVE_TOKEN=$(openssl rand -hex 32)
    fly deploy --ha=false
    ```
 
    `--ha=false` matters: two machines would be two separate stores.
-4. **Bring your memories** (optional). Leave out the event logs, which stay on the machine they
+4. **Claude.** Connect the running app to the Claude API, as [below](#signing-in-to-claude). Until
+   then saves work but nothing is judged.
+5. **Bring your memories** (optional). Leave out the event logs, which stay on the machine they
    describe. The embedding cache goes along, so the server doesn't have to rebuild it:
 
    ```
@@ -88,10 +92,46 @@ If the key is missing or out of credit, saves still work: they skip the one-clai
 
    This is a copy. From then on the two stores drift apart, unless the laptop uses the hosted one
    (`MEM_URL=https://<app>.fly.dev` and `MEM_TOKEN`).
-5. **Connect Claude.** On claude.ai, Customize > Connectors > Add custom connector, with
+6. **Connect Claude.** On claude.ai, Customize > Connectors > Add custom connector, with
    `https://<app>.fly.dev/mcp`. Sign in when it asks.
 
 Fly snapshots the volume daily and `fly.toml` keeps 30 days of them.
+
+## Signing in to Claude
+
+A Fly machine can prove which app it is, and the Claude API accepts that proof
+([workload identity federation](https://platform.claude.com/docs/en/manage-claude/workload-identity-federation)),
+so there is no key to create, store or rotate. The server asks Fly for an identity token, trades it
+for a Claude token that lasts minutes, and does so again when that one runs out.
+
+The app has to be deployed first, because the Console waits up to 15 minutes to see it sign in.
+
+1. In the Claude Console, open [Workload identity](https://platform.claude.com/keys/workload-identity),
+   click **Connect workload** and choose **Custom OIDC**. Fill in:
+
+   | | |
+   |---|---|
+   | Issuer URL | `https://oidc.fly.io/<fly org>` (**Verify issuer** checks it) |
+   | Subject | `<fly org>:<app>:*`, so no other app in the org can use it |
+   | Audience | `https://api.anthropic.com` |
+
+   Leave the scope (`workspace:developer`) and the token lifetime as they are.
+2. It gives you a rule (`fdrl_…`) and a service account (`svac_…`). With your organization's ID,
+   from the Console's settings, set them. They are not secret, but this keeps them out of the repo:
+
+   ```
+   fly secrets set ANTHROPIC_FEDERATION_RULE_ID=fdrl_… ANTHROPIC_SERVICE_ACCOUNT_ID=svac_… \
+     ANTHROPIC_ORGANIZATION_ID=…
+   ```
+
+   If `ANTHROPIC_API_KEY` was set before, `fly secrets unset` it, or it is used instead.
+3. That restarts the machine, and it signs in as it starts. If it was asleep, open
+   `https://<app>.fly.dev/healthz` to wake it. `fly logs` then says `claude: signed in as this Fly
+   machine`, and the Console sees it too. If it says the sign-in failed, the reason is under
+   Workload identity > History. The test can be run again from the rule's page.
+
+Calls are billed to the workspace the rule belongs to. We haven't confirmed that a plan's monthly API
+credit covers them: check the Console's usage page after the first save.
 
 ## Sleeping when idle
 
@@ -147,7 +187,7 @@ Calls over MCP are ordinary `recall`, `expand`, `ask`, `remember` and `rate` eve
 in the server's own `.events.jsonl`. `session` is the client's MCP session, or a stand-in made from
 the sign-in, repo and branch when the client's protocol has none. A refused call is an `mcp` event
 (`tool`, `refused`: `repo` or `no_place`); a sign-in is a `signin` event (`ok`, `why`). `mem stats`
-sums them on its `mcp` line.
+sums them on its `mcp` line. The server's own sign-in to Claude at startup is a `claude_signin` event (`ok`).
 
 ## Protocol
 
