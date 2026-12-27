@@ -175,6 +175,11 @@ fn mine() -> std::sync::MutexGuard<'static, Vec<i64>> {
     MINE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Keep the lease on a job taken outside the lanes, for as long as this process lives.
+pub fn keep(job: &Job) {
+    mine().push(job.id);
+}
+
 fn work(dir: &std::path::Path) {
     let Some(q) = memory_store::queue() else { return };
     static HELD: [AtomicUsize; LANES.len()] = [const { AtomicUsize::new(0) }; LANES.len()];
@@ -308,7 +313,7 @@ pub fn decided(q: &dyn Queue, id: i64, patience: Duration) -> Option<Save> {
 }
 
 /// Embed everything in the store without a vector, newest first. Says whether the model failed.
-fn embed_missing(dir: &std::path::Path) -> bool {
+pub fn embed_missing(dir: &std::path::Path) -> bool {
     let oll = memory_embed::Ollama::from_env();
     let store = memory_store::open(dir);
     let mut ev = analytics::Event::start("embed");

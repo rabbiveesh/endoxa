@@ -233,14 +233,28 @@ pub fn split(q: &dyn Queue, job: &Job) -> Result<(), String> {
         return q.done(job, None, &[]);
     };
     let verdict: Value = serde_json::from_str(&save.result).unwrap_or_default();
+    let parts = file_parts(&save, &verdict, None, save.age_secs < JUDGE_DOWN_SECS + split_after() as i64)?;
+    let next: Vec<memory_store::Todo> = parts.iter().filter_map(|p| Some(("embed", p["id"].as_str()?.to_string(), 0.0))).collect();
+    q.done(job, Some((save.id, "filed", &in_parts(&parts, &verdict))), &next)
+}
+
+fn in_parts(parts: &[Value], verdict: &Value) -> String {
+    json!({ "parts": parts, "claims": verdict["claims"], "reason": verdict["reason"] }).to_string()
+}
+
+/// File each claim of a split as a memory of its own, in place of `whole` if that was filed.
+fn file_parts(save: &Save, verdict: &Value, whole_id: Option<&str>, must_judge: bool) -> Result<Vec<Value>, String> {
     let mut parts = Vec::new();
     for claim in verdict["claims"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-        let (sent, mut req) = sent_of(&save)?;
+        let (sent, mut req) = sent_of(save)?;
+        if let Some(id) = whole_id {
+            req.supersedes = Some(id.to_string());
+        }
         let whole = std::mem::replace(&mut req.claim, claim.to_string());
         req.body = format!("{}\n\nPart of a memory saved as: {whole}", req.body).trim().to_string();
         // What it replaced, it replaced as a whole. Which part does so now is a guess, so all do.
         req.keep_bundle = true;
-        req.must_judge = save.age_secs < JUDGE_DOWN_SECS + split_after() as i64;
+        req.must_judge = must_judge;
         let mut ev = event(&sent);
         ev.set("save", save.id);
         ev.set("part", true);
@@ -250,6 +264,34 @@ pub fn split(q: &dyn Queue, job: &Job) -> Result<(), String> {
             Err(_) => return Err("busy".into()),
         }
     }
-    let next: Vec<memory_store::Todo> = parts.iter().filter_map(|p| Some(("embed", p["id"].as_str()?.to_string(), 0.0))).collect();
-    q.done(job, Some((save.id, "filed", &json!({ "parts": parts, "claims": verdict["claims"], "reason": verdict["reason"] }).to_string())), &next)
+    Ok(parts)
+}
+
+/// Judge a save that was filed unchecked because the judge was away. One that packs several claims is
+/// replaced by its parts. Says whether it was.
+pub fn recheck(q: &dyn Queue, save: &Save) -> Result<bool, String> {
+    let (sent, mut req) = sent_of(save)?;
+    req.must_judge = true;
+    let mut ev = event(&sent);
+    ev.set("save", save.id);
+    ev.set("recheck", true);
+    let was: Value = serde_json::from_str(&save.result).unwrap_or_default();
+    match crate::remember_core(req, &mut ev) {
+        Ok(o) => {
+            let mut now = was;
+            now["prejudge"] = json!(o.prejudge);
+            q.settle(save.id, "filed", &now.to_string())?;
+            Ok(false)
+        }
+        Err(RememberErr::Bundle { claims, reason }) => {
+            let verdict = json!({ "claims": claims, "reason": reason });
+            let parts = file_parts(save, &verdict, was["id"].as_str(), true)?;
+            q.settle(save.id, "filed", &in_parts(&parts, &verdict))?;
+            let next: Vec<memory_store::Todo> = parts.iter().filter_map(|p| Some(("embed", p["id"].as_str()?.to_string(), 0.0))).collect();
+            q.add(&next)?;
+            Ok(true)
+        }
+        Err(RememberErr::Unjudged(e) | RememberErr::Io(e) | RememberErr::Usage(e)) => Err(e),
+        Err(_) => Err("busy".into()),
+    }
 }

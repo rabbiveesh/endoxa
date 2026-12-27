@@ -1,0 +1,48 @@
+//! `Side` in Postgres: `notes`, one row per name, and `lines`, one row per logged line.
+
+use super::Pg;
+use crate::{Result, Side};
+
+impl Side for Pg {
+    fn read(&self, name: &str) -> Result<Option<String>> {
+        self.with(|c| Ok(c.query_opt("SELECT body FROM notes WHERE name = $1", &[&name])?.map(|r| r.get(0))))
+    }
+    fn change(&self, name: &str, f: &mut dyn FnMut(Option<&str>) -> Option<String>) -> Result<()> {
+        self.with(|c| {
+            let mut t = c.transaction()?;
+            // A lock on the name, not the row: the first writer has no row to lock.
+            t.execute("SELECT pg_advisory_xact_lock(hashtextextended('note/' || $1, 0))", &[&name])?;
+            let now: Option<String> = t.query_opt("SELECT body FROM notes WHERE name = $1", &[&name])?.map(|r| r.get(0));
+            if let Some(text) = f(now.as_deref()) {
+                t.execute("INSERT INTO notes (name, body) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET body = excluded.body, at = now()", &[&name, &text])?;
+            }
+            t.commit()
+        })
+    }
+    fn write(&self, name: &str, text: &str) -> Result<()> {
+        self.with(|c| c.execute("INSERT INTO notes (name, body) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET body = excluded.body, at = now()", &[&name, &text]).map(|_| ()))
+    }
+    fn append(&self, name: &str, lines: &str) -> Result<()> {
+        let all: Vec<&str> = lines.lines().filter(|l| !l.is_empty()).collect();
+        self.with(|c| c.execute("INSERT INTO lines (log, body) SELECT $1, b FROM unnest($2::text[]) WITH ORDINALITY AS l(b, n) ORDER BY n", &[&name, &all]).map(|_| ()))
+    }
+    fn lines(&self, name: &str) -> Result<String> {
+        self.with(|c| {
+            let mut out = String::new();
+            for r in c.query("SELECT body FROM lines WHERE log = $1 ORDER BY id", &[&name])? {
+                out.push_str(r.get(0));
+                out.push('\n');
+            }
+            Ok(out)
+        })
+    }
+    fn many(&self) -> bool {
+        true
+    }
+    fn newest(&self, prefix: &str, max: i64) -> Result<Vec<(String, String)>> {
+        self.with(|c| Ok(c.query("SELECT name, body FROM notes WHERE starts_with(name, $1) ORDER BY at DESC LIMIT $2", &[&prefix, &max])?.iter().map(|r| (r.get(0), r.get(1))).collect()))
+    }
+    fn forget(&self, prefix: &str, days: i32) -> Result<u64> {
+        self.with(|c| c.execute("DELETE FROM notes WHERE starts_with(name, $1) AND at < now() - make_interval(days => $2)", &[&prefix, &days]))
+    }
+}

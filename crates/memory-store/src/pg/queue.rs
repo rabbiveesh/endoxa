@@ -104,10 +104,25 @@ impl Queue for Pg {
         })
     }
 
+    fn unchecked(&self, max: i64) -> Result<Vec<Save>> {
+        let sql = format!("SELECT {SAVE} FROM saves WHERE state = 'filed' AND result->>'prejudge' = 'unavailable' ORDER BY id LIMIT $1");
+        self.with(|c| Ok(c.query(&sql, &[&max])?.iter().map(save).collect()))
+    }
+
+    fn settle(&self, id: i64, state: &str, result: &str) -> Result<()> {
+        self.with(|c| c.execute("UPDATE saves SET state = $2, result = $3::text::jsonb WHERE id = $1", &[&id, &state, &result]).map(|_| ()))
+    }
+
+    fn forget_saves(&self, days: i32) -> Result<u64> {
+        self.with(|c| {
+            c.execute("DELETE FROM saves WHERE state NOT IN ('checking', 'split') AND coalesce(result->>'prejudge', '') <> 'unavailable' AND at < now() - make_interval(days => $1)", &[&days])
+        })
+    }
+
     fn backlog(&self) -> Result<Backlog> {
         self.with(|c| {
             let r = c.query_one(
-                "SELECT count(*), coalesce(extract(epoch FROM now() - min(due)), 0)::bigint, count(*) FILTER (WHERE tries >= 3) FROM jobs WHERE due <= now() OR leased > now()",
+                "SELECT count(*), coalesce(extract(epoch FROM now() - min(due)), 0)::bigint, count(*) FILTER (WHERE tries >= 3) FROM jobs WHERE (due <= now() OR leased > now()) AND kind <> 'cleanup'",
                 &[],
             )?;
             Ok(Backlog { open: r.get(0), oldest_secs: r.get::<_, i64>(1).max(0), failing: r.get(2) })

@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS saves (
   key text NOT NULL,               -- the same claim, evidence and place: the same key
   req jsonb NOT NULL,
   at timestamptz NOT NULL DEFAULT now(),
-  state text NOT NULL DEFAULT 'checking', -- checking | filed | split | returned | resaved
+  state text NOT NULL DEFAULT 'checking', -- checking | filed | split | returned | resaved | refused
   result jsonb NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS saves_key ON saves (key, id);
@@ -83,3 +83,19 @@ CREATE TABLE IF NOT EXISTS jobs (
   UNIQUE (kind, ref)
 );
 CREATE INDEX IF NOT EXISTS jobs_due ON jobs (kind, due);
+
+-- What the files beside a store hold (`side.rs`), under the same names: texts that change...
+CREATE TABLE IF NOT EXISTS notes (
+  name text PRIMARY KEY,           -- 'worlds.json', '.oauth.json', or one per thing: 'recall/r12ab34'
+  body text NOT NULL,
+  at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS notes_at ON notes (at);
+-- ...and logs that only grow.
+CREATE TABLE IF NOT EXISTS lines (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  log text NOT NULL,
+  body text NOT NULL,
+  at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS lines_log ON lines (log, id);

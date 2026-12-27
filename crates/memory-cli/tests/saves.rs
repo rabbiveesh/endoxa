@@ -56,7 +56,16 @@ fn model() -> Model {
                     if claim.contains("slow") {
                         std::thread::sleep(Duration::from_secs(3));
                     }
-                    let verdict = if said.starts_with("A: ") {
+                    let sys = v["messages"][0]["content"].as_str().unwrap_or("");
+                    let verdict = if sys.contains("OLDER belief stale") {
+                        json!({ "verdict": if said.contains("Lyon") && said.contains("moved") { "SUPERSEDES" } else { "INDEPENDENT" }, "why": "it moved" })
+                    } else if sys.contains("REFUTE") {
+                        json!({ "verdict": "MISLEADING", "why": "it moved" })
+                    } else if sys.contains("NON-OBVIOUS") {
+                        json!({ "bridge": true, "insight": "both are about widgets" })
+                    } else if said.starts_with("A: ") && said.contains("unrelated") {
+                        json!({ "relation": "none" })
+                    } else if said.starts_with("A: ") {
                         json!({ "relation": "supports", "confidence": "strong", "rationale": "same thing" })
                     } else {
                         json!({ "single_claim": !claim.contains("bundle"), "claims": if claim.contains("bundle") { json!([format!("{claim} One."), format!("{claim} Two.")]) } else { json!([]) },
@@ -154,6 +163,30 @@ impl World {
         Server(child, port)
     }
 
+    /// Run `mem` on this store to its end.
+    fn run(&self, args: &[&str]) -> String {
+        let mut cmd = self.sb.cmd(&self.sb.root);
+        cmd.env("MEM_DATABASE_URL", &self.url).env("MEM_DATABASE_SCHEMA", &self.schema).env("OLLAMA_URL", &self.model.url).env("NO_PROXY", "127.0.0.1");
+        for k in ["PREJUDGE_MODEL", "JUDGE_MODEL"] {
+            cmd.env(k, "fake");
+        }
+        let o = cmd.env("MEM_REMEMBER_PREJUDGE", "true").args(args).output().unwrap();
+        assert!(o.status.success(), "{args:?}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    /// Make what is stored old enough for the clean-up, which leaves the last minute alone.
+    fn age(&self) {
+        let mut c = postgres::Client::connect(&self.url, postgres::NoTls).unwrap();
+        c.batch_execute(&format!("SET search_path TO {}, public; ALTER TABLE log DISABLE TRIGGER append_only; UPDATE log SET stored_at = now() - interval '1 hour'", self.schema)).unwrap();
+    }
+
+    fn text(&self, q: &str) -> String {
+        let mut c = postgres::Client::connect(&self.url, postgres::NoTls).unwrap();
+        c.batch_execute(&format!("SET search_path TO {}, public", self.schema)).unwrap();
+        c.query_one(q, &[]).unwrap().get(0)
+    }
+
     fn sql(&self, q: &str) -> i64 {
         let mut c = postgres::Client::connect(&self.url, postgres::NoTls).unwrap();
         c.batch_execute(&format!("SET search_path TO {}, public", self.schema)).unwrap();
@@ -163,7 +196,7 @@ impl World {
     fn until(&self, what: &str, q: &str, want: i64) {
         let t = Instant::now();
         while self.sql(q) != want {
-            assert!(t.elapsed() < Duration::from_secs(40), "{what}: {} and not {want}", self.sql(q));
+            assert!(t.elapsed() < Duration::from_secs(40), "{what}: {} and not {want}; {}", self.sql(q), self.text("SELECT coalesce(string_agg(kind || ': ' || coalesce(error, '-'), '; '), 'no jobs') FROM jobs"));
             std::thread::sleep(Duration::from_millis(100));
         }
     }
@@ -306,4 +339,65 @@ fn a_lost_database_is_said_quickly() {
     let (out, err) = save(srv.1, "The widget is light.");
     assert!(!err, "{out}");
     assert_eq!(w.sql("SELECT count(*) FROM saves"), 2);
+}
+
+#[test]
+fn a_new_machine_knows_what_the_last_one_did() {
+    let Some(w) = World::new("side") else { return };
+    let srv = w.start(&[]);
+    save(srv.1, "The widget is made of tin.");
+    let (out, _) = tool(srv.1, "recall", json!({ "query": "widget", "repo": "dana/widgets" }));
+    let id = out.split(|c: char| !c.is_ascii_alphanumeric()).find(|x| x.len() == 7 && x.starts_with('r') && x[1..].chars().all(|c| c.is_ascii_hexdigit())).unwrap_or_else(|| panic!("{out}")).to_string();
+    let world = r#"{"name":"brass","assumption":"it is made of brass"}"#;
+    let mut s = TcpStream::connect(("127.0.0.1", srv.1)).unwrap();
+    write!(s, "POST /api/worlds HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\n\r\n{world}", srv.1, world.len()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    std::thread::sleep(Duration::from_millis(1500)); // the log is written about once a second
+    drop(srv);
+    // Nothing on disk to carry over.
+    let left: Vec<_> = std::fs::read_dir(w.sb.store()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert!(left.is_empty(), "{left:?}");
+    let srv = w.start(&[]);
+    let (out, err) = tool(srv.1, "rate", json!({ "recall": id, "labels": [{ "rank": 1, "label": "used" }], "verdict": "answered" }));
+    assert!(!err, "{out}");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(w.run(&["world", "list"]).contains("brass"));
+    let stats = w.run(&["stats"]);
+    assert!(stats.contains("answered") && stats.contains("the database"), "{stats}");
+}
+
+#[test]
+fn the_daily_clean_up_finds_what_went_stale_and_what_was_never_checked() {
+    let Some(w) = World::new("clean") else { return };
+    // Two that came in with an import, so nothing linked them.
+    for (day, claim) in [("01", "The unrelated shop is in Lyon."), ("02", "The unrelated shop moved to Paris."), ("03", "The unrelated garden is green.")] {
+        std::fs::write(w.sb.store().join(format!("b_{day}.md")), format!("---\nid: b_{day}\nslug: shop-{day}\nscope: repo:widgets\nclaim:\n  kind: text\n  text: >-\n    {claim}\nprovenance:\n  txn_time: 2026-01-{day}T00:00:00Z\n---\n")).unwrap();
+    }
+    std::fs::write(w.sb.store().join(".events.jsonl"), "{\"cmd\":\"recall\",\"t\":1}\n").unwrap();
+    let store = w.sb.store().display().to_string();
+    assert!(w.run(&["db", "import", &store]).contains("imported 3 belief(s)"));
+    assert!(w.run(&["db", "import", &store]).contains("imported 0 belief(s)"));
+    assert_eq!(w.sql("SELECT count(*) FROM lines WHERE body LIKE '%recall%'"), 1);
+    // Filed while the judge was away, and really two memories.
+    let mut c = postgres::Client::connect(&w.url, postgres::NoTls).unwrap();
+    c.batch_execute(&format!("SET search_path TO {}, public", w.schema)).unwrap();
+    let srv = w.start(&[]);
+    assert!(save(srv.1, "The unrelated bundle.").1);
+    drop(srv);
+    c.batch_execute("DELETE FROM jobs; UPDATE saves SET state = 'filed', result = '{\"prejudge\":\"unavailable\"}' WHERE state = 'split'").unwrap();
+    w.age();
+    let out = w.run(&["__worker", "--cleanup"]);
+    assert!(out.contains("1 found stale") && out.contains("1 saves checked late, 1 of them split"), "{out}");
+    assert_eq!(w.sql("SELECT count(*) FROM edges WHERE kind = 'supersedes'"), 1);
+    assert!(w.sql("SELECT count(*) FROM edges WHERE kind = 'analogous'") > 0, "{out}");
+    assert_eq!(w.sql("SELECT count(*) FROM saves WHERE result->>'prejudge' = 'unavailable'"), 0);
+    w.age();
+    let pairs = w.sql("SELECT count(*) FROM notes WHERE name LIKE 'sweep/%'");
+    let edges = w.sql("SELECT count(*) FROM edges WHERE kind = 'supersedes'");
+    w.run(&["__worker", "--cleanup"]);
+    assert_eq!(w.sql("SELECT count(*) FROM edges WHERE kind = 'supersedes'"), edges);
+    assert!(w.sql("SELECT count(*) FROM notes WHERE name LIKE 'sweep/%'") >= pairs);
+    assert_eq!(w.sql("SELECT count(*) FROM jobs"), 0);
 }

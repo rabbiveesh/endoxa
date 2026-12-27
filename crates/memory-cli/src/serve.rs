@@ -155,6 +155,7 @@ pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<Stri
         let s = Arc::clone(&server);
         std::thread::spawn(move || sleep_when_idle(&s, Duration::from_secs(secs)));
     }
+    analytics::write_behind();
     crate::backlog::start(crate::store_dir());
     for stream in listener.incoming().flatten() {
         let s = Arc::clone(&server);
@@ -224,6 +225,7 @@ fn sleep_when_idle(s: &Server, idle: Duration) {
         ev.set("served", served);
         ev.finish();
         println!("idle for {}s, stopping", idle.as_secs());
+        analytics::flush();
         std::process::exit(0);
     }
 }
@@ -1118,37 +1120,48 @@ fn api_world_save(r: &Req) -> Resp {
         return Resp::err(400, "a world needs a name of letters, digits, - and _");
     }
     let dir = crate::store_dir();
-    let path = crate::worlds::load(&dir).map(|wf| wf.path).unwrap_or_else(|| dir.join("worlds.json"));
-    let mut file: Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
-    if !file.get("worlds").is_some_and(Value::is_object) {
-        file["worlds"] = json!({ "main": { "default": true, "assumption": "what the store believes" } });
-    }
-    let worlds = file["worlds"].as_object_mut().unwrap();
-    let created = !worlds.contains_key(name);
-    let w = worlds.entry(name.to_string()).or_insert_with(|| json!({ "assumption": "" }));
-    if let Some(a) = v.get("assumption").and_then(Value::as_str) {
-        w["assumption"] = json!(a.trim());
-    }
-    if created && w["assumption"].as_str().unwrap_or("").is_empty() {
-        return Resp::err(400, "a new world needs its assumption: what holds in it that doesn't in the store");
-    }
-    let mut suppress: Vec<String> = w.get("suppress").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
-    if let Some(list) = v.get("suppress").and_then(Value::as_array) {
-        suppress = list.iter().filter_map(Value::as_str).map(String::from).collect();
-    }
-    if let Some(a) = v.get("add").and_then(Value::as_str) {
-        if !suppress.iter().any(|x| x == a) {
-            suppress.push(a.to_string());
+    let path = crate::worlds::load(&dir).map(|wf| wf.path).unwrap_or_else(|| dir.join(crate::worlds::FILE));
+    // The file may sit beside the store rather than in it.
+    let side: Box<dyn memory_store::Side> = match path.parent() {
+        Some(p) if memory_store::url().is_none() => Box::new(memory_store::Beside(p.to_path_buf())),
+        _ => memory_store::side(&dir),
+    };
+    let (mut created, mut suppress, mut unexplained) = (false, Vec::new(), false);
+    let changed = side.change(crate::worlds::FILE, &mut |now| {
+        let mut file: Value = now.and_then(|t| serde_json::from_str(t).ok()).unwrap_or_else(|| json!({}));
+        if !file.get("worlds").is_some_and(Value::is_object) {
+            file["worlds"] = json!({ "main": { "default": true, "assumption": "what the store believes" } });
         }
-    }
-    if let Some(rm) = v.get("remove").and_then(Value::as_str) {
-        suppress.retain(|x| x != rm);
-    }
-    w["suppress"] = json!(suppress);
-    let tmp = path.with_extension("json.tmp");
-    let text = serde_json::to_string_pretty(&file).unwrap_or_default();
-    if std::fs::write(&tmp, text + "\n").and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+        let worlds = file["worlds"].as_object_mut().unwrap();
+        created = !worlds.contains_key(name);
+        let w = worlds.entry(name.to_string()).or_insert_with(|| json!({ "assumption": "" }));
+        if let Some(a) = v.get("assumption").and_then(Value::as_str) {
+            w["assumption"] = json!(a.trim());
+        }
+        unexplained = created && w["assumption"].as_str().unwrap_or("").is_empty();
+        if unexplained {
+            return None;
+        }
+        suppress = w.get("suppress").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
+        if let Some(list) = v.get("suppress").and_then(Value::as_array) {
+            suppress = list.iter().filter_map(Value::as_str).map(String::from).collect();
+        }
+        if let Some(a) = v.get("add").and_then(Value::as_str) {
+            if !suppress.iter().any(|x| x == a) {
+                suppress.push(a.to_string());
+            }
+        }
+        if let Some(rm) = v.get("remove").and_then(Value::as_str) {
+            suppress.retain(|x| x != rm);
+        }
+        w["suppress"] = json!(suppress);
+        Some(serde_json::to_string_pretty(&file).unwrap_or_default() + "\n")
+    });
+    if changed.is_err() {
         return Resp::err(500, "couldn't write worlds.json");
+    }
+    if unexplained {
+        return Resp::err(400, "a new world needs its assumption: what holds in it that doesn't in the store");
     }
     let mut ev = analytics::Event::start("world");
     caller(&mut ev, r);
@@ -1159,8 +1172,26 @@ fn api_world_save(r: &Req) -> Resp {
 
 // --- recent recalls (a bounded sidecar the viewer lists; derived, disposable) ----------------
 
-fn recent_path(dir: &Path) -> PathBuf {
-    dir.join(".recent-recalls.json")
+const RECENT: &str = ".recent-recalls.json";
+
+/// The last few recalls, newest first.
+fn recent(dir: &Path) -> Vec<Value> {
+    let side = memory_store::side(dir);
+    if side.many() {
+        return side.newest("recall/", RECENT_RECALLS as i64).unwrap_or_default().iter().filter_map(|(_, t)| serde_json::from_str(t).ok()).collect();
+    }
+    let mut list: Vec<Value> = side.read(RECENT).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    list.reverse();
+    list
+}
+
+/// What a recall showed, while it can still be rated.
+fn recalled(dir: &Path, id: &str) -> Option<Value> {
+    let side = memory_store::side(dir);
+    if side.many() {
+        return serde_json::from_str(&side.read(&format!("recall/{id}")).ok()??).ok();
+    }
+    recent(dir).into_iter().find(|x| x["id"] == id)
 }
 
 /// Keep the last few recalls (from the CLI, hooks and the viewer) for the viewer's list. It lives
@@ -1169,23 +1200,24 @@ pub fn remember_recent(dir: &Path, id: &str, query: &str, hits: &[String], via: 
     if id.is_empty() {
         return;
     }
-    let mut list: Vec<Value> = std::fs::read_to_string(recent_path(dir)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    list.push(json!({ "id": id, "at": crate::iso_now(), "query": query, "hits": hits, "via": via, "session": analytics::session() }));
-    if list.len() > RECENT_RECALLS {
-        let extra = list.len() - RECENT_RECALLS;
-        list.drain(..extra);
-    }
-    let tmp = recent_path(dir).with_extension("json.tmp");
-    if std::fs::write(&tmp, Value::Array(list).to_string()).is_ok() {
-        let _ = std::fs::rename(tmp, recent_path(dir));
-    }
+    let one = json!({ "id": id, "at": crate::iso_now(), "query": query, "hits": hits, "via": via, "session": analytics::session() });
+    let side = memory_store::side(dir);
+    // A list of the last few is enough for one person; dozens of sessions would push each other's
+    // recalls off it before they were rated.
+    let _ = if side.many() {
+        side.write(&format!("recall/{id}"), &one.to_string())
+    } else {
+        side.change(RECENT, &mut |now| {
+            let mut list: Vec<Value> = now.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+            list.push(one.clone());
+            list.drain(..list.len().saturating_sub(RECENT_RECALLS));
+            Some(Value::Array(list).to_string())
+        })
+    };
 }
 
 fn api_recalls() -> Resp {
-    let dir = crate::store_dir();
-    let mut list: Vec<Value> = std::fs::read_to_string(recent_path(&dir)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    list.reverse();
-    Resp::json(200, json!({ "recalls": list }))
+    Resp::json(200, json!({ "recalls": recent(&crate::store_dir()) }))
 }
 
 // --- writes -------------------------------------------------------------------------------
@@ -1243,8 +1275,7 @@ fn api_remember(s: &Server, r: &Req) -> Resp {
 fn api_rate(r: &Req) -> Resp {
     let Ok(v) = serde_json::from_slice::<Value>(&r.body) else { return Resp::err(400, "send a JSON body") };
     let Some(recall) = v.get("recall").and_then(Value::as_str) else { return Resp::err(400, "rate needs a recall id") };
-    let list: Vec<Value> = std::fs::read_to_string(recent_path(&crate::store_dir())).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    let Some(hits) = list.iter().find(|x| x["id"] == recall).and_then(|x| x["hits"].as_array().cloned()) else {
+    let Some(hits) = recalled(&crate::store_dir(), recall).and_then(|x| x["hits"].as_array().cloned()) else {
         return Resp::err(404, "only recent recalls can be rated");
     };
     let verdict = v.get("verdict").and_then(Value::as_str).filter(|x| analytics::VERDICTS.contains(x));

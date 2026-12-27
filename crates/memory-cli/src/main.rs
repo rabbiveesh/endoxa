@@ -28,6 +28,7 @@ mod hooks;
 mod plan;
 mod prejudge;
 mod promote;
+mod clean;
 mod client;
 mod serve;
 mod worker;
@@ -165,7 +166,8 @@ fn main() {
         Cmd::World { action } => cmd_world(action),
         Cmd::Relive { time, all } => cmd_relive(time, all),
         Cmd::Worker { now } => worker::cmd_worker(now),
-        Cmd::InternalWorker { limit, cli, promote: false } => worker::run_worker(limit, cli),
+        Cmd::InternalWorker { cleanup: true, .. } => clean::cmd_clean(),
+        Cmd::InternalWorker { limit, cli, promote: false, .. } => worker::run_worker(limit, cli),
         Cmd::InternalWorker { promote: true, .. } => worker::run_promote_only(),
         Cmd::Plan { action: None } => plan::cmd_list(),
         Cmd::Plan { action: Some(cli::PlanCmd::Hook) } | Cmd::Hook { action: None } => hooks::cmd_hook(),
@@ -407,10 +409,11 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
         .collect();
     let same = format!("{here}|{}|{claim}|{body}", tags.join("+"));
     let Some(_alone) = backlog::alone(same, backlog::PATIENCE) else { return Err(RememberErr::Underway) };
+    let resumed = at.is_some();
     let txn = at.unwrap_or_else(iso_now);
     let id = content_id(&format!("{claim}|{txn}"));
-    // Its own id on file is this very save, cut off before it was finished: go through with it.
-    if let Some((id, slug, tags)) = on_file(&dir, &claim, &body, &tags, &ctx.tags())?.filter(|(had, ..)| *had != id) {
+    // A resumed save that finds its own id was cut off before it was finished: go through with it.
+    if let Some((id, slug, tags)) = on_file(&dir, &claim, &body, &tags, &ctx.tags())?.filter(|(had, ..)| !resumed || *had != id) {
         ev.set("again", true);
         ev.set("id", id.clone());
         let linked = if hints.is_empty() { 0 } else { consolidate(&dir, &id, &tags[0], ctx.tags(), &hints) };
@@ -1849,6 +1852,48 @@ pub struct SweepPassResult {
     pub backlog_remaining: usize,
 }
 
+const PROPOSE_SYS: &str = "You judge whether a NEWER belief makes an OLDER belief stale. \
+Answer SUPERSEDES only if a reader acting on the OLDER belief today would be MISLED because the \
+newer one reports the situation changed (fixed/replaced/reversed). Answer INDEPENDENT if both can \
+be true at once, if they merely overlap in topic, or if the newer one just adds detail. Be strict; \
+default to INDEPENDENT when unsure. Reply JSON: {\"verdict\":\"SUPERSEDES\"|\"INDEPENDENT\",\"why\":\"<12 words>\"}";
+const REFUTE_SYS: &str = "Someone claims the NEWER belief makes the OLDER one stale and that \
+the older should be RETRACTED from an engineer's memory. Your job is to REFUTE that claim. \
+Retracting a still-true belief destroys information, so argue for keeping it. Answer KEEP unless \
+the older belief is now positively MISLEADING (it asserts a state of the world that the newer \
+belief says has changed). Reply JSON: {\"verdict\":\"KEEP\"|\"MISLEADING\",\"why\":\"<12 words>\"}";
+
+fn sweep_ask(url: &str, model: &str, sys: &str, older: &Belief, newer: &Belief, stale_word: &str) -> Option<SweepVerdict> {
+    let day = |b: &Belief| if b.txn_time.len() >= 10 { b.txn_time[..10].to_string() } else { "?".into() };
+    let u = format!("OLDER ({}): {}\n\nNEWER ({}): {}", day(older), older.claim, day(newer), newer.claim);
+    match memory_embed::chat_json(url, model, sys, &u) {
+        Ok(v) => Some(SweepVerdict {
+            stale: v.get("verdict").and_then(|x| x.as_str()).unwrap_or("").eq_ignore_ascii_case(stale_word),
+            why: v.get("why").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        }),
+        Err(e) => {
+            eprintln!("  judge error: {e}");
+            None
+        }
+    }
+}
+
+pub(crate) fn sweep_propose(url: &str, model: &str, older: &Belief, newer: &Belief) -> Option<SweepVerdict> {
+    sweep_ask(url, model, PROPOSE_SYS, older, newer, "SUPERSEDES")
+}
+
+pub(crate) fn sweep_refute(url: &str, model: &str, older: &Belief, newer: &Belief) -> Option<SweepVerdict> {
+    sweep_ask(url, model, REFUTE_SYS, older, newer, "MISLEADING")
+}
+
+/// The sweep's two judges. Independent refuter seam (V8 open item): proposer and refuter share one
+/// model's blind spots by default; `REFUTE_MODEL` (any provider ref) breaks the correlation.
+pub(crate) fn sweep_models() -> (String, String) {
+    let model = std::env::var("SWEEP_MODEL").unwrap_or_else(|_| memory_embed::background_judge());
+    let refute = std::env::var("REFUTE_MODEL").unwrap_or_else(|_| model.clone());
+    (model, refute)
+}
+
 /// The sweep body, callable from the CLI and the worker (narration goes to the terminal or the
 /// worker log respectively). `Err` = the pass could not run at all (empty store, embeddings
 /// down); per-pair judge errors are soft and reported in the result.
@@ -1885,7 +1930,7 @@ pub fn sweep_pass(dir: &PathBuf, scopes: &[String], limit: usize, threshold: f32
     // ledger: pair_key -> {verdict, why, at, committed} — judged pairs are never re-paid for,
     // and a forgotten (vetoed) sweep edge stays forgotten because its pair stays "confirmed".
     let ledger_path = dir.join(".sweep-ledger.json");
-    let mut ledger: serde_json::Map<String, serde_json::Value> =
+    let ledger: serde_json::Map<String, serde_json::Value> =
         std::fs::read_to_string(&ledger_path).ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
@@ -1939,43 +1984,13 @@ pub fn sweep_pass(dir: &PathBuf, scopes: &[String], limit: usize, threshold: f32
         }
     }
 
-    let model = std::env::var("SWEEP_MODEL").unwrap_or_else(|_| memory_embed::background_judge());
-    // Independent refuter seam (V8 open item): proposer and refuter share one model's blind
-    // spots by default; `REFUTE_MODEL` (any provider ref) breaks the correlation.
-    let refute_model = std::env::var("REFUTE_MODEL").unwrap_or_else(|_| model.clone());
+    let (model, refute_model) = sweep_models();
     let take: Vec<_> = cands.into_iter().take(limit).collect();
     println!(
         "sweeping {} of {backlog} candidate pair(s) (cos >= {threshold:.2}) with judge={model}{}",
         take.len(),
         if dry { " [dry-run]" } else { "" }
     );
-
-    const PROPOSE_SYS: &str = "You judge whether a NEWER belief makes an OLDER belief stale. \
-Answer SUPERSEDES only if a reader acting on the OLDER belief today would be MISLED because the \
-newer one reports the situation changed (fixed/replaced/reversed). Answer INDEPENDENT if both can \
-be true at once, if they merely overlap in topic, or if the newer one just adds detail. Be strict; \
-default to INDEPENDENT when unsure. Reply JSON: {\"verdict\":\"SUPERSEDES\"|\"INDEPENDENT\",\"why\":\"<12 words>\"}";
-    const REFUTE_SYS: &str = "Someone claims the NEWER belief makes the OLDER one stale and that \
-the older should be RETRACTED from an engineer's memory. Your job is to REFUTE that claim. \
-Retracting a still-true belief destroys information, so argue for keeping it. Answer KEEP unless \
-the older belief is now positively MISLEADING (it asserts a state of the world that the newer \
-belief says has changed). Reply JSON: {\"verdict\":\"KEEP\"|\"MISLEADING\",\"why\":\"<12 words>\"}";
-
-    let ask = |sys: &str, m: &str, older: &Belief, newer: &Belief, stale_word: &str| -> Option<SweepVerdict> {
-        let older_t = if older.txn_time.len() >= 10 { &older.txn_time[..10] } else { "?" };
-        let newer_t = if newer.txn_time.len() >= 10 { &newer.txn_time[..10] } else { "?" };
-        let u = format!("OLDER ({older_t}): {}\n\nNEWER ({newer_t}): {}", older.claim, newer.claim);
-        match memory_embed::chat_json(&oll.url, m, sys, &u) {
-            Ok(v) => {
-                let verdict = v.get("verdict").and_then(|x| x.as_str()).unwrap_or("").to_uppercase();
-                Some(SweepVerdict {
-                    stale: verdict == stale_word,
-                    why: v.get("why").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                })
-            }
-            Err(e) => { eprintln!("  judge error: {e}"); None }
-        }
-    };
 
     // Verdicts are PAID (≈2 chat calls each) — the record callback flushes the ledger after
     // EVERY judgment, so a background sweep killed mid-run (laptop sleep, shutdown) keeps what
@@ -1991,8 +2006,8 @@ belief says has changed). Reply JSON: {\"verdict\":\"KEEP\"|\"MISLEADING\",\"why
     let (props, st) = sweeper.run(
         &sg,
         &take,
-        &mut |o, n| ask(PROPOSE_SYS, &model, o, n, "SUPERSEDES"),
-        &mut |o, n| ask(REFUTE_SYS, &refute_model, o, n, "MISLEADING"),
+        &mut |o, n| sweep_propose(&oll.url, &model, o, n),
+        &mut |o, n| sweep_refute(&oll.url, &refute_model, o, n),
         &mut |key, verdict, why| {
             let slugs = key.split('|')
                 .map(|id| sg.by_id(id).map(|b| b.slug.clone()).unwrap_or_default())
@@ -2689,15 +2704,13 @@ fn onboard_belief_md(id: &str, scope: &str, d: &memory_onboard::Draft, model: &s
 
 // --- novelty ledger (the negative-result cache + bridge-rate counters), JSONL sidecar ----
 
-fn novelty_ledger(dir: &PathBuf) -> PathBuf {
-    dir.join("novelty-probes.jsonl")
-}
+const NOVELTY_LEDGER: &str = "novelty-probes.jsonl";
 
 /// Load the probed-pair set (for skipping) + cumulative (attempts, bridges) for the metric.
 fn load_probes(dir: &PathBuf) -> (std::collections::HashSet<String>, u64, u64) {
     let mut set = std::collections::HashSet::new();
     let (mut attempts, mut bridges) = (0u64, 0u64);
-    if let Ok(text) = std::fs::read_to_string(novelty_ledger(dir)) {
+    if let Ok(text) = memory_store::side(dir).lines(NOVELTY_LEDGER) {
         for line in text.lines() {
             if let (Some(a), Some(b)) = (jget(line, "\"a\":\""), jget(line, "\"b\":\"")) {
                 set.insert(novelty_pair_key(&a, &b));
@@ -2723,10 +2736,7 @@ fn append_probes(dir: &PathBuf, records: &[ProbeRecord]) {
             r.a, r.b, r.sim, r.bridged, r.at
         ));
     }
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(novelty_ledger(dir)) {
-        let _ = f.write_all(buf.as_bytes());
-    }
+    let _ = memory_store::side(dir).append(NOVELTY_LEDGER, &buf);
 }
 
 fn jget(line: &str, marker: &str) -> Option<String> {
@@ -2749,7 +2759,7 @@ fn jget_num(line: &str, marker: &str) -> Option<f32> {
 /// probes that carry a non-empty insight. Keyed by `novelty_pair_key` (belief-id pair).
 fn load_bridge_insights(dir: &PathBuf) -> HashMap<String, (String, f32)> {
     let mut out = HashMap::new();
-    if let Ok(text) = std::fs::read_to_string(novelty_ledger(dir)) {
+    if let Ok(text) = memory_store::side(dir).lines(NOVELTY_LEDGER) {
         for line in text.lines() {
             if !line.contains("\"bridged\":true") {
                 continue;
@@ -3057,9 +3067,7 @@ fn save_scope_aliases(dir: &std::path::Path, aliases: &HashMap<String, String>) 
     let map: serde_json::Map<String, serde_json::Value> =
         sorted.into_iter().map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone()))).collect();
     let json = serde_json::to_string_pretty(&serde_json::Value::Object(map)).map_err(|e| e.to_string())?;
-    let tmp = dir.join(format!("{SCOPE_ALIASES_FILE}.tmp"));
-    std::fs::write(&tmp, json + "\n").map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, dir.join(SCOPE_ALIASES_FILE)).map_err(|e| e.to_string())?;
+    memory_store::side(dir).write(SCOPE_ALIASES_FILE, &(json + "\n"))?;
     if dir == store_dir() {
         *scope_aliases().write().unwrap_or_else(|e| e.into_inner()) = aliases.clone();
     }
@@ -3067,8 +3075,10 @@ fn save_scope_aliases(dir: &std::path::Path, aliases: &HashMap<String, String>) 
 }
 
 fn load_scope_aliases(dir: &std::path::Path) -> HashMap<String, String> {
-    std::fs::read_to_string(dir.join(SCOPE_ALIASES_FILE))
+    memory_store::side(dir)
+        .read(SCOPE_ALIASES_FILE)
         .ok()
+        .flatten()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default()
 }

@@ -12,10 +12,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 mod queue;
+mod side;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 /// Bump when `schema.sql` changes shape.
-const SCHEMA: &str = "2";
+const SCHEMA: &str = "3";
 /// Bump when what we derive from a belief's text changes (tokenizer, edge semantics, columns): the
 /// next connection rebuilds the derived tables.
 const DERIVED: &str = "1";
@@ -256,7 +257,7 @@ impl Pg {
     pub fn status(&self) -> Result<Vec<(String, i64, i64)>> {
         self.with(|c| {
             let mut out = Vec::new();
-            for t in ["log", "beliefs", "edges", "terms", "embeddings"] {
+            for t in ["log", "beliefs", "edges", "terms", "embeddings", "saves", "jobs", "notes", "lines"] {
                 let r = c.query_one(&format!("SELECT count(*), pg_total_relation_size('{t}'::regclass) FROM {t}"), &[])?;
                 out.push((t.to_string(), r.get(0), r.get(1)));
             }
@@ -272,6 +273,24 @@ impl Pg {
         })?;
         note_renames(&g);
         Ok(())
+    }
+
+    /// The `k` beliefs in scope at one end of the ranking by likeness to `id`, `id` itself, and whatever
+    /// decides their standing.
+    fn beside(&self, scope: &Scope, model: &str, id: &str, k: usize, order: &str) -> Result<(Graph, HashMap<Id, Vec<f32>>)> {
+        let sql = format!(
+            "(SELECT belief, vec::real[] FROM embeddings WHERE model = $5 AND belief = $6) UNION ALL
+             (SELECT e.belief, e.vec::real[] FROM embeddings e JOIN beliefs b ON b.id = e.belief
+              WHERE e.model = $5 AND b.id <> $6 AND {} ORDER BY e.vec <=> (SELECT vec FROM embeddings WHERE model = $5 AND belief = $6) {order} LIMIT $7)",
+            visible(false)
+        );
+        let private = Aspects::audience_rank("private") as i16;
+        self.with(|c| {
+            let rows = c.query(&sql, &[&scope.home, &scope.tags, &scope.soft, &private, &model, &id, &(k as i64)])?;
+            let vectors: HashMap<Id, Vec<f32>> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+            let seeds: Vec<Id> = vectors.keys().cloned().chain([id.to_string()]).collect();
+            Ok((closure(c, &seeds)?, vectors))
+        })
     }
 
     pub fn put_vectors(&self, model: &str, items: &[(&str, &[f32])]) -> Result<()> {
@@ -459,18 +478,17 @@ impl Store for Pg {
     }
 
     fn near(&self, scope: &Scope, model: &str, id: &str, k: usize) -> Result<(Graph, HashMap<Id, Vec<f32>>)> {
-        let sql = format!(
-            "SELECT e.belief, e.vec::real[] FROM embeddings e JOIN beliefs b ON b.id = e.belief
-             WHERE e.model = $5 AND (b.id = $6 OR {}) ORDER BY e.vec <=> (SELECT vec FROM embeddings WHERE model = $5 AND belief = $6) LIMIT $7",
-            visible(false)
-        );
-        let private = Aspects::audience_rank("private") as i16;
-        self.with(|c| {
-            let rows = c.query(&sql, &[&scope.home, &scope.tags, &scope.soft, &private, &model, &id, &(k as i64 + 1)])?;
-            let vectors: HashMap<Id, Vec<f32>> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
-            let seeds: Vec<Id> = vectors.keys().cloned().chain([id.to_string()]).collect();
-            Ok((closure(c, &seeds)?, vectors))
-        })
+        self.beside(scope, model, id, k, "ASC")
+    }
+
+    fn far(&self, scope: &Scope, model: &str, id: &str, k: usize) -> Result<(Graph, HashMap<Id, Vec<f32>>)> {
+        self.beside(scope, model, id, k, "DESC")
+    }
+
+    fn after(&self, seq: i64, max: usize) -> Result<Vec<(i64, Id)>> {
+        // A row takes its number before it commits, so the newest few seconds may still have gaps.
+        let sql = "SELECT l.seq, l.id FROM log l JOIN beliefs b USING (id) WHERE l.seq > $1 AND b.content AND l.stored_at < now() - interval '1 minute' ORDER BY l.seq LIMIT $2";
+        self.with(|c| Ok(c.query(sql, &[&seq, &(max as i64)])?.iter().map(|r| (r.get(0), r.get(1))).collect()))
     }
 
     fn claimed(&self, claim: &str) -> Result<Graph> {

@@ -113,17 +113,12 @@ pub struct ScopeMap {
 
 impl ScopeMap {
     pub fn load(dir: &Path) -> ScopeMap {
-        std::fs::read_to_string(dir.join(SCOPE_MAP_FILE))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        memory_store::side(dir).read(SCOPE_MAP_FILE).ok().flatten().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
     }
 
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = dir.join(format!("{SCOPE_MAP_FILE}.tmp"));
-        std::fs::write(&tmp, json + "\n").map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, dir.join(SCOPE_MAP_FILE)).map_err(|e| e.to_string())
+        memory_store::side(dir).write(SCOPE_MAP_FILE, &(json + "\n"))
     }
 
     pub fn products_of(&self, repo: &str) -> Vec<String> {

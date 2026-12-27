@@ -23,7 +23,9 @@ use std::time::SystemTime;
 #[cfg(feature = "postgres")]
 pub mod pg;
 mod queue;
+mod side;
 pub use queue::*;
+pub use side::*;
 
 /// Set to a Postgres URL to keep beliefs there. Deliberately not `DATABASE_URL`: `mem` runs inside
 /// other projects' checkouts, whose own `DATABASE_URL` must never become the memory store.
@@ -106,6 +108,15 @@ pub trait Store {
     /// standing; and their vectors.
     fn near(&self, _scope: &Scope, model: &str, _id: &str, _k: usize) -> Result<(Graph, HashMap<Id, Vec<f32>>)> {
         Ok((self.load()?, self.vectors(model)))
+    }
+    /// As `near`, with the `k` least alike instead.
+    fn far(&self, _scope: &Scope, model: &str, _id: &str, _k: usize) -> Result<(Graph, HashMap<Id, Vec<f32>>)> {
+        Ok((self.load()?, self.vectors(model)))
+    }
+    /// Content beliefs in the order they were stored, from the one after `seq`: (seq, id). For a pass
+    /// that walks the store a little at a time.
+    fn after(&self, _seq: i64, _max: usize) -> Result<Vec<(i64, Id)>> {
+        Err("this store has no index".into())
     }
     /// Every belief with this very claim, and whatever decides its standing. A store without an index
     /// returns everything.
@@ -243,8 +254,8 @@ pub fn url() -> Option<String> {
     std::env::var(URL_ENV).ok().filter(|u| !u.trim().is_empty())
 }
 
-/// The store for `dir`: Postgres when `MEM_DATABASE_URL` is set, else the files in `dir`. Side files
-/// (worker state, scope map, worlds, analytics) stay in `dir` either way.
+/// The store for `dir`: Postgres when `MEM_DATABASE_URL` is set, else the files in `dir`. What
+/// isn't a belief (worker state, scope map, worlds, analytics) is behind [`side`].
 ///
 /// A URL this binary can't honour ends the process: quietly falling back to files would split the
 /// memory in two.

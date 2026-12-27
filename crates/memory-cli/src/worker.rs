@@ -127,7 +127,7 @@ pub struct WorkerState {
 /// max-interval / dream / sweep cadences. Review finding: `finish_foreground_pass` could create
 /// the file with zeroed anchors and re-open the surprise-first-fork hole through a side door.
 pub fn load_state_for_update(dir: &Path) -> WorkerState {
-    let existed = state_path(dir).exists();
+    let existed = memory_store::side(dir).read(STATE_FILE).is_ok_and(|t| t.is_some());
     let mut s = load_state(dir);
     if !existed {
         let now = epoch_now();
@@ -138,12 +138,8 @@ pub fn load_state_for_update(dir: &Path) -> WorkerState {
     s
 }
 
-fn state_path(dir: &Path) -> PathBuf {
-    dir.join(STATE_FILE)
-}
-
 pub fn load_state(dir: &Path) -> WorkerState {
-    let Ok(text) = std::fs::read_to_string(state_path(dir)) else {
+    let Ok(Some(text)) = memory_store::side(dir).read(STATE_FILE) else {
         return WorkerState::default();
     };
     WorkerState {
@@ -166,10 +162,7 @@ pub fn save_state(dir: &Path, s: &WorkerState) {
         "{{\"last_run\":{},\"last_dream\":{},\"last_sweep\":{},\"runs\":{},\"writes_since\":{},\"summary_at\":{},\"surfaced_at\":{},\"last_summary\":\"{}\"}}\n",
         s.last_run, s.last_dream, s.last_sweep, s.runs, s.writes_since, s.summary_at, s.surfaced_at, sanitize(&s.last_summary)
     );
-    let tmp = dir.join(format!("{STATE_FILE}.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, json).is_ok() {
-        let _ = std::fs::rename(&tmp, state_path(dir));
-    }
+    let _ = memory_store::side(dir).write(STATE_FILE, &json);
 }
 
 /// Keep the summary safe inside our one-line hand-rolled JSON (same discipline as the novelty
@@ -357,14 +350,12 @@ fn parse_metric(line: &str) -> Option<Metric> {
 }
 
 pub fn append_metric(dir: &Path, m: &Metric) {
-    use std::io::Write as _;
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(dir.join(METRICS_FILE)) {
-        let _ = f.write_all(metric_json(m).as_bytes());
-    }
+    let _ = memory_store::side(dir).append(METRICS_FILE, &metric_json(m));
 }
 
 fn load_metrics(dir: &Path) -> Vec<Metric> {
-    std::fs::read_to_string(dir.join(METRICS_FILE))
+    memory_store::side(dir)
+        .lines(METRICS_FILE)
         .map(|text| text.lines().filter_map(parse_metric).collect())
         .unwrap_or_default()
 }
@@ -427,8 +418,8 @@ fn metrics_block(dir: &Path, recent: usize) -> String {
 /// failures are swallowed). On the very first write ever, intervals start counting from now —
 /// a brand-new store doesn't fork a surprise LLM pass on write #1.
 pub fn note_writes_and_kick(dir: &Path, n: usize) {
-    if n == 0 {
-        return;
+    if n == 0 || memory_store::queue().is_some() {
+        return; // there, each new memory has jobs of its own (`backlog`)
     }
     let s = {
         let _guard = lock_state(dir);
@@ -449,7 +440,7 @@ pub fn note_writes_and_kick(dir: &Path, n: usize) {
 /// Start a worker if a pass is due, without a write to trip it: the last check before a hosted
 /// server sleeps. Says whether it started one.
 pub fn kick_if_due(dir: &Path) -> bool {
-    if memory_store::queue().is_some() && crate::backlog::on() {
+    if memory_store::queue().is_some() {
         return false; // every save there has a job of its own (`backlog`)
     }
     let w = crate::load_settings().worker;
@@ -1059,7 +1050,7 @@ mod tests {
         save_state(&dir, &s);
         assert_eq!(load_state(&dir).last_sweep, 12345);
         // a pre-sweep state file (no key) parses as 0 → the first worker pass sweeps once
-        std::fs::write(state_path(&dir), "{\"last_run\":9,\"last_dream\":9,\"writes_since\":0,\"summary_at\":0,\"surfaced_at\":0,\"last_summary\":\"\"}\n").unwrap();
+        std::fs::write(dir.join(STATE_FILE), "{\"last_run\":9,\"last_dream\":9,\"writes_since\":0,\"summary_at\":0,\"surfaced_at\":0,\"last_summary\":\"\"}\n").unwrap();
         assert_eq!(load_state(&dir).last_sweep, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }

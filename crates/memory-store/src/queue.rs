@@ -11,7 +11,7 @@ pub struct Save {
     /// When it was accepted, as a belief's `txn_time`.
     pub at: String,
     pub age_secs: i64,
-    /// checking | filed | split | returned | resaved
+    /// checking | filed | split | returned | resaved | refused
     pub state: String,
     pub result: String,
 }
@@ -63,6 +63,13 @@ pub trait Queue: Send + Sync {
     fn add(&self, jobs: &[Todo]) -> Result<()>;
     /// The caller sent the parts of save `id` itself: don't file our split of it.
     fn resaved(&self, id: i64) -> Result<bool>;
+    /// The oldest saves filed without a check, because the judge was away.
+    fn unchecked(&self, max: i64) -> Result<Vec<Save>>;
+    /// Record what became of a save that no job is about any more.
+    fn settle(&self, id: i64, state: &str, result: &str) -> Result<()>;
+    /// Drop the records of saves decided more than `days` ago. The memories stay.
+    fn forget_saves(&self, days: i32) -> Result<u64>;
+    /// The daily clean-up isn't counted: nobody waits for it.
     fn backlog(&self) -> Result<Backlog>;
 }
 

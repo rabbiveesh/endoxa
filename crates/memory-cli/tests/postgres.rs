@@ -74,9 +74,13 @@ impl Drop for Pair {
 
 /// The last recall's hits (ids, in the order shown) and what came from elsewhere.
 fn last_recall(sb: &Sandbox) -> (Value, Value) {
-    let log = std::fs::read_to_string(sb.store().join(".events.jsonl")).unwrap();
+    let var = |name: &str| sb.env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    let log = match (var("MEM_DATABASE_URL"), var("MEM_DATABASE_SCHEMA")) {
+        (Some(url), Some(schema)) => memory_store::Side::lines(&memory_store::pg::Pg::connect(&url, &schema).unwrap(), ".events.jsonl").unwrap(),
+        _ => std::fs::read_to_string(sb.store().join(".events.jsonl")).unwrap(),
+    };
     let ev = log.lines().rev().map(|l| serde_json::from_str::<Value>(l).unwrap()).find(|e| e["cmd"] == "recall").unwrap();
-    assert_eq!(ev["store"].as_str(), sb.env.iter().any(|(k, _)| k == "MEM_DATABASE_URL").then_some("postgres"));
+    assert_eq!(ev["store"].as_str(), var("MEM_DATABASE_URL").map(|_| "postgres"));
     (ev["hits"].clone(), ev["elsewhere"].clone())
 }
 
