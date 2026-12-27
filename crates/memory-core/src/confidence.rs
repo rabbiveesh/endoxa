@@ -59,6 +59,16 @@ impl StructuralConfidence {
         StructuralConfidence { corrob, attacked, oldest_secs: oldest, newest_secs: newest }
     }
 
+    /// Measure recency over this span instead of the graph's own: for a graph that is only the
+    /// neighbourhood of a query, the span of the whole scope.
+    pub fn over(mut self, oldest: &str, newest: &str) -> StructuralConfidence {
+        if let (Some(o), Some(n)) = (iso_to_secs(oldest), iso_to_secs(newest)) {
+            self.oldest_secs = o;
+            self.newest_secs = n;
+        }
+        self
+    }
+
     /// Incoming live `supports` count (entrenchment).
     pub fn corroboration(&self, id: &str) -> u32 {
         self.corrob.get(id).copied().unwrap_or(0)

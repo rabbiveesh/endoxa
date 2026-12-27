@@ -74,7 +74,7 @@ fn promote_branch(dir: &Path, g: &Graph, id: &str, branch: &str, dry_run: bool) 
         }
         let body = format!("(promoted from {from_scope} — original belief {})", b.id);
         let md = promoted_belief_md(new_id, &b.slug, &canon_scope, &b.claim, &body, &iso_now(), &b.id, &b.aspects);
-        std::fs::write(dir.join(format!("{new_id}.md")), md).map_err(|e| format!("failed to write promoted belief: {e}"))?;
+        memory_store::open(dir).put(new_id, &md).map_err(|e| format!("failed to write promoted belief: {e}"))?;
     }
 
     // Carry the edges: remap endpoints into canon, re-emit through the Consolidator.
@@ -128,7 +128,7 @@ pub fn cmd_promote(branch_arg: Option<String>, dry_run: bool) {
     let from_scope = format!("repo:{id}@{branch}");
     let canon_scope = format!("repo:{id}");
     let dir = store_dir();
-    let Ok(g) = Graph::load_dir(&dir) else {
+    let Ok(g) = memory_store::load(&dir) else {
         println!("No memories yet.");
         return;
     };
@@ -271,7 +271,7 @@ pub fn cmd_scope_adopt(ids: Vec<String>, dry_run: bool) {
     };
     let canon = format!("repo:{id}");
     let dir = store_dir();
-    let Ok(g) = Graph::load_dir(&dir) else {
+    let Ok(g) = memory_store::load(&dir) else {
         println!("No memories yet.");
         return;
     };
@@ -415,7 +415,7 @@ pub fn cmd_scope() {
     println!("file a belief elsewhere: mem remember --scope product|toolchain|machine|global \"…\"");
     let Some(id) = repo_id() else { return };
     let dir = store_dir();
-    let Ok(g) = Graph::load_dir(&dir) else { return };
+    let Ok(g) = memory_store::load(&dir) else { return };
     let here = Path::new(".");
     let state = load_state(&dir);
     // Local git evidence now, plus the PR states the last worker pass got from `gh` (calling gh
@@ -506,7 +506,7 @@ pub fn auto_pass(dir: &Path, now: u64) -> (Option<String>, usize) {
     let here = Path::new(".");
     let mut state = load_state(dir);
     state.last_check.insert(id.clone(), now);
-    let Ok(g) = Graph::load_dir(dir) else {
+    let Ok(g) = memory_store::load(dir) else {
         save_state(dir, &state);
         return (None, 0);
     };

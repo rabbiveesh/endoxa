@@ -1,5 +1,8 @@
 # Storage backends — the seam, and the LadybugDB note
 
+> **2026-12:** a hosted server can now keep beliefs in Postgres; local installs stay on files. See
+> [postgres.md](postgres.md). This doc remains the record of the embedded-engine comparison.
+
 Status: note for the future (2026-06). No DB backend exists or is needed yet; this records the
 decision shape so we don't re-derive it. Both candidates were SPIKED on 2026-06-11 — see
 [spike-lbug.md](spike-lbug.md) and [spike-duckdb.md](spike-duckdb.md), and the verdict at the

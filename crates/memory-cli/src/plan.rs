@@ -23,7 +23,7 @@
 //! - **Open leads carry over.** A lead never closed stays a current belief; the next session in the
 //!   same scope is shown it at start.
 
-use crate::{belief_md, content_id, iso_now, slugify, store_dir, truncate, Aspects, Graph};
+use crate::{belief_md, content_id, iso_now, slugify, store_dir, truncate, Aspects};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -255,7 +255,7 @@ fn planned(dir: &Path, session_id: &str, key: &str, subject: &str, description: 
 
 /// Write the lead belief, or reuse an open one with the same claim in this scope.
 fn file_lead(dir: &Path, kind: &str, text: &str, description: &str, scope: &str, session_id: &str) -> (String, String) {
-    if let Ok(g) = Graph::load_dir(dir) {
+    if let Ok(g) = memory_store::load(dir) {
         let defeated = g.defeated();
         if let Some(b) = g.current_content(&defeated).into_iter().find(|b| {
             crate::belief_scope(b) == scope && b.claim.trim().eq_ignore_ascii_case(text.trim()) && matches!(b.aspects.kind.as_deref(), Some("lead" | "hypothesis"))
@@ -281,7 +281,7 @@ fn file_lead(dir: &Path, kind: &str, text: &str, description: &str, scope: &str,
     }
     body.push_str(&format!("(open {kind} from a Claude Code plan, session {short}; close it with `mem plan resolve {slug} --dead-end|--confirmed|--dropped \"…\"`)"));
     let md = belief_md(&id, &slug, scope, &claim, &[], &body, &txn, &a, &crate::Author::cli());
-    if std::fs::write(dir.join(format!("{id}.md")), md).is_ok() {
+    if memory_store::open(dir).put(&id, &md).is_ok() {
         crate::worker::note_writes_and_kick(dir, 1);
     }
     (id, slug)
@@ -399,7 +399,7 @@ fn update_plan(dir: &Path, session_id: &str, input: &Value) -> Option<String> {
 
 /// Is the lead belief still current (not yet superseded or retracted)?
 fn lead_open(dir: &Path, id: &str) -> bool {
-    let Ok(g) = Graph::load_dir(dir) else { return false };
+    let Ok(g) = memory_store::load(dir) else { return false };
     g.by_id(id).is_some() && !g.defeated().contains(id)
 }
 
@@ -483,7 +483,7 @@ fn session_start(dir: &Path) -> Option<String> {
 
 /// Current lead/hypothesis beliefs visible here, newest first.
 fn open_leads(dir: &Path) -> Vec<(String, String, String)> {
-    let Ok(g) = Graph::load_dir(dir) else { return Vec::new() };
+    let Ok(g) = memory_store::load(dir) else { return Vec::new() };
     let sg = crate::scoped_graph(&g, &crate::active_scopes());
     let defeated = sg.defeated();
     let mut v: Vec<_> = sg
@@ -529,7 +529,7 @@ pub fn cmd_resolve(reference: String, outcome: Outcome, body: String) {
         Outcome::Dropped(_) => "dropped",
     });
     let dir = store_dir();
-    let Ok(g) = Graph::load_dir(&dir) else {
+    let Ok(g) = memory_store::load(&dir) else {
         println!("No memories yet.");
         return;
     };

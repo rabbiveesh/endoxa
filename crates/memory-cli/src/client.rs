@@ -36,7 +36,7 @@ pub fn run(base: &str, cmd: &Cmd) -> bool {
         Cmd::Ask { question, limit, world } => ask(base, &question.join(" "), *limit, world.as_deref()),
         Cmd::Rate { items, verdict, note } => rate(base, items, verdict.as_deref(), note),
         Cmd::World { action: None | Some(WorldCmd::List) } => worlds(base),
-        Cmd::Serve { .. } | Cmd::Hook { .. } | Cmd::Stats { .. } | Cmd::Scope { action: None } => return false,
+        Cmd::Serve { .. } | Cmd::Hook { .. } | Cmd::Stats { .. } | Cmd::Db { .. } | Cmd::Scope { action: None } => return false,
         other => {
             let name = format!("{other:?}");
             let name = name.split([' ', '{', '(']).next().unwrap_or("").to_lowercase();

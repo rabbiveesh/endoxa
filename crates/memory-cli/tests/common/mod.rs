@@ -3,7 +3,8 @@
 #![allow(dead_code)]
 
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -77,7 +78,8 @@ impl Sandbox {
         let mut ev = ev;
         ev["cwd"] = Value::String(cwd.to_string_lossy().into_owned());
         let mut child = self.cmd(&self.root).arg("hook").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        child.stdin.take().unwrap().write_all(ev.to_string().as_bytes()).unwrap();
+        // A hook that has nothing to do may exit before it reads this.
+        let _ = child.stdin.take().unwrap().write_all(ev.to_string().as_bytes());
         let o = child.wait_with_output().unwrap();
         assert!(o.status.success());
         String::from_utf8_lossy(&o.stdout).trim().to_string()
@@ -120,4 +122,38 @@ pub fn bash_ok(session: &str, command: &str) -> Value {
 
 pub fn bash_fail(session: &str, command: &str, error: &str) -> Value {
     json!({"session_id": session, "hook_event_name": "PostToolUseFailure", "tool_name": "Bash", "tool_input": {"command": command}, "error": error})
+}
+
+/// A stand-in for ollama's /api/embed, with `embed` as the model.
+pub fn fake_ollama(embed: fn(&str) -> Vec<f32>) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; len];
+            let _ = r.read_exact(&mut body);
+            let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let vecs: Vec<Vec<f32>> = req["input"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|t| embed(t.as_str().unwrap_or("")))
+                .collect();
+            let out = json!({ "embeddings": vecs }).to_string();
+            let mut s = s;
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+        }
+    });
+    url
 }

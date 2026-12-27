@@ -361,6 +361,24 @@ pub fn branches_soft() -> bool {
     std::env::var("MEM_RECALL_BRANCHES").map(|v| v.trim() != "strict").unwrap_or_else(|_| crate::load_settings().recall.branches != "strict")
 }
 
+/// `view`'s visibility rule as a filter for an indexed store: which of the scopes written in its
+/// beliefs (`stored`) are active from `scopes`, and which are other branches seen softly.
+pub fn stored_scope(stored: Vec<String>, scopes: &[String]) -> memory_store::Scope {
+    let repo = scopes.iter().filter_map(|s| s.strip_prefix("repo:")).find(|s| !s.contains('@'));
+    let current = scopes.iter().filter_map(|s| s.strip_prefix("repo:")).find_map(|s| s.split_once('@')).map(|(_, b)| b);
+    let soft_reach = branches_soft();
+    let (mut home, mut soft) = (Vec::new(), Vec::new());
+    for raw in stored {
+        let at = crate::home_scope(&raw).into_owned();
+        if scopes.contains(&at) {
+            home.push(raw);
+        } else if soft_reach && repo.is_some_and(|r| other_branch(&at, r, current).is_some()) {
+            soft.push(raw);
+        }
+    }
+    memory_store::Scope { home, soft, tags: scopes.to_vec(), canon: repo.map(|r| format!("repo:{r}")) }
+}
+
 /// The beliefs visible from `scopes` (an active tag list), with other branches folded in softly.
 pub fn view(g: &Graph, scopes: &[String], reach: Reach) -> View {
     let active: HashSet<&str> = scopes.iter().map(String::as_str).collect();
