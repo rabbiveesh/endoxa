@@ -6,7 +6,7 @@
 
 Every pair within a corpus, outdated memories included, since those are the near-duplicates. Each answer
 holds the closest 500 pairs as "corpus.i.j": thousandths of cosine, with i and j positions in set.json's docs
-of that corpus."""
+of that corpus. `percentiles` is all pairs, from the closest down."""
 import json, math, pathlib, urllib.request
 here = pathlib.Path(__file__).parent
 docs = json.load(open(here / "set.json"))["docs"]
@@ -32,7 +32,7 @@ for ch in "\n".join("\n".join(t) for t in texts):
       out.push([`${k}.${i}.${j}`, Math.round(1000 * v[i].reduce((a, x, n) => a + x * v[j][n], 0) / Math.hypot(...v[i]) / Math.hypot(...v[j]))]);
   }
   out.sort((a, b) => b[1] - a[1]);
-  return { pairs: out.length, top: Object.fromEntries(out.slice(0, 500)) };
+  return { pairs: out.length, top: Object.fromEntries(out.slice(0, 500)), percentiles: Array.from({ length: 100 }, (_, p) => out[Math.floor(out.length * p / 100)][1]) };
 }
 """ % (json.dumps(texts, ensure_ascii=False, indent=0), h))
 
@@ -43,5 +43,5 @@ for k, t in enumerate(texts):
     v = [[x / math.hypot(*a) for x in a] for a in v]
     out += [(f"{k}.{i}.{j}", round(1000 * sum(a * b for a, b in zip(v[i], v[j])))) for i in range(len(v)) for j in range(i)]
 out.sort(key=lambda x: -x[1])
-json.dump({"pairs": len(out), "top": dict(out[:500])}, open(here / "scores" / "pairs-nomic.json", "w"))
+json.dump({"pairs": len(out), "top": dict(out[:500]), "percentiles": [out[len(out) * p // 100][1] for p in range(100)]}, open(here / "scores" / "pairs-nomic.json", "w"))
 print("wrote", len(out), "pairs")

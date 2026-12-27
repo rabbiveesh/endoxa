@@ -370,5 +370,5 @@ async () => {
       out.push([`${k}.${i}.${j}`, Math.round(1000 * v[i].reduce((a, x, n) => a + x * v[j][n], 0) / Math.hypot(...v[i]) / Math.hypot(...v[j]))]);
   }
   out.sort((a, b) => b[1] - a[1]);
-  return { pairs: out.length, top: Object.fromEntries(out.slice(0, 500)) };
+  return { pairs: out.length, top: Object.fromEntries(out.slice(0, 500)), percentiles: Array.from({ length: 100 }, (_, p) => out[Math.floor(out.length * p / 100)][1]) };
 }
