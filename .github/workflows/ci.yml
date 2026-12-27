@@ -11,6 +11,13 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -24,7 +31,11 @@ jobs:
           cache-dependency-path: crates/endoxa-ui/ui/package-lock.json
       - run: npm ci
         working-directory: crates/endoxa-ui/ui
-      - run: cargo test --workspace
+      # the default build (files only, no database client) has to compile too
+      - run: cargo check --workspace --all-targets
+      - run: cargo test --workspace --features memory-cli/postgres,memory-store/postgres
+        env:
+          MEM_TEST_DATABASE_URL: postgres://postgres@localhost:5432/postgres?sslmode=disable
       # worlds keystone: deterministic (no LLM) — the frontier substrate for
       # world-relative reduction must hold on every worlds.json corpus
       - run: cargo run -p memory-cli --bin eval-worlds

@@ -5,41 +5,10 @@
 mod common;
 use common::Sandbox;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
 
-/// A stand-in for ollama's /api/embed: "deploy" points one way, anything else another.
+/// "deploy" points one way, anything else another.
 fn fake_ollama() -> String {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", l.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for s in l.incoming().flatten() {
-            let mut r = BufReader::new(s.try_clone().unwrap());
-            let mut len = 0usize;
-            loop {
-                let mut line = String::new();
-                if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                    break;
-                }
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    len = v.trim().parse().unwrap_or(0);
-                }
-            }
-            let mut body = vec![0; len];
-            let _ = r.read_exact(&mut body);
-            let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            let vecs: Vec<Vec<f32>> = req["input"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|t| if t.as_str().unwrap_or("").contains("deploy") { vec![1.0, 0.0, 0.0] } else { vec![0.0, 0.0, 1.0] })
-                .collect();
-            let out = json!({ "embeddings": vecs }).to_string();
-            let mut s = s;
-            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
-        }
-    });
-    url
+    common::fake_ollama(|t| if t.contains("deploy") { vec![1.0, 0.0, 0.0] } else { vec![0.0, 0.0, 1.0] })
 }
 
 #[test]

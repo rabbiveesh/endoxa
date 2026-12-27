@@ -23,15 +23,16 @@ impl Consolidator {
     /// hash of `(kind, subject, object)`, so re-proposing the same relation is a no-op.
     /// Returns the number of NEW edge-beliefs written.
     pub fn commit(dir: &Path, proposals: &[LinkProposal], scope: &str) -> usize {
+        if proposals.is_empty() {
+            return 0;
+        }
+        let store = memory_store::open(dir);
         let mut written = 0;
         for p in proposals {
             let edge_id =
                 content_id(&format!("{}|{}|{}", p.kind.as_str(), p.subject, p.object));
-            let path = dir.join(format!("{edge_id}.md"));
-            if path.exists() {
-                continue; // already linked — dedup / idempotent
-            }
-            if std::fs::write(&path, relation_belief_md(&edge_id, p, scope)).is_ok() {
+            // `Ok(false)` = already linked — dedup / idempotent
+            if store.put(&edge_id, &relation_belief_md(&edge_id, p, scope)) == Ok(true) {
                 written += 1;
             }
         }

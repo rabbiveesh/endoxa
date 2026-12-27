@@ -406,7 +406,7 @@ struct Lens {
 
 fn lens(r: &Req) -> Result<Lens, Resp> {
     let dir = crate::store_dir();
-    let g = Graph::load_dir(&dir).map_err(|_| Resp::err(404, "no store yet"))?;
+    let g = memory_store::load(&dir).map_err(|_| Resp::err(404, "no store yet"))?;
     let ctx = ctx_of(r);
     let world = world_of(r)?;
     let as_of = as_of(r);
@@ -559,7 +559,7 @@ fn api_context(s: &Server, r: &Req) -> Resp {
         tags.push(json!({ "tag": format!("repo:{r}"), "source": format!("git, {}", ctx.branch.clone().unwrap_or_else(|| "default branch".into())) }));
     }
     // Other branches that have beliefs, with their merge-status weight.
-    let branches: Vec<Value> = match Graph::load_dir(&dir) {
+    let branches: Vec<Value> = match memory_store::load(&dir) {
         Ok(g) if ctx.repo.is_some() => {
             let v = crate::scoped_view(&g, &ctx.tags(), context::Reach::Soft);
             let names: HashSet<&String> = v.off_branch.values().collect();
@@ -895,7 +895,7 @@ fn api_ask(r: &Req) -> Resp {
 fn api_worlds(r: &Req) -> Resp {
     let dir = crate::store_dir();
     let Some(wf) = crate::worlds::load(&dir) else { return Resp::json(200, json!({ "worlds": [] })) };
-    let g = match Graph::load_dir(&dir) {
+    let g = match memory_store::load(&dir) {
         Ok(g) => g,
         Err(_) => return Resp::err(404, "no store yet"),
     };

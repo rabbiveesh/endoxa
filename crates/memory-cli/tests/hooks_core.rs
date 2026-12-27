@@ -69,7 +69,7 @@ fn session_start_exports_the_session_and_hooks_log_their_arm() {
 
 #[test]
 fn hooks_stay_out_of_endoxas_own_model_calls_and_stats_drop_old_ghosts() {
-    let mut sb = Sandbox::new("hooks-child");
+    let mut sb = Sandbox::new("hooks-judge");
     let a = sb.repo("alpha");
     let tmp = sb.root.join("tmp");
     std::fs::create_dir_all(&tmp).unwrap();
