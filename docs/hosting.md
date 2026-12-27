@@ -25,9 +25,6 @@ There is no delete. A memory can be superseded over MCP, and the old one stays o
   `owner/name`, and `branch` when it is on one. Memories are filed under the repo's bare name, as
   they are locally. A save goes to the repo unless the session names a branch, because cloud
   branches come and go. With no repo it must say `everywhere: true`.
-- **Which repos.** Any. The checkout's folder on a laptop can have another name than the repo on
-  GitHub, and `mem` files by folder. To have older memories found under the GitHub name, map them in
-  `scope-aliases.json` beside the memories and restart: `{ "repo:<folder>": "repo:<name>" }`.
 
 ## Sign-in
 
