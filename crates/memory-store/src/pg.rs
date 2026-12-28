@@ -16,7 +16,7 @@ mod side;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 /// Bump when `schema.sql` changes shape.
-const SCHEMA: &str = "3";
+const SCHEMA: &str = "4";
 /// Bump when what we derive from a belief's text changes (tokenizer, edge semantics, columns): the
 /// next connection rebuilds the derived tables.
 const DERIVED: &str = "1";
@@ -299,7 +299,7 @@ impl Pg {
         }
         self.with(|c| {
             let mut t = c.transaction()?;
-            let st = t.prepare("INSERT INTO embeddings (model, belief, vec) VALUES ($1, $2, $3::real[]::vector) ON CONFLICT DO NOTHING")?;
+            let st = t.prepare("INSERT INTO embeddings (model, belief, vec) VALUES ($1, $2, $3::real[]::halfvec) ON CONFLICT DO NOTHING")?;
             for (id, v) in items {
                 t.execute(&st, &[&model, id, v])?;
             }
@@ -544,7 +544,7 @@ impl Store for Pg {
                 args.extend([&model as &(dyn ToSql + Sync), &v, &k]);
                 let rows = t.query(
                     &format!(
-                        "SELECT e.belief, (e.vec <=> $6::real[]::vector)::float4 AS d FROM embeddings e JOIN beliefs b ON b.id = e.belief
+                        "SELECT e.belief, (e.vec <=> $6::real[]::halfvec)::float4 AS d FROM embeddings e JOIN beliefs b ON b.id = e.belief
                          WHERE e.model = $5 AND {seen} ORDER BY d LIMIT $7"
                     ),
                     &args,
@@ -582,7 +582,7 @@ impl Store for Pg {
             if let Some((model, v)) = q.vector {
                 let rest: Vec<&String> = bm25.keys().filter(|id| !cosine.contains_key(*id)).collect();
                 let rows = t.query(
-                    "SELECT belief, (1 - (vec <=> $3::real[]::vector))::float4 FROM embeddings WHERE model = $1 AND belief = ANY($2)",
+                    "SELECT belief, (1 - (vec <=> $3::real[]::halfvec))::float4 FROM embeddings WHERE model = $1 AND belief = ANY($2)",
                     &[&model, &rest, &v],
                 )?;
                 cosine.extend(rows.iter().map(|r| (r.get::<_, Id>(0), r.get::<_, f32>(1))));
