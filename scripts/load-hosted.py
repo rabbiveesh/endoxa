@@ -34,6 +34,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 REPO = "someone/parser"
 PORTS = []
 REMOTE = []
+TOKEN = os.environ.get("LOAD_TOKEN", "t")
 HOST = os.environ.get("LOAD_HOST", "127.0.0.1")  # where the stand-ins listen
 EMBED, CHAT, CLOUD, WIRE, MEM = (int(os.environ.get("LOAD_PORT", 9911)) + i for i in range(5))  # servers are MEM and up
 CLOUD_MODEL = "cloudflare:@cf/qwen/qwen3-embedding-0.6b"
@@ -191,7 +192,7 @@ def call(tool, args, words=False):
     try:
         if REMOTE: c = http.client.HTTPSConnection(REMOTE[0], timeout=60)
         else: c = http.client.HTTPConnection("127.0.0.1", random.choice(PORTS), timeout=60)
-        c.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}), {"Authorization": "Bearer t"})
+        c.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}), {"Authorization": "Bearer " + TOKEN})
         r = json.loads(c.getresponse().read())["result"]
         text = r["content"][0]["text"]
         how = "ok" if not r.get("isError") else "busy" if "busy" in text or "still saving" in text or "again" in text or "Not saved" in text else "error: " + text[:90]
@@ -249,7 +250,7 @@ def main():
     os.symlink("/usr/bin/curl", f"{root}/bin/curl")
     env = dict(os.environ, PATH=f"{root}/bin", MEMORY_DIR=store, HOME=root, XDG_CONFIG_HOME=root, NO_PROXY="127.0.0.1", OLLAMA_URL=f"http://127.0.0.1:{EMBED}", MALLOC_ARENA_MAX="2",
                ANTHROPIC_BASE_URL=f"http://127.0.0.1:{CHAT}", ANTHROPIC_API_KEY="x", PREJUDGE_MODEL="anthropic:sonnet", JUDGE_MODEL="anthropic:haiku",
-               MEM_CHAT_SECS="20", MEM_SERVE_TOKEN="t")
+               MEM_CHAT_SECS="20", MEM_SERVE_TOKEN=TOKEN)
     if a.cloudflare is not None: env.update(EMBED_MODEL=CLOUD_MODEL, CLOUDFLARE_BASE_URL=f"http://127.0.0.1:{CLOUD}", CLOUDFLARE_ACCOUNT_ID="test", CLOUDFLARE_API_TOKEN="test")
     for k in ("MEM_NO_BG", "MEM_URL", "MEM_DATABASE_URL"): env.pop(k, None)
     seed, wire, db = store, None, dict(env)
