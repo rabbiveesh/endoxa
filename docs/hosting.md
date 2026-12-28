@@ -103,15 +103,19 @@ store as `<date>.tgz`, kept for 30 days: unpack it and `mem` works on it.
 
 A server that kept its store on a volume moves like this. Saves are refused for a few minutes and recalls go on.
 
-1. Deploy this version while `fly.toml` still has the volume, and set `MEM_DATABASE_URL` with `--stage`, so that the
-   server doesn't use it yet. The next steps run on the machine (`fly ssh console`), with the address in the
-   environment of that shell.
+1. Take a snapshot of the volume. Deploy this version while `fly.toml` still has the volume. Only then set
+   `MEM_DATABASE_URL` with `--stage` (`fly mpg attach … --hide-connection-string` does so by itself): a deploy applies
+   what is staged, and the server would start on an empty database. Until step 4 nobody may deploy or change a secret.
 2. `touch /data/beliefs/.paused`. From here a save is told it was not saved and to come back in 5 minutes.
-3. `mem db import /data/beliefs`, then `mem db export /data/back` and `diff -r -x '.*' /data/beliefs /data/back`: every
-   memory has to be there, byte for byte. Import with `EMBED_MODEL` set to each model that has vectors.
-4. `deploy/ship.sh` with the `[[mounts]]` part gone from `fly.toml`. It replaces the machine and leaves the volume.
+3. Fork the volume, and start a machine with the same image and the fork at `/data` (`fly machine run` gives it the
+   staged address). On it, `mem db import /data/beliefs`, once with `EMBED_MODEL` set to each model that has vectors.
+   Then `mem db export /data/back` and `diff -r -x '.*' /data/beliefs /data/back`: every memory has to be there, byte for
+   byte. This took a minute for 1,900 memories.
+4. `deploy/ship.sh --yes` with the `[[mounts]]` part gone from `fly.toml`. It replaces the machine, which is away for
+   some seconds, and leaves the volume. Without `--yes` Fly refuses.
 
-**Back again:** `mem db export` into an empty directory gives a store of files, with whatever was saved since. Keep
+**Back again:** `fly secrets unset --stage MEM_DATABASE_URL`, deploy with `[[mounts]]`, delete `.paused`: the store as it
+was at step 2, in about 30 seconds. What was saved since is in `mem db export`, which gives a store of files. Keep
 the volume until you are sure; it still has the store as it was.
 
 ## Memories filed under another name

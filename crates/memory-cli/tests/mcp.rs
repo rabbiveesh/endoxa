@@ -200,6 +200,12 @@ fn a_cloud_session_saves_and_recalls() {
     assert!(!err && out.contains("CDN config"), "{out}");
     let (out, err) = tool(p, t, "rate", json!({ "recall": recall, "labels": [{ "rank": 1, "label": "used" }], "verdict": "answered" }));
     assert!(!err, "{out}");
+    // It asks for a rating now and then, and says the name of every recall for those who always rate.
+    let (out, _) = tool(p, t, "recall", json!({ "query": "widget cache expiry", "repo": "dana/widgets" }));
+    assert!(!out.contains("please rate"), "{out}");
+    let recall = out.rsplit("(recall ").next().unwrap().trim_end_matches(')').to_string();
+    let (out, err) = tool(p, t, "rate", json!({ "recall": recall, "labels": [{ "rank": 1, "label": "relevant" }], "verdict": "partial" }));
+    assert!(!err && out.starts_with("Rated r"), "{out}");
 
     // Replacing it works from another place than the server's own.
     let (out, _) = tool(p, t, "remember", json!({ "claim": "The widget cache now expires after a day.", "repo": "dana/widgets", "supersedes": slug }));
