@@ -1869,16 +1869,24 @@ pub struct SweepPassResult {
     pub backlog_remaining: usize,
 }
 
+// A supersession hides the whole older belief, so both ask about all of it. Asked only whether it had
+// become misleading, the judge hid a page on how a system works because one detail of it had changed.
 const PROPOSE_SYS: &str = "You judge whether a NEWER belief makes an OLDER belief stale. \
-Answer SUPERSEDES only if a reader acting on the OLDER belief today would be MISLED because the \
-newer one reports the situation changed (fixed/replaced/reversed). Answer INDEPENDENT if both can \
+SUPERSEDES hides the whole OLDER belief from an engineer's memory. Answer SUPERSEDES only if the \
+newer one reports that the OLDER belief's main point no longer holds (fixed/replaced/reversed), and \
+nothing else the older one says is still useful. Answer PARTLY if the newer one changes a detail, a \
+step, a name or one item of the older one while the rest still holds. Answer INDEPENDENT if both can \
 be true at once, if they merely overlap in topic, or if the newer one just adds detail. Be strict; \
-default to INDEPENDENT when unsure. Reply JSON: {\"verdict\":\"SUPERSEDES\"|\"INDEPENDENT\",\"why\":\"<12 words>\"}";
+when unsure, do not answer SUPERSEDES. Reply JSON: \
+{\"verdict\":\"SUPERSEDES\"|\"PARTLY\"|\"INDEPENDENT\",\"why\":\"<12 words>\"}";
 const REFUTE_SYS: &str = "Someone claims the NEWER belief makes the OLDER one stale and that \
 the older should be RETRACTED from an engineer's memory. Your job is to REFUTE that claim. \
-Retracting a still-true belief destroys information, so argue for keeping it. Answer KEEP unless \
-the older belief is now positively MISLEADING (it asserts a state of the world that the newer \
-belief says has changed). Reply JSON: {\"verdict\":\"KEEP\"|\"MISLEADING\",\"why\":\"<12 words>\"}";
+Retracting removes ALL of the older belief, not only the part that changed, and destroys whatever in it \
+is still true. First look for something the older belief says that the newer one neither contradicts \
+nor repeats, and that an engineer could still use: a step, a rule, a name, a cause, how the parts fit \
+together. If there is any, answer KEEP, even if another part is outdated. Answer MISLEADING only if the \
+older belief's main point is now false and nothing useful would be lost with it. Reply JSON: \
+{\"still_useful\":\"<what would be lost, or none>\",\"verdict\":\"KEEP\"|\"MISLEADING\",\"why\":\"<12 words>\"}";
 
 fn sweep_ask(model: &str, sys: &str, older: &Belief, newer: &Belief, stale_word: &str) -> Option<SweepVerdict> {
     let day = |b: &Belief| if b.txn_time.len() >= 10 { b.txn_time[..10].to_string() } else { "?".into() };
