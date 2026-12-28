@@ -106,7 +106,7 @@ Dec 28, 20 perl-lsp sessions, 110 saves a minute, all to one server. Nothing was
   answers, and all 20 sessions share one such note, so recalls queued behind it and one was turned away. Now only a
   save waits for the disk (`synchronous_commit`): that is the one thing a caller is told has been stored. A crash of the
   database can cost the last moment of notes, logs and finished jobs; those jobs run again.
-- **The server used twice the CPU it may use for good**, at 6 to 8 calls at once, and Fly would only have woken a second one
+- **The server used three to four times the CPU it may use for good** (6.25% of its two cores), at 6 to 8 calls at once, and Fly would only have woken a second one
   at 25. Now it does at 4.
 - **Each model call started curl with a new TLS connection**, several for each save. A server now keeps them open
   (`memory-embed`'s `kept` feature). The rehearsal's stand-ins spoke plain HTTP, so it never showed this cost.
