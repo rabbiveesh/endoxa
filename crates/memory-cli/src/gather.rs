@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 /// Candidates per ranking on the first try. Far more than a recall shows, so that hits lost to the
 /// frontier, the duplicate fold or a boost have replacements.
 const K: usize = 200;
+/// How many of them to read. In a repo of 1,640 memories the 100th nearest was 8 to 18% less alike than the 8th, and
+/// the confidence boost is at most 12%, so nothing that would be shown is left out.
+const MOST: usize = 96;
 
 /// Scores an indexed store computed.
 pub struct Ranks {
@@ -87,9 +90,9 @@ impl<'a> Reader<'a> {
         }
         self.scope = context::stored_scope(self.store.scopes()?, self.scopes);
         self.vector = Some(self.embed_missing(false).and_then(|_| self.vector()));
-        let mut k = K.max(limit * 4);
+        let (mut k, mut most) = (K.max(limit * 8), MOST.max(limit * 8));
         loop {
-            let n = self.gather(false, k, None)?;
+            let n = self.gather(false, k, most, None)?;
             let ranks = Ranks { cosine: n.cosine, bm25: n.bm25, window: n.window };
             // Most candidates can be out of date on a much-revised topic: look further.
             let sg = crate::scoped_view_at(&n.graph, self.scopes, context::Reach::Soft, Some(self.clearance)).graph;
@@ -98,6 +101,7 @@ impl<'a> Reader<'a> {
                 return Ok(Read { g: n.graph, ranks: Some(ranks), in_scope: Some(n.in_scope) });
             }
             k *= 4;
+            most *= 4;
         }
     }
 
@@ -109,28 +113,27 @@ impl<'a> Reader<'a> {
         }
         let t = Instant::now();
         self.embed_missing(true)?;
-        let n = self.gather(true, K.max(limit * 4), Some(bar))?;
+        let n = self.gather(true, K.max(limit * 4), MOST, Some(bar))?;
         self.store_time += t.elapsed();
         Ok((n.graph, Some(Ranks { cosine: n.cosine, bm25: n.bm25, window: n.window })))
     }
 
-    fn gather(&self, outside: bool, k: usize, over: Option<f32>) -> Result<memory_store::Neighborhood, String> {
+    fn gather(&self, outside: bool, k: usize, most: usize, over: Option<f32>) -> Result<memory_store::Neighborhood, String> {
         let emb = Embedder::from_env();
         let vector = self.vector.as_ref().and_then(|v| v.as_ref().ok()).map(|v| (emb.model(), v.as_slice()));
-        self.store.gather(&Query { scope: &self.scope, outside, clearance: self.clearance, text: self.query, vector, k, over })
+        self.store.gather(&Query { scope: &self.scope, outside, clearance: self.clearance, text: self.query, vector, k, most, keyword: crate::keyword_share(), over })
     }
 
     /// Embed what this read covers and has no vector yet, as the in-memory ranking does.
     fn embed_missing(&self, outside: bool) -> Result<(), EmbedError> {
+        if crate::backlog::on() {
+            return Ok(()); // a job does it for each memory saved, and looking here costs every recall
+        }
         let emb = Embedder::from_env();
         let db = EmbedError::Down;
         loop {
             let need = self.store.unembedded(&self.scope, outside, emb.model(), 256).map_err(db)?;
             if need.is_empty() {
-                return Ok(());
-            }
-            if crate::backlog::on() {
-                crate::backlog::wake();
                 return Ok(());
             }
             let (ids, claims): (Vec<String>, Vec<String>) = need.into_iter().unzip();

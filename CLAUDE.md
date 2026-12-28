@@ -106,7 +106,7 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
 - **`crates/memory-store`** — where beliefs live: `Files` (default) or `Pg` (`--features postgres` +
   `MEM_DATABASE_URL`, for the hosted server), chosen by `memory_store::open(dir)`. **Read and write beliefs
   and vectors only through it**, never `Graph::load_dir` or `fs::write` in `memory-cli`. `load` = whole
-  graph; `gather`/`around` = a query's or a belief's neighbourhood, on which `defeated()` gives the same answers
+  graph; `gather`/`around` = a query's likeliest answers' (`Query::most`) or a belief's neighbourhood, on which `defeated()` gives the same answers
   (`memory-cli/src/gather.rs` is the caller). `mem db status|import|export|reindex`. Changing the tokenizer
   or edge semantics means bumping `DERIVED` in `pg.rs`. See `docs/design/postgres.md`.
 - **`crates/memory-embed`** — embeddings (shells to `curl`; only a server, built with `postgres`, keeps connections open with `ureq` for model calls, see `model_call`) + on-disk

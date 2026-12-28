@@ -470,6 +470,32 @@ fn derive(t: &mut Transaction, beliefs: &[Belief]) -> std::result::Result<(), po
     Ok(())
 }
 
+/// Leave the `most` candidates that will rank highest, and the top quarter of that by either score alone. True
+/// if any had to go. The caller's own ranking adds a little for confidence, so `most` is to be several times
+/// what it shows.
+fn keep_best(cosine: &mut HashMap<Id, f32>, bm25: &mut HashMap<Id, f32>, most: usize, keyword: f32) -> bool {
+    let ids: HashSet<&Id> = cosine.keys().chain(bm25.keys()).collect();
+    if ids.len() <= most {
+        return false;
+    }
+    let top = |m: &HashMap<Id, f32>| m.values().copied().fold(0.0, f32::max);
+    let (closest, best) = (top(cosine), top(bm25));
+    let words = |id: &Id| if best > 0.0 { bm25.get(id).copied().unwrap_or(0.0) / best } else { 0.0 };
+    // One without a vector yet goes by its words, as in the caller's ranking.
+    let blended = |id: &Id| cosine.get(id).map_or((closest + keyword) * words(id), |c| c + keyword * words(id));
+    let first = |score: &dyn Fn(&Id) -> f32, n: usize| -> Vec<Id> {
+        let mut v: Vec<(f32, &Id)> = ids.iter().map(|id| (score(id), *id)).collect();
+        v.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        v.into_iter().take(n).map(|x| x.1.clone()).collect()
+    };
+    let mut keep: HashSet<Id> = first(&blended, most).into_iter().collect();
+    keep.extend(first(&words, most / 4));
+    keep.extend(first(&|id| cosine.get(id).copied().unwrap_or(0.0), most / 4));
+    cosine.retain(|id, _| keep.contains(id));
+    bm25.retain(|id, _| keep.contains(id));
+    true
+}
+
 fn graph(texts: impl Iterator<Item = String>) -> Graph {
     let mut beliefs: Vec<Belief> = texts.filter_map(|md| Belief::parse(&md)).collect();
     beliefs.sort_by(|a, b| a.slug.cmp(&b.slug)); // as Graph::load_dir does
@@ -561,7 +587,13 @@ impl Store for Pg {
 
     fn scopes(&self) -> Result<Vec<String>> {
         self.read_renames()?;
-        self.with(|c| Ok(c.query("SELECT DISTINCT scope FROM beliefs", &[])?.iter().map(|r| r.get(0)).collect()))
+        // One index lookup per scope. DISTINCT reads every row, on every recall.
+        let sql = "WITH RECURSIVE s AS (
+                     (SELECT scope FROM beliefs WHERE content ORDER BY scope LIMIT 1)
+                     UNION ALL
+                     SELECT (SELECT scope FROM beliefs WHERE content AND scope > s.scope ORDER BY scope LIMIT 1) FROM s WHERE s.scope IS NOT NULL
+                   ) SELECT scope FROM s WHERE scope IS NOT NULL";
+        self.with(|c| Ok(c.query(sql, &[])?.iter().map(|r| r.get(0)).collect()))
     }
 
     fn near(&self, scope: &Scope, model: &str, id: &str, k: usize) -> Result<(Graph, HashMap<Id, Vec<f32>>)> {
@@ -673,6 +705,12 @@ impl Store for Pg {
                 cosine.extend(rows.iter().map(|r| (r.get::<_, Id>(0), r.get::<_, f32>(1))));
             }
 
+            // An outside read is after those over the bar and nothing else.
+            if let Some(bar) = q.over {
+                cosine.retain(|_, c| *c > bar);
+                bm25.retain(|id, _| cosine.contains_key(id));
+            }
+            cut |= keep_best(&mut cosine, &mut bm25, q.most, q.keyword);
             let mut seeds: HashSet<Id> = cosine.keys().chain(bm25.keys()).cloned().collect();
             if let Some(canon) = &q.scope.canon {
                 let twins: Vec<Id> = seeds.iter().map(|id| content_id(&format!("promote|{id}|{canon}"))).collect();
