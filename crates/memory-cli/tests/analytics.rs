@@ -10,6 +10,13 @@ struct Sandbox {
 }
 
 impl Sandbox {
+    /// The full name of the memory whose name starts with these words.
+    fn name(&self, words: &str) -> String {
+        let md = std::fs::read_dir(self.root.join("store")).unwrap().flatten().filter_map(|e| std::fs::read_to_string(e.path()).ok());
+        let mut names = md.filter_map(|t| t.lines().find_map(|l| l.strip_prefix("slug: ").map(String::from)));
+        names.find(|n| n.strip_prefix(words).is_some_and(|t| t.len() == 7)).unwrap_or_else(|| panic!("no memory named {words}"))
+    }
+
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -151,13 +158,13 @@ fn expands_chain_into_drill_downs() {
     let sb = Sandbox::new();
     let s = [("MEM_SESSION", "d1")];
     sb.mem(&s, &["remember", "the cache is keyed by tenant"]);
-    sb.mem(&s, &["remember", "the cache key includes the locale", "--supersedes", "the-cache-is-keyed-by-tenant"]);
+    sb.mem(&s, &["remember", "the cache key includes the locale", "--supersedes", &sb.name("the-cache-is-keyed-by-tenant")]);
     sb.mem(&s, &["remember", "unrelated: deploys go out on tuesday"]);
     sb.mem(&s, &["recall", "cache"]);
-    let out = sb.mem(&s, &["expand", "the-cache-key-includes-the-locale"]);
+    let out = sb.mem(&s, &["expand", &sb.name("the-cache-key-includes-the-locale")]);
     assert!(out.contains("the-cache-is-keyed-by-tenant"), "{out}");
-    sb.mem(&s, &["expand", "the-cache-is-keyed-by-tenant"]);
-    sb.mem(&s, &["expand", "unrelated-deploys-go-out-on-tuesday"]);
+    sb.mem(&s, &["expand", &sb.name("the-cache-is-keyed-by-tenant")]);
+    sb.mem(&s, &["expand", &sb.name("unrelated-deploys-go-out-on-tuesday")]);
 
     let ex: Vec<_> = sb.events().into_iter().filter(|e| e["cmd"] == "expand").collect();
     assert_eq!(ex[0]["from"], "hit");

@@ -398,11 +398,18 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
             let g = memory_store::open(&dir).around(&[&r]).map_err(RememberErr::Io)?;
             match g.resolve_ref(&r) {
                 Some(id) => Some((kind, id)),
-                None => return Err(RememberErr::Usage(format!("no belief '{r}' to link to"))),
+                None => return Err(RememberErr::Usage(shared_name(&g, &r, "link").unwrap_or_else(|| format!("no belief '{r}' to link to")))),
             }
         }
         None => None,
     };
+    // A name that several memories share doesn't say which one to replace. A save already accepted by a
+    // server is past refusing: it is filed, and says that it replaced nothing.
+    let unclear = supersedes.as_deref().and_then(|r| unclear_target(&dir, r, &ctx, &tags));
+    if let Some(why) = unclear.as_ref().filter(|_| at.is_none()) {
+        return Err(RememberErr::Usage(format!("Nothing was saved. {why}")));
+    }
+    let unclear = unclear.map(|why| format!("Nothing was replaced. {why}"));
     let author_scoped = !tags.is_empty();
     let here = ctx.write_home();
     ev.set("supersedes", supersedes.is_some());
@@ -426,7 +433,7 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
         ev.set("id", id.clone());
         let linked = if hints.is_empty() { 0 } else { consolidate(&dir, &id, &tags[0], ctx.tags(), &hints) };
         ev.set("linked", linked);
-        return Ok(RememberOut { id, slug, tags, linked, aspects, again: true, prejudge: "off", note: None });
+        return Ok(RememberOut { id, slug, tags, linked, aspects, again: true, prejudge: "off", note: unclear });
     }
 
     // PREJUDGE: one claim per belief, aspects filled before the belief exists (cheap to get right
@@ -434,7 +441,7 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     // unreachable judge never blocks a write.
     let settings = load_settings().remember;
     let mut prejudge_state = "off";
-    let mut note = None;
+    let mut note = unclear;
     if settings.prejudge && !no_prejudge {
         let model = std::env::var("PREJUDGE_MODEL").unwrap_or(settings.prejudge_model);
         let Some(_judging) = backlog::JUDGE.enter(backlog::PATIENCE) else { return Err(RememberErr::Busy) };
@@ -462,7 +469,8 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
             Err(e) => {
                 prejudge_state = "unavailable";
                 ev.set("prejudge", "unavailable");
-                note = Some(format!("note: prejudge unavailable ({}); stored without the one-claim check", truncate(&e, 120)));
+                let unjudged = format!("note: prejudge unavailable ({}); stored without the one-claim check", truncate(&e, 120));
+                note = Some(note.map_or(unjudged.clone(), |n: String| format!("{unjudged}\n{n}")));
             }
         }
     }
@@ -488,6 +496,20 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     // Finding what it replaces takes the store in memory; without that, saving is writing one file.
     let turn = if hints.is_empty() && backlog::on() { None } else { Some(backlog::turn().ok_or(RememberErr::Busy)?) };
     ev.set("waited", turn.as_ref().map_or(0, |t| t.waited.as_millis() as u64));
+    // Two notes that say nearly the same go stale one at a time, so the author hears of the other now.
+    // Whoever named one to replace or link has seen what is there.
+    if hints.is_empty() && link.is_none() {
+        let near = near_copies(&dir, &id, &claim, &[ctx.tags(), tags.clone()].concat(), turn.is_some());
+        if let Some(near) = &near {
+            ev.set("alike", near.iter().map(|n| n.0.clone()).collect::<Vec<_>>());
+        }
+        let near = near.unwrap_or_default();
+        if !near.is_empty() {
+            let list: String = near.iter().map(|(_, name, c)| format!("\n  [{name}] {}", truncate(c, 300))).collect();
+            let told = format!("Very like what is already on file:{list}\nAll are kept. If yours takes the place of one, save it again, word for word, with `supersedes` naming that one.");
+            note = Some(note.map_or(told.clone(), |n| format!("{n}\n{told}")));
+        }
+    }
     memory_store::open(&dir).put(&id, &md).map_err(RememberErr::Io)?;
 
     let mut linked = consolidate(&dir, &id, &scope, ctx.tags(), &hints);
@@ -514,6 +536,86 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     worker::note_writes_and_kick(&dir, 1);
     worker::maybe_kick_promote(&dir);
     Ok(RememberOut { id, slug, tags, linked, aspects, again: false, prejudge: prejudge_state, note })
+}
+
+/// When different memories share the name `r`: a message listing them by id. `on` is what was to be
+/// done with it (replace|expand|forget|link|resolve), for the event log.
+pub(crate) fn shared_name(g: &Graph, r: &str, on: &'static str) -> Option<String> {
+    const MOST: usize = 20;
+    let memory_core::Named::Several(all) = g.named(r) else { return None };
+    let mut ev = analytics::Event::start("shared_name");
+    ev.set("on", on);
+    ev.set("sharing", all.len());
+    let defeated = g.defeated();
+    let mut out = format!("{} memories share the name '{r}'. Use the id of the one you mean:", all.len());
+    for b in all.iter().take(MOST) {
+        let gone = if defeated.contains(&b.id) { "  (no longer holds)" } else { "" };
+        out.push_str(&format!("\n  [{}] {}{gone}", b.id, truncate(&b.claim, 200)));
+    }
+    if all.len() > MOST {
+        out.push_str(&format!("\n  … and {} older ones", all.len() - MOST));
+    }
+    Some(out)
+}
+
+/// Why `r` can't be replaced from here: its name is shared. A store that can't be read has no objection.
+pub(crate) fn unclear_target(dir: &std::path::Path, r: &str, ctx: &context::Context, tags: &[String]) -> Option<String> {
+    let g = memory_store::open(dir).around(&[r]).ok()?;
+    shared_name(&scoped_graph(&g, &[&ctx.tags(), tags].concat()), r, "replace")
+}
+
+/// Two claims with this share of their words in common say nearly the same thing. In the sample corpora
+/// 13 of 337 memories have such a neighbour, and those read are restatements or corrections of it.
+const ALIKE: f32 = 0.55;
+
+/// The current memories visible from `scopes` that say nearly what `claim` does, closest first:
+/// (id, name, claim). By words, because a new memory has no vector yet. None when it didn't look: with the
+/// database overloaded or no turn free a save goes ahead unwarned, and the daily clean-up compares them anyway.
+fn near_copies(dir: &std::path::Path, id: &str, claim: &str, scopes: &[String], in_turn: bool) -> Option<Vec<(String, String, String)>> {
+    if backlog::strained() {
+        return None;
+    }
+    let turn = if in_turn { None } else { backlog::turn() };
+    if !in_turn && turn.is_none() {
+        return None;
+    }
+    let store = memory_store::open(dir);
+    let scope = if store.indexed() { store.scopes().map(|s| context::stored_scope(s, scopes)) } else { Ok(Default::default()) };
+    let g = match scope.and_then(|s| store.alike(&s, claim, ALIKE, 10)) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("(couldn't look for near copies: {e})");
+            return None;
+        }
+    };
+    let sg = scoped_graph(&g, scopes);
+    let defeated = sg.defeated();
+    let mut near: Vec<(f32, &Belief)> =
+        sg.current_content(&defeated).into_iter().filter(|b| b.id != id).map(|b| (keyword::overlap(claim, &b.claim), b)).filter(|n| n.0 >= ALIKE).collect();
+    near.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    let mut said = std::collections::HashSet::new();
+    Some(near.into_iter().filter(|n| said.insert(&n.1.claim)).take(3).map(|(_, b)| (b.id.clone(), sg.name(b).to_string(), b.claim.clone())).collect())
+}
+
+/// `b` and every current copy of it visible from `scopes`: memories with the very same claim, such as a
+/// promoted one and its branch original. What becomes of one becomes of all, or the others would go on
+/// saying it: (id, home scope).
+fn copies(dir: &std::path::Path, b: &Belief, scopes: &[String]) -> Vec<(String, String)> {
+    let mut all = vec![(b.id.clone(), belief_scope(b).into_owned())];
+    if b.relation.is_none() {
+        if let Ok(g) = memory_store::open(dir).claimed(&b.claim) {
+            let sg = scoped_graph(&g, scopes);
+            let defeated = sg.defeated();
+            all.extend(sg.current_content(&defeated).into_iter().filter(|c| c.claim == b.claim && c.id != b.id).map(|c| (c.id.clone(), belief_scope(c).into_owned())));
+        }
+    }
+    all
+}
+
+/// `unclear_target` for a save as it was sent.
+pub(crate) fn check_target(req: &RememberReq) -> Option<String> {
+    let ctx = req.ctx.clone().unwrap_or_else(context::Context::detect);
+    unclear_target(&store_dir(), req.supersedes.as_deref()?, &ctx, &author_tags(req, &ctx).ok()?)
 }
 
 /// The current memory that already says exactly this, here: (id, slug, tags). `tags` are the ones the
@@ -575,6 +677,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
                 return;
             }
         };
+    ev.set("folded", hits.iter().filter_map(|h| absorbed.get(&h.0)).sum::<usize>());
     ev.set("mode", if lexical { "lexical" } else { "semantic" });
     ev.set("dropped", dropped);
     note_embedder(&mut ev, no_vector, spent);
@@ -596,7 +699,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     }
     // Affordances: annotate each hit with its current edge-counts so the robot KNOWS what's
     // expandable (and can probe with `mem expand`) — we don't walk the graph for it here.
-    let slug_of = |id: &str| sg.by_id(id).map(|b| b.slug.clone());
+    let slug_of = |id: &str| sg.by_id(id).map(|b| sg.name(b).to_string());
     let mut any_expandable = false;
     let mut any_contest = false;
     for (id, slug, claim, score) in &hits {
@@ -648,7 +751,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
             let named: Vec<String> = cs
                 .iter()
                 .map(|c| {
-                    let by = sg.by_id(&c.by).or_else(|| g.by_id(&c.by)).map(|b| b.slug.clone()).unwrap_or_else(|| c.by.clone());
+                    let by = sg.by_id(&c.by).or_else(|| g.by_id(&c.by)).map(|b| sg.name(b).to_string()).unwrap_or_else(|| c.by.clone());
                     let verb = if c.kind == EdgeKind::Retracts { "retracted" } else { "superseded" };
                     format!("{verb} on {} by [{by}]", c.branch)
                 })
@@ -883,7 +986,7 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
     // ONE display slot: rewrite each member-hit onto its representative (surface the rep's
     // slug+claim, keep the BEST score seen for the cluster), then dedup so the cluster occupies a
     // single row. Frontier/defeated logic is untouched — every member stays current on disk.
-    let (fold, absorbed) = collapse_map(&sg, &defeated);
+    let (fold, mut absorbed) = collapse_map(&sg, &defeated);
     if !fold.is_empty() {
         let rep_of = |id: &str| -> String { fold.get(id).cloned().unwrap_or_else(|| id.to_string()) };
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -896,12 +999,29 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
             // surface the representative's slug + claim (fall back to the hit if rep not found)
             let (rslug, rclaim) = sg
                 .by_id(&rep)
-                .map(|b| (b.slug.clone(), b.claim.clone()))
+                .map(|b| (sg.name(b).to_string(), b.claim.clone()))
                 .unwrap_or((slug, claim));
             folded.push((rep, rslug, rclaim, score));
         }
         hits = folded;
     }
+    // The very same claim twice (a branch original beside a copy in canon) is one memory too: one row,
+    // under the copy that isn't on another branch.
+    let mut rows: Vec<Hit> = Vec::with_capacity(hits.len());
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for h in hits {
+        let Some(&i) = at.get(&h.2) else {
+            at.insert(h.2.clone(), rows.len());
+            rows.push(h);
+            continue;
+        };
+        let n = absorbed.remove(&rows[i].0).unwrap_or(0) + absorbed.remove(&h.0).unwrap_or(0) + 1;
+        if off_branch.contains_key(&rows[i].0) && !off_branch.contains_key(&h.0) {
+            (rows[i].0, rows[i].1) = (h.0, h.1);
+        }
+        absorbed.insert(rows[i].0.clone(), n);
+    }
+    let mut hits = rows;
 
     // FLOOR (surfacing-stage), judged on the recall as a whole: when even the nearest belief is
     // under it, there is nothing on file, and ten weak hits would only be filler. It does not cut
@@ -933,6 +1053,7 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
     let spent = if indexed { [reader.vector_time, reader.store_time].map(|t| (t.as_millis() as u64).max(1)) } else { [0, 0] };
     let lifted = if lexical || keyword == 0.0 { Vec::new() } else { hits.iter().filter(|h| !by_cosine.contains(&h.0)).map(|h| h.0.clone()).collect() };
     let keyword = if lexical { 0.0 } else { keyword };
+    let hits = by_name(&sg, hits);
     let top_cosine = hits.first().and_then(|h| raw.get(&h.0).copied());
     Ok(RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine, no_vector, spent })
 }
@@ -969,12 +1090,13 @@ fn elsewhere_hits(
     let Ok((ranked, away_raw)) = reader.rank(ranks.as_ref(), &outside, keyword) else { return Vec::new() };
     let mut seen: std::collections::HashSet<String> = hits.iter().map(|h| h.2.clone()).collect();
     // The bar is on plain cosine, the same measure as the floor; keywords only order what clears it.
-    ranked
+    let found = ranked
         .into_iter()
         .filter(|h| away_raw.get(&h.0).is_some_and(|&s| s > bar))
         .filter(|h| seen.insert(h.2.clone()))
         .take(max)
-        .collect()
+        .collect();
+    by_name(&all, found)
 }
 
 /// `mem expand <slug|id>` — one hop. Shows a belief and its CURRENT linked neighbors, grouped by
@@ -992,12 +1114,16 @@ fn cmd_expand(reference: String) {
     };
     let context::View { graph: sg, off_branch, contests } = scoped_view(&g, &scopes, context::Reach::Soft);
     let Some(id) = sg.resolve_ref(reference) else {
+        if let Some(m) = shared_name(&sg, reference, "expand") {
+            println!("{m}");
+            return;
+        }
         println!("No belief '{reference}' in scope ({}).", scopes.join(", "));
         return;
     };
     let target = sg.by_id(&id).unwrap();
     ev.set("found", true);
-    println!("[{}] {}", target.slug, target.claim);
+    println!("[{}] {}", sg.name(target), target.claim);
     let tags = aspect_tags(&target.aspects, true);
     println!("{}", if tags.is_empty() { "(no aspects recorded)".to_string() } else { tags });
     let mut whence = vec![belief_scope(target).into_owned()];
@@ -1009,7 +1135,7 @@ fn cmd_expand(reference: String) {
     for c in contests.get(&id).map(|v| v.as_slice()).unwrap_or(&[]) {
         if let Some(by) = sg.by_id(&c.by).or_else(|| g.by_id(&c.by)) {
             let verb = if c.kind == EdgeKind::Retracts { "retracted" } else { "superseded" };
-            println!("  ⚑ {verb} on {}  [{}] {}", c.branch, by.slug, by.claim);
+            println!("  ⚑ {verb} on {}  [{}] {}", c.branch, sg.name(by), by.claim);
         }
     }
 
@@ -1030,7 +1156,7 @@ fn cmd_expand(reference: String) {
             format!("← {}", r.kind.as_str())
         };
         let mark = if defeated.contains(&nb.id) { "  [superseded]" } else { "" };
-        println!("  {label:>14}  [{}] {}{}", nb.slug, nb.claim, mark);
+        println!("  {label:>14}  [{}] {}{}", sg.name(nb), nb.claim, mark);
         // Surface the reified edge's rationale/carry-over note (Linker authored it). This is where
         // a defeating edge carries the displaced point, so an agent sees WHY without re-expanding
         // the loser. The edge-belief id is deterministic from (kind, subject, object).
@@ -1195,6 +1321,7 @@ pub(crate) fn ask_core(dir: &std::path::Path, scopes: &[String], question: &str,
     if hits.is_empty() {
         return Err(AskMiss::NoHits);
     }
+    let hits = by_name(&sg, hits);
 
     // DETERMINISTIC CONFLICT PASS (V4/N3): the reducer is frontier-pre-filtered (we feed only
     // `current` beliefs), but V4 showed the LLM silently adopts a contradiction ~5/6 of the time
@@ -1499,6 +1626,11 @@ fn cmd_forget(reference: String, reason: String) {
     };
     let sg = scoped_graph(&g, &scopes);
     let Some(id) = sg.resolve_ref(reference.trim()) else {
+        if let Some(m) = shared_name(&sg, reference.trim(), "forget") {
+            ev.finish();
+            eprintln!("Nothing was forgotten. {m}");
+            std::process::exit(2);
+        }
         println!("No belief '{}' in scope ({}).", reference.trim(), scopes.join(", "));
         return;
     };
@@ -1518,19 +1650,24 @@ fn cmd_forget(reference: String, reason: String) {
         );
         std::process::exit(2);
     }
-    let slug = target.slug.clone();
+    let slug = sg.name(target).to_string();
     let scope = belief_scope(target).to_string();
 
     // Already off the frontier? Report instead of stacking a redundant retraction.
+    let mut all = copies(&dir, target, &scopes);
     if sg.defeated().contains(&id) {
+        all.remove(0);
+    }
+    if all.is_empty() {
         println!("[{slug}] is already retracted (not currently surfaced).");
         return;
     }
+    ev.set("copies", all.len());
 
-    let proposal = LinkProposal {
+    let proposal = |id: &str| LinkProposal {
         kind: EdgeKind::Retracts,
-        subject: id.clone(),
-        object: id.clone(),
+        subject: id.to_string(),
+        object: id.to_string(),
         confidence: Confidence::Strong,
         rationale: if reason.trim().is_empty() {
             "mem forget: user retraction (kept on disk, dropped from the frontier)".into()
@@ -1539,8 +1676,9 @@ fn cmd_forget(reference: String, reason: String) {
         },
         linker: "mem-forget@1".into(),
     };
-    match Consolidator::commit(&dir, std::slice::from_ref(&proposal), &scope) {
+    match all.iter().map(|(id, home)| Consolidator::commit(&dir, &[proposal(id)], home)).sum::<usize>() {
         0 => println!("[{slug}] was already forgotten (retraction exists)."),
+        n if n > 1 => println!("forgot [{slug}] and its copies ({n} in all) — recall will no longer surface them (files kept for reliving)"),
         _ => println!("forgot [{slug}] in scope={scope} — recall will no longer surface it (file kept for reliving)"),
     }
 }
@@ -1670,14 +1808,23 @@ fn consolidate(dir: &PathBuf, new_id: &str, scope: &str, mut scopes: Vec<String>
         return 0; // nothing to link it to yet, and the vector comes later
     }
     let store = memory_store::open(dir);
+    // `scopes` is where the writer is, which for a hosted store isn't where this process runs.
+    // The new belief may be filed under a tag that isn't active there (`--scope toolchain:zig`).
+    scopes.push(scope.to_string());
+    // A hint names one memory, and means every copy of it.
+    let hints: Vec<Hint> = if hints.is_empty() {
+        Vec::new()
+    } else {
+        let Ok(g) = store.around(&hints.iter().map(|h| h.target_ref.as_str()).collect::<Vec<_>>()) else { return 0 };
+        let sg = scoped_graph(&g, &scopes);
+        let meant = |h: &Hint| sg.resolve_ref(&h.target_ref).and_then(|id| sg.by_id(&id)).map(|b| copies(dir, b, &scopes)).unwrap_or_default();
+        hints.iter().flat_map(|h| meant(h).into_iter().map(|(id, _)| Hint { kind: h.kind.clone(), target_ref: id })).collect()
+    };
     let refs: Vec<&str> = std::iter::once(new_id).chain(hints.iter().map(|h| h.target_ref.as_str())).collect();
     let g = match store.around(&refs) {
         Ok(g) => g,
         Err(_) => return 0,
     };
-    // `scopes` is where the writer is, which for a hosted store isn't where this process runs.
-    // The new belief may be filed under a tag that isn't active there (`--scope toolchain:zig`).
-    scopes.push(scope.to_string());
     let sg = scoped_graph(&g, &scopes);
     let Some(new) = sg.by_id(new_id) else {
         return 0;
@@ -1691,7 +1838,7 @@ fn consolidate(dir: &PathBuf, new_id: &str, scope: &str, mut scopes: Vec<String>
             keep_vectors(store.save_vectors(emb.model(), &vectors, &[new_id.to_string()]));
         }
     }
-    let ctx = LinkCtx { new, graph: &sg, vectors: &vectors, hints };
+    let ctx = LinkCtx { new, graph: &sg, vectors: &vectors, hints: &hints };
     // write-time = cheap only (explicit-supersede hint). The LLM judge + proximity run in the
     // deliberate `mem consolidate` pass, off the write hot path.
     let proposals = Orchestrator::with_defaults().run(&ctx, &[Cadence::OnWrite]);
@@ -2155,7 +2302,7 @@ fn cmd_reduce(dry_run: bool) {
         println!("No duplicates to collapse in scope ({}).", scopes.join(", "));
         return;
     }
-    let slug_of = |id: &str| sg.by_id(id).map(|b| b.slug.clone());
+    let slug_of = |id: &str| sg.by_id(id).map(|b| sg.name(b).to_string());
 
     if dry_run {
         for p in &proposals {
@@ -2361,8 +2508,8 @@ fn cmd_review(limit: usize) {
     );
     for c in &cands {
         let (subj, obj) = (sg.by_id(&c.subject), sg.by_id(&c.object));
-        let (ss, sc, sd) = subj.map(|b| (b.slug.as_str(), b.claim.as_str(), b.directness.as_str())).unwrap_or(("?", "?", "?"));
-        let (os, oc) = obj.map(|b| (b.slug.as_str(), b.claim.as_str())).unwrap_or(("?", "?"));
+        let (ss, sc, sd) = subj.map(|b| (sg.name(b), b.claim.as_str(), b.directness.as_str())).unwrap_or(("?", "?", "?"));
+        let (os, oc) = obj.map(|b| (sg.name(b), b.claim.as_str())).unwrap_or(("?", "?"));
         let hint = match &depends_model {
             Some(m) => match memory_consolidate::model_thinks_depends(&oll.url, m, sc, oc) {
                 Some(true) => "   🤖 model: LIKELY depends — prioritize",
@@ -2409,6 +2556,9 @@ fn cmd_link(subject_ref: String, kind_str: String, object_ref: String, rationale
     };
     let sg = scoped_graph(&g, &scopes);
     let (Some(subject), Some(object)) = (sg.resolve_ref(&subject_ref), sg.resolve_ref(&object_ref)) else {
+        for m in [&subject_ref, &object_ref].into_iter().filter_map(|r| shared_name(&sg, r, "link")) {
+            eprintln!("{m}");
+        }
         eprintln!(
             "could not resolve {}{} in scope ({})",
             if sg.resolve_ref(&subject_ref).is_none() { format!("subject '{subject_ref}'") } else { String::new() },
@@ -2509,7 +2659,7 @@ fn cmd_debt(query: String) {
             .filter(|r| defeated.contains(&r.object))
             .filter_map(|r| sg.by_id(&r.object).map(|x| x.slug.clone()))
             .collect();
-        println!("• [{}] [{}] {}", d.severity, b.slug, truncate(&b.claim, 90));
+        println!("• [{}] [{}] {}", d.severity, sg.name(b), truncate(&b.claim, 90));
         println!("    forcing: {}", d.forcing_constraint);
         if let Some(rw) = &d.revisit_when {
             println!("    revisit: {rw}");
@@ -2794,6 +2944,16 @@ fn load_bridge_insights(dir: &PathBuf) -> HashMap<String, (String, f32)> {
 // --- ranking ---------------------------------------------------------------------------
 
 type Hit = (String, String, String, Option<f32>); // (id, slug, claim, score)
+
+/// Hits as they are shown: each under a name that leads back to it (`Graph::name`).
+fn by_name(g: &Graph, mut hits: Vec<Hit>) -> Vec<Hit> {
+    for h in &mut hits {
+        if let Some(b) = g.by_id(&h.0) {
+            h.1 = g.name(b).to_string();
+        }
+    }
+    hits
+}
 
 /// Vectors are a cache: failing to save them costs another embedding later, nothing else.
 fn keep_vectors(saved: Result<(), String>) {
@@ -3182,6 +3342,8 @@ fn store_dir() -> PathBuf {
     dir
 }
 
+/// A memory's name: its first six words, and a tag of the whole claim, because many claims start alike.
+/// Copies of one claim get the same name.
 fn slugify(claim: &str) -> String {
     let mut s = String::new();
     let mut dash = false;
@@ -3195,10 +3357,10 @@ fn slugify(claim: &str) -> String {
         }
     }
     let words: Vec<&str> = s.trim_matches('-').split('-').filter(|w| !w.is_empty()).take(6).collect();
-    if words.is_empty() { "belief".into() } else { words.join("-") }
+    let words = if words.is_empty() { "belief".into() } else { words.join("-") };
+    format!("{words}-{}", &memory_core::hash::sha256_hex(claim.trim().replace('\n', " ").as_bytes())[..6])
 }
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn belief_md(id: &str, slug: &str, scope: &str, claim: &str, refs: &[String], body: &str, txn: &str, aspects: &Aspects, author: &Author) -> String {
     let one_line = claim.replace('\n', " ");

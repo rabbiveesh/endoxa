@@ -22,7 +22,7 @@ fn loose_ends_surface_after_the_session() {
     assert!(!sb.store().join(".branch-status.json").exists(), "MEM_NO_BG: nothing spawned");
     sb.hook(&r, json!({"session_id": "s1", "hook_event_name": "__BranchStatus"}));
     let status = std::fs::read_to_string(sb.store().join(".branch-status.json")).unwrap();
-    assert!(status.contains("svc@feat/retry") && status.contains("open lead: [retries-double-send-the-webhook]"), "{status}");
+    assert!(status.contains("svc@feat/retry") && status.contains("open lead: [retries-double-send-the-webhook-"), "{status}");
     assert!(status.contains("still failing at the end: `npm test`") && status.contains("nothing remembered about them"), "{status}");
 
     let first = sb.mem(&r, &["recall", "webhook"]);

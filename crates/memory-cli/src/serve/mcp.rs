@@ -218,7 +218,7 @@ fn tools() -> Value {
             "title": "Expand a memory",
             "description": "Show one memory in full: its evidence, whether it still holds and why, and the memories linked to it.",
             "inputSchema": { "type": "object", "properties": {
-                "ref": { "type": "string", "description": "The slug shown in [brackets] by recall, or an id." },
+                "ref": { "type": "string", "description": "The name shown in [brackets] by recall, or an id." },
                 "repo": repo, "branch": branch
             }, "required": ["ref"], "additionalProperties": false },
             "annotations": read("Expand a memory")
@@ -244,7 +244,7 @@ fn tools() -> Value {
                 "everywhere": { "type": "boolean", "description": "True when it holds in every repository, like a personal preference. Needed when there is no repo." },
                 "branch": { "type": "string", "description": "Only when the claim is true on this branch and nowhere else yet. Otherwise leave it out." },
                 "toolchains": { "type": "array", "items": { "type": "string" }, "description": "Set when the claim is about a language or tool itself and holds wherever it is used, e.g. rust." },
-                "supersedes": { "type": "string", "description": "Slug of a memory this one replaces because it is no longer true." },
+                "supersedes": { "type": "string", "description": "The name shown in [brackets] of a memory this one replaces because it is no longer true, or its id. Copies of it are replaced too." },
                 "kind": { "type": "string", "description": "Optional: what sort of claim it is. Left out, it is worked out for you.", "enum": memory_core::Aspects::VOCAB[0].1 },
                 "split_of": { "type": "string", "description": "When a save came back asking for one claim at a time: the id it gave, on each of the parts." },
                 "refs": { "type": "array", "items": { "type": "string" }, "description": "Files, commits, PRs or links that back it." }
@@ -390,7 +390,7 @@ fn saved(resp: Resp, supersedes: Option<&str>) -> Result<String, String> {
         return Ok(format!("Already saved, as {} separate memories: {}.", parts.len(), parts.iter().map(|p| format!("[{}]", p["slug"].as_str().unwrap_or("?"))).collect::<Vec<_>>().join(" ")));
     }
     let mut note = v["note"].as_str().map(|n| format!("\n{n}")).unwrap_or_default();
-    if let Some(old) = supersedes.filter(|_| v["linked"] == 0) {
+    if let Some(old) = supersedes.filter(|_| v["linked"] == 0 && !note.contains("Nothing was replaced")) {
         note.push_str(&format!("\nBut there is no memory [{old}] here to replace, so the old one still stands. Check the slug with `recall`."));
     }
     let said = if v["again"] == true { "Already on file, so nothing new was saved:" } else { "Saved" };

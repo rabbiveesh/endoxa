@@ -207,7 +207,7 @@ fn a_thin_client_reads_and_writes_the_hosted_store() {
 
     let (code, out, _) = client("t0ken", &["recall", "hosted", "stores"]);
     assert_eq!(code, Some(0));
-    assert!(out.contains("[hosted-stores-share-one-belief-log]"), "{out}");
+    assert!(out.contains("[hosted-stores-share-one-belief-log-45f65d]"), "{out}");
     let (code, out, err) = client("t0ken", &["rate", "1:used", "--verdict", "answered"]);
     assert_eq!(code, Some(0), "{err}");
     assert!(out.contains("1 label(s), answered"), "{out}");

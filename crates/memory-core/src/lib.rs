@@ -731,16 +731,24 @@ pub struct World {
 pub struct Graph {
     beliefs: Vec<Belief>,
     id_index: HashMap<Id, usize>,
-    slug_index: HashMap<String, usize>,
+    slug_index: HashMap<String, Vec<usize>>,
+}
+
+/// What a ref (id or slug) names in a graph.
+pub enum Named<'a> {
+    Nothing,
+    One(&'a Belief),
+    /// Different memories share this slug, newest first. Only an id tells them apart.
+    Several(Vec<&'a Belief>),
 }
 
 impl Graph {
     pub fn from_beliefs(beliefs: Vec<Belief>) -> Graph {
         let mut id_index = HashMap::new();
-        let mut slug_index = HashMap::new();
+        let mut slug_index: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, b) in beliefs.iter().enumerate() {
             id_index.insert(b.id.clone(), i);
-            slug_index.insert(b.slug.clone(), i);
+            slug_index.entry(b.slug.clone()).or_default().push(i);
         }
         Graph { beliefs, id_index, slug_index }
     }
@@ -777,7 +785,7 @@ impl Graph {
     }
 
     pub fn get(&self, slug: &str) -> Option<&Belief> {
-        self.slug_index.get(slug).map(|&i| &self.beliefs[i])
+        self.slug_index.get(slug).and_then(|v| v.last()).map(|&i| &self.beliefs[i])
     }
 
     /// O(1) lookup by belief id.
@@ -785,13 +793,35 @@ impl Graph {
         self.id_index.get(id).map(|&i| &self.beliefs[i])
     }
 
-    /// id-or-slug → canonical id (prefers id).
-    pub fn resolve_ref(&self, r: &str) -> Option<Id> {
-        if self.id_index.contains_key(r) {
-            Some(r.to_string())
-        } else {
-            self.slug_index.get(r).map(|&i| self.beliefs[i].id.clone())
+    /// What an id or a slug names (an id wins). Slugs written before they carried a tag of the whole
+    /// claim are its first six words, so unrelated memories can share one. Copies of one claim (a
+    /// promoted memory and its branch original) are the same memory: the newest answers for them.
+    pub fn named(&self, r: &str) -> Named<'_> {
+        if let Some(b) = self.by_id(r) {
+            return Named::One(b);
         }
+        let mut all: Vec<&Belief> = self.slug_index.get(r).into_iter().flatten().map(|&i| &self.beliefs[i]).collect();
+        all.sort_by(|a, b| b.txn_time.cmp(&a.txn_time).then_with(|| b.id.cmp(&a.id)));
+        match all[..] {
+            [] => Named::Nothing,
+            [first, ref rest @ ..] if rest.iter().all(|b| b.claim == first.claim) => Named::One(first),
+            _ => Named::Several(all),
+        }
+    }
+
+    /// id-or-slug → canonical id. None when the slug is shared by different memories: see [`Graph::named`].
+    pub fn resolve_ref(&self, r: &str) -> Option<Id> {
+        match self.named(r) {
+            Named::One(b) => Some(b.id.clone()),
+            _ => None,
+        }
+    }
+
+    /// What to call a belief so that the name leads back to it: its slug, or its id when a different
+    /// memory here has the same slug.
+    pub fn name<'a>(&self, b: &'a Belief) -> &'a str {
+        let shared = self.slug_index.get(&b.slug).into_iter().flatten().any(|&i| self.beliefs[i].claim != b.claim);
+        if shared { &b.id } else { &b.slug }
     }
 
     pub fn len(&self) -> usize {
@@ -1056,6 +1086,24 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shared_slug_names_nothing_but_copies_are_one() {
+        let b = |id: &str, slug: &str, claim: &str, at: &str| Belief { id: id.into(), slug: slug.into(), claim: claim.into(), txn_time: at.into(), ..Belief::default() };
+        let g = Graph::from_beliefs(vec![
+            b("b_1", "as-of", "as of now, x", "2026-01-02"),
+            b("b_2", "as-of", "as of now, y", "2026-01-01"),
+            b("b_3", "copy", "same", "2026-01-02"),
+            b("b_4", "copy", "same", "2026-01-01"),
+        ]);
+        assert_eq!(g.resolve_ref("as-of"), None);
+        assert!(matches!(g.named("as-of"), Named::Several(v) if v.iter().map(|b| b.id.as_str()).eq(["b_1", "b_2"])));
+        assert_eq!(g.resolve_ref("b_2").as_deref(), Some("b_2"));
+        assert_eq!(g.name(g.by_id("b_2").unwrap()), "b_2");
+        assert_eq!(g.resolve_ref("copy").as_deref(), Some("b_3"));
+        assert_eq!(g.name(g.by_id("b_4").unwrap()), "copy");
+        assert!(matches!(g.named("nope"), Named::Nothing));
+    }
 
     fn content(id: &str, slug: &str) -> Belief {
         Belief { id: id.into(), slug: slug.into(), claim: format!("claim {slug}"), ..Belief::default() }

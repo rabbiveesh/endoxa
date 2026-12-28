@@ -490,6 +490,11 @@ pub fn quick_recall_in(scopes: &[String], query: &str, kinds: &[&str], limit: us
         hits.retain(|h| h.4 >= floor);
     }
     hits.truncate(limit);
+    for h in &mut hits {
+        if let Some(b) = sg.by_id(&h.0) {
+            h.1 = sg.name(b).to_string();
+        }
+    }
     note("mode", if semantic.is_some() { "semantic" } else { "lexical" });
     (hits, semantic.map(|_| emb.tuning()))
 }

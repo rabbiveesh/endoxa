@@ -485,3 +485,35 @@ fn a_late_rejection_reaches_a_client_that_polls() {
     let v = ask("tools/call", "remember", claim("The slow widget."), false);
     assert!(v["result"]["content"][0]["text"].as_str().unwrap().contains("still being checked"), "{v}");
 }
+
+/// Names were once only a claim's first six words, so a store holds different memories with the same one.
+#[test]
+fn a_shared_name_replaces_nothing_and_loses_nothing() {
+    let Some(w) = World::new("names") else { return };
+    let old = |id: &str| {
+        let md = format!("---\nid: {id}\nslug: as-of\nscope: repo:widgets\nclaim:\n  kind: text\n  text: >-\n    As of now {id} holds.\nprovenance:\n  txn_time: 2026-01-01T00:00:00Z\n---\n");
+        std::fs::write(w.sb.store().join(format!("{id}.md")), md).unwrap();
+        w.run(&["db", "import", &w.sb.store().to_string_lossy()]);
+    };
+    old("b_a");
+    let srv = w.start(&[("MEM_SAVE_WAIT_SECS", "1")]);
+    let replace = |claim: &str, name: &str| tool(srv.1, "remember", json!({ "claim": claim, "repo": "dana/widgets", "supersedes": name }));
+    // Accepted while the name was one memory's, checked once it is two's: filed, replacing neither.
+    w.model.down.store(true, SeqCst);
+    let (out, err) = replace("The first widget is new.", "as-of");
+    assert!(!err && out.contains("still being checked"), "{out}");
+    old("b_b");
+    w.model.down.store(false, SeqCst);
+    w.until("filed", CLAIMS, 3);
+    w.until("decided", "SELECT count(*) FROM saves WHERE state = 'filed'", 1);
+    assert_eq!(w.sql("SELECT count(*) FROM edges WHERE kind = 'supersedes'"), 0);
+    let result = w.text("SELECT result::text FROM saves");
+    assert!(result.contains("Nothing was replaced") && result.contains("b_a") && result.contains("b_b"), "{result}");
+    // From then on it is refused before it is stored, and the id works.
+    let (out, err) = replace("The second widget is new.", "as-of");
+    assert!(err && out.contains("Nothing was saved") && out.contains("[b_a]") && out.contains("[b_b]"), "{out}");
+    assert_eq!(w.sql("SELECT count(*) FROM saves"), 1);
+    let (out, err) = replace("The second widget is new.", "b_b");
+    assert!(!err, "{out}");
+    w.until("replaced", "SELECT count(*) FROM edges WHERE kind = 'supersedes' AND object = 'b_b'", 1);
+}
