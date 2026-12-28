@@ -281,4 +281,6 @@ Rules when you change `mem`:
   new belief (non-destructive — prior worlds stay relivable).
 - Edges reify: an assertional edge is its own defeasible belief authored by a *Linker* (not the
   proposition's author). Only `derived_from` (self-provenance) stays inline.
+- Compare two beliefs' ages by `Belief::said()`, never `txn_time`, after `memory_store::date_copies`: a promoted copy is
+  dated with its promotion, and looks newer than its own correction.
 - Frontier-relative everything: "current" means "undefeated along this world's frontier."

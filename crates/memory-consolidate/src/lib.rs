@@ -122,6 +122,10 @@ pub struct SweepStats {
     pub errors: usize,
 }
 
+/// Which pairs the sweep takes, and in which order. Raise it when that changes: marks of how far a store
+/// has been swept don't count under another rule.
+pub const SWEEP_RULE: u32 = 2;
+
 pub struct Sweeper {
     /// Candidate gate: cosine similarity floor (with nomic, 0.80 measured as the useful knee on the real store).
     pub threshold: f32,
@@ -152,7 +156,12 @@ impl Sweeper {
         watermark: Option<&str>,
     ) -> Vec<SweepCandidate> {
         let mut linked: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
-        for (_b, r) in g.relations() {
+        for (b, r) in g.relations() {
+            // One of its own that was taken back doesn't count: the ledger keeps that pair from being
+            // judged again, and the other way round it may be right.
+            if b.author_id == "sweep@1" && defeated.contains(&b.id) {
+                continue;
+            }
             linked.insert((r.subject.clone(), r.object.clone()));
             linked.insert((r.object.clone(), r.subject.clone()));
         }
@@ -165,7 +174,7 @@ impl Sweeper {
             let Some(va) = vectors.get(&a.id) else { continue };
             for b in current.iter().skip(i + 1) {
                 let Some(vb) = vectors.get(&b.id) else { continue };
-                if a.txn_time == b.txn_time || linked.contains(&(a.id.clone(), b.id.clone())) {
+                if a.said() == b.said() || linked.contains(&(a.id.clone(), b.id.clone())) {
                     continue;
                 }
                 if let Some(w) = watermark {
@@ -177,7 +186,7 @@ impl Sweeper {
                 // cost is dominated by 768-dim dot products, and a judged pair's verdict never
                 // changes — don't re-pay the flops to rediscover it (review finding).
                 let (older, newer) =
-                    if a.txn_time < b.txn_time { (&a.id, &b.id) } else { (&b.id, &a.id) };
+                    if a.said() < b.said() { (&a.id, &b.id) } else { (&b.id, &a.id) };
                 if skip.contains(&Self::pair_key(older, newer)) {
                     continue;
                 }
@@ -641,7 +650,7 @@ impl Linker for JudgmentLinker {
             .filter(|b| b.id != ctx.new.id)
             // A (the new/target belief) must be genuinely NEWER than B, so supersedes points
             // the right way — the judge can't infer recency from text.
-            .filter(|b| b.txn_time < ctx.new.txn_time)
+            .filter(|b| b.said() < ctx.new.said())
             .filter_map(|b| ctx.vectors.get(&b.id).map(|v| (b, cosine(nv, v))))
             .filter(|(_, s)| *s >= self.min_sim)
             .collect();
@@ -1092,6 +1101,14 @@ mod sweeper_tests {
             edge,
         ]);
         assert!(sw.candidates(&g2, &HashSet::new(), &v, &HashSet::new(), None).is_empty());
+
+        // unless it is the sweep's own and was taken back: then only the ledger stands in the way
+        let mut edge = g2.by_id("b_e").unwrap().clone();
+        edge.author_id = "sweep@1".into();
+        let g3 = Graph::from_beliefs(vec![g2.by_id("b_old").unwrap().clone(), g2.by_id("b_new").unwrap().clone(), edge]);
+        let back = HashSet::from(["b_e".to_string()]);
+        assert_eq!(sw.candidates(&g3, &back, &v, &HashSet::new(), None).len(), 1);
+        assert!(sw.candidates(&g3, &back, &v, &skip, None).is_empty());
     }
 
 

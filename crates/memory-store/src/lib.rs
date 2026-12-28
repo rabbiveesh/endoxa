@@ -78,6 +78,18 @@ pub struct Neighborhood {
 
 pub type Result<T> = std::result::Result<T, String>;
 
+/// Give the promoted copies in `g` the date of what they were copied from, wherever that is. Do it before
+/// anything compares two beliefs by age ([`Belief::said`](memory_core::Belief::said)).
+pub fn date_copies(store: &dyn Store, g: &mut Graph) -> Result<()> {
+    let of = g.undated_copies();
+    if of.is_empty() {
+        return Ok(());
+    }
+    let from = store.around(&of.iter().map(String::as_str).collect::<Vec<_>>())?;
+    g.date_copies(&from);
+    Ok(())
+}
+
 pub trait Store {
     /// "files" or "postgres".
     fn kind(&self) -> &'static str;

@@ -392,9 +392,12 @@ fn the_daily_clean_up_finds_what_went_stale_and_what_was_never_checked() {
     for (day, claim) in [("01", "The unrelated shop is in Lyon."), ("02", "The unrelated shop moved to Paris."), ("03", "The unrelated garden is green.")] {
         std::fs::write(w.sb.store().join(format!("b_{day}.md")), format!("---\nid: b_{day}\nslug: shop-{day}\nscope: repo:widgets\nclaim:\n  kind: text\n  text: >-\n    {claim}\nprovenance:\n  txn_time: 2026-01-{day}T00:00:00Z\n---\n")).unwrap();
     }
+    // A copy of the first, promoted long after the second: still the older of the two.
+    let copy = std::fs::read_to_string(w.sb.store().join("b_01.md")).unwrap().replace("b_01", "b_04").replace("shop-01", "shop-04").replace("2026-01-01T00:00:00Z", "2026-06-01T00:00:00Z\n  derived_from:\n    - b_01");
+    std::fs::write(w.sb.store().join("b_04.md"), copy).unwrap();
     std::fs::write(w.sb.store().join(".events.jsonl"), "{\"cmd\":\"recall\",\"via\":\"mcp\",\"ms\":343000,\"t\":1}\n").unwrap();
     let store = w.sb.store().display().to_string();
-    assert!(w.run(&["db", "import", &store]).contains("imported 3 belief(s)"));
+    assert!(w.run(&["db", "import", &store]).contains("imported 4 belief(s)"));
     assert!(w.run(&["db", "import", &store]).contains("imported 0 belief(s)"));
     assert_eq!(w.sql("SELECT count(*) FROM lines WHERE body LIKE '%recall%'"), 1);
     // Filed while the judge was away, and really two memories.
@@ -408,8 +411,9 @@ fn the_daily_clean_up_finds_what_went_stale_and_what_was_never_checked() {
     w.model.lose.store(true, SeqCst);
     let out = w.run(&["__worker", "--cleanup"]);
     assert!(!w.model.lose.load(SeqCst), "nothing was asked: {out}");
-    assert!(out.contains("1 found stale") && out.contains("1 saves checked late, 1 of them split"), "{out}");
-    assert_eq!(w.sql("SELECT count(*) FROM edges WHERE kind = 'supersedes'"), 1);
+    assert!(out.contains("2 found stale") && out.contains("1 saves checked late, 1 of them split"), "{out}");
+    assert_eq!(w.sql("SELECT count(*) FROM edges WHERE kind = 'supersedes' AND subject = 'b_02' AND object IN ('b_01', 'b_04')"), 2);
+    assert_eq!(w.sql("SELECT count(*) FROM edges WHERE kind = 'supersedes'"), 2);
     assert!(w.sql("SELECT count(*) FROM edges WHERE kind = 'analogous'") > 0, "{out}");
     assert_eq!(w.sql("SELECT count(*) FROM saves WHERE result->>'prejudge' = 'unavailable'"), 0);
     // The copy opens as an ordinary store.
@@ -420,7 +424,7 @@ fn the_daily_clean_up_finds_what_went_stale_and_what_was_never_checked() {
     std::fs::write(there.join("s.tgz"), tar).unwrap();
     assert!(std::process::Command::new("tar").current_dir(&there).args(["-xzf", "s.tgz"]).status().unwrap().success());
     let g = memory_store::load(&there.join("beliefs")).unwrap();
-    assert!(g.by_id("b_01").is_some() && g.content().count() == 3, "{}", g.content().count());
+    assert!(g.by_id("b_01").is_some() && g.content().count() == 4, "{}", g.content().count());
     let srv = w.start(&[]);
     let (out, err) = tool(srv.1, "status", json!({}));
     assert!(out.contains("\"recalls\":0"), "an old recall that came with the import counts as recent: {out}");

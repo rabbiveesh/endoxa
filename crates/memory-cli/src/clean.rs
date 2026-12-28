@@ -8,7 +8,7 @@
 //! reads, stands back when reads turn slow, and carries on the next day from where it stopped.
 
 use crate::{analytics, backlog, belief_scope, context, strict_graph, worker, Belief, Consolidator};
-use memory_consolidate::{NoveltyDreamer, Sweeper};
+use memory_consolidate::{NoveltyDreamer, Sweeper, SWEEP_RULE};
 use memory_store::{Queue, Side, Store};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -147,6 +147,11 @@ fn clean(q: &dyn Queue, dir: &Path, did: &mut Did) -> Result<(), String> {
         at["since"] = json!(now);
         side.write(NOTE, &at.to_string())?;
     }
+    // Under a new rule the walk starts over. What is on record as judged isn't asked again.
+    if at["rule"] != json!(SWEEP_RULE) {
+        at["rule"] = json!(SWEEP_RULE);
+        at["swept"] = json!(0);
+    }
     'sweep: loop {
         let batch = store.after(at["swept"].as_i64().unwrap_or(0), 50)?;
         if batch.is_empty() {
@@ -211,7 +216,8 @@ fn sweep(store: &dyn Store, side: &dyn Side, dir: &Path, id: &str, did: &mut Did
     let emb = memory_embed::Embedder::from_env();
     let Some((g, vectors, scopes)) = gently(did, || {
         let Some((scopes, scope)) = scope_of(store, dir, id)? else { return Ok(None) };
-        let (g, v) = store.near(&scope, emb.model(), id, NEAR)?;
+        let (mut g, v) = store.near(&scope, emb.model(), id, NEAR)?;
+        memory_store::date_copies(store, &mut g)?;
         Ok(Some((g, v, scopes)))
     })?
     else {

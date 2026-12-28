@@ -50,6 +50,12 @@ included. With Haiku checking its own answers there were 2 wrong hides over the 
 Limits: the 21 and the 24 were seen while the wording was tuned, so they are no blind test. `mem forget
 <edge>` brings a memory back, and the pair is never judged again.
 
+**Which of the two is newer.** The first live run under this rule hid 12 memories, 6 of them wrongly, and
+all 6 for another reason: `mem promote` dates its copy with the moment of promotion. A June note promoted
+in December looked newer than the June note that corrected it, so "still open" hid "fixed". A copy now
+counts as old as its original (`Belief::said`). 82 of the 745 pairs judged before had the wrong order;
+their verdicts no longer count, and the walk over the store starts again (`SWEEP_RULE`).
+
 ## Cost
 
 A save costs one prejudge call and about 3.5 background calls. At list prices, through `claude -p`,
