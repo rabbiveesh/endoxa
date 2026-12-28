@@ -787,3 +787,51 @@ fn a_renamed_repo_answers_under_its_new_name() {
     assert!(!mine(&ask("dana/widgets")));
     assert!(events(&sb).iter().any(|e| e["cmd"] == "scope" && e["action"] == "rename" && e["memories"] == 1));
 }
+
+/// Names were once only a claim's first six words, so a store holds different memories with the same one.
+#[test]
+fn a_shared_name_is_never_guessed_at() {
+    let sb = Sandbox::new("mcp-names");
+    for (id, what) in [("b_aaa", "parser holds 12 rules"), ("b_bbb", "lexer has no tests")] {
+        let md = format!("---\nid: {id}\nslug: as-of-2026-12-24-perl\nscope: repo:widgets\nclaim:\n  kind: text\n  text: >-\n    As of 2026-12-24 perl {what}.\nprovenance:\n  txn_time: 2026-12-24T00:00:00.000Z\nedges: []\n---\n\nbody of {id}\n");
+        std::fs::write(sb.store().join(format!("{id}.md")), md).unwrap();
+    }
+    let srv = start(&sb, free_port(), &[("MEM_SERVE_TOKEN", "sekrit")]);
+    let (p, t) = (srv.1, "sekrit");
+    let call = |name: &str, args: Value| {
+        let mut args = args;
+        args["repo"] = json!("dana/widgets");
+        tool(p, t, name, args)
+    };
+    let files = || std::fs::read_dir(sb.store()).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "md")).count();
+
+    // A recall shows names that can be opened.
+    let (out, _) = call("recall", json!({ "query": "perl parser lexer" }));
+    assert!(out.contains("[b_aaa]") && out.contains("[b_bbb]") && !out.contains("[as-of"), "{out}");
+    // The shared name opens neither, and says which there are.
+    let (out, err) = call("expand", json!({ "ref": "as-of-2026-12-24-perl" }));
+    assert!(err && out.contains("[b_aaa]") && out.contains("[b_bbb]") && out.contains("no tests"), "{out}");
+    let (out, err) = call("expand", json!({ "ref": "b_aaa" }));
+    assert!(!err && out.contains("body of b_aaa"), "{out}");
+
+    // Nor does it replace one, or save anything on the way.
+    let (out, err) = call("remember", json!({ "claim": "As of 2026-12-24 perl parser holds 13 rules.", "supersedes": "as-of-2026-12-24-perl" }));
+    assert!(err && out.contains("Nothing was saved") && out.contains("[b_aaa]"), "{out}");
+    assert_eq!(files(), 2);
+    let (out, err) = call("remember", json!({ "claim": "As of 2026-12-24 perl parser holds 13 rules.", "supersedes": "b_aaa" }));
+    assert!(!err && !out.contains("still stands"), "{out}");
+    let (out, _) = call("expand", json!({ "ref": "b_aaa" }));
+    assert!(out.contains("superseded by"), "{out}");
+    let (out, _) = call("expand", json!({ "ref": "b_bbb" }));
+    assert!(!out.contains("superseded by"), "{out}");
+
+    // New memories that start alike have names of their own.
+    let name = |claim: &str| call("remember", json!({ "claim": claim })).0.split(['[', ']']).nth(1).unwrap().to_string();
+    let (a, b) = (name("As of 2026-12-28 perl has five parsers."), name("As of 2026-12-28 perl has six lexers."));
+    assert!(a != b && a.starts_with("as-of-2026-12-28-perl-") && b.starts_with("as-of-2026-12-28-perl-"), "{a} {b}");
+    let (out, err) = call("expand", json!({ "ref": a }));
+    assert!(!err && out.contains("five parsers"), "{out}");
+
+    let forgot = sb.mem(&sb.root, &["stats"]);
+    assert!(forgot.contains("names     2 ref(s) named several memories") && forgot.contains("expand 1, replace 1"), "{forgot}");
+}

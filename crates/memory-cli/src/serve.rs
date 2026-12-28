@@ -673,7 +673,7 @@ fn aspects_json(a: &Aspects) -> Value {
 }
 
 fn slug_of(l: &Lens, id: &str) -> String {
-    l.view.graph.by_id(id).or_else(|| l.g.by_id(id)).map(|b| b.slug.clone()).unwrap_or_else(|| id.to_string())
+    l.view.graph.by_id(id).or_else(|| l.g.by_id(id)).map(|b| l.view.graph.name(b).to_string()).unwrap_or_else(|| id.to_string())
 }
 
 /// Live attacks (an `attacks` edge whose source and edge are both current), by what they attack.
@@ -703,7 +703,7 @@ fn row(l: &Lens, b: &Belief, branch_info: &HashMap<String, (f32, &'static str)>)
         .unwrap_or_default();
     let attacked = !defeated && l.attacks.contains_key(&b.id);
     json!({
-        "id": b.id, "slug": b.slug, "claim": b.claim,
+        "id": b.id, "slug": l.view.graph.name(b), "claim": b.claim,
         "scope": crate::belief_scope(b), "also_in": b.also_in,
         "status": if defeated { "defeated" } else if attacked { "contested" } else { "current" },
         "branch": branch, "flags": flags,
@@ -846,6 +846,9 @@ fn api_belief(r: &Req, reference: &str) -> Resp {
         Ok(l) => l,
         Err(e) => return e,
     };
+    if let Some(m) = crate::shared_name(&l.view.graph, reference, "expand") {
+        return Resp::err(409, &m);
+    }
     let Some(id) = l.view.graph.resolve_ref(reference) else { return Resp::err(404, "no such belief here") };
     let Some(b) = l.view.graph.by_id(&id).filter(|b| b.relation.is_none()) else { return Resp::err(404, "no such belief here") };
     let info = branch_info_for(&l);
@@ -868,7 +871,7 @@ fn api_belief(r: &Req, reference: &str) -> Resp {
             "edge_current": e.live(&l), "inline": e.id.is_none(),
             "author": e.author, "durable": !crate::is_regenerable_edge(e.author),
             "branch": e.id.and_then(|i| l.view.off_branch.get(i)),
-            "other": Some(ob).map(|o| json!({ "id": o.id, "slug": o.slug, "claim": o.claim,
+            "other": Some(ob).map(|o| json!({ "id": o.id, "slug": l.view.graph.name(o), "claim": o.claim,
                 "status": if l.defeated.contains(&o.id) { "defeated" } else { "current" },
                 "branch": l.view.off_branch.get(&o.id), "kind": o.aspects.kind })),
         }));
@@ -979,6 +982,7 @@ fn api_recall(r: &Req) -> Resp {
     };
     let RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine, no_vector, spent, .. } = out;
     ev.set("mode", if lexical { "lexical" } else { "semantic" });
+    ev.set("folded", hits.iter().filter_map(|h| absorbed.get(&h.0)).sum::<usize>());
     ev.set("dropped", dropped);
     crate::note_embedder(&mut ev, no_vector, spent);
     crate::note_floor(&mut ev, floor, floored, best_below, &hits, &elsewhere);
@@ -994,7 +998,7 @@ fn api_recall(r: &Req) -> Resp {
             });
             let flags: Vec<Value> = contests
                 .get(id.as_str())
-                .map(|cs| cs.iter().map(|c| json!({ "branch": c.branch, "by_slug": sg.by_id(&c.by).map(|x| x.slug.clone()).unwrap_or_else(|| c.by.clone()), "kind": c.kind.as_str() })).collect())
+                .map(|cs| cs.iter().map(|c| json!({ "branch": c.branch, "by_slug": sg.by_id(&c.by).map(|x| sg.name(x).to_string()).unwrap_or_else(|| c.by.clone()), "kind": c.kind.as_str() })).collect())
                 .unwrap_or_default();
             let nb: Vec<Value> = sg
                 .adjacency(&defeated)
@@ -1004,7 +1008,7 @@ fn api_recall(r: &Req) -> Resp {
                         .filter(|r| r.subject != r.object)
                         .map(|r| {
                             let (dir, other) = if &r.subject == id { ("out", &r.object) } else { ("in", &r.subject) };
-                            json!({ "dir": dir, "kind": r.kind.as_str(), "id": other, "slug": sg.by_id(other).map(|o| o.slug.clone()).unwrap_or_else(|| other.clone()) })
+                            json!({ "dir": dir, "kind": r.kind.as_str(), "id": other, "slug": sg.by_id(other).map(|o| sg.name(o).to_string()).unwrap_or_else(|| other.clone()) })
                         })
                         .collect()
                 })
@@ -1304,6 +1308,9 @@ fn api_remember(s: &Server, r: &Req) -> Resp {
         // What can be told wrong now is told now, not after it is stored.
         if let Err(RememberErr::Usage(e)) = crate::check_place(&req) {
             return Resp::err(400, &e);
+        }
+        if let Some(why) = crate::check_target(&req) {
+            return Resp::err(400, &format!("Nothing was saved. {why}"));
         }
         let via = if remote(r) { r.headers.get("x-mem-via").map_or("client", String::as_str) } else { "viewer" };
         let sent = saves::Sent { body: &v, author: &author, context: r.headers.get("x-mem-context").map(String::as_str), session: r.headers.get("x-mem-session").map(String::as_str), via };

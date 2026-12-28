@@ -198,6 +198,10 @@ pub fn start(dir: PathBuf) {
 
 /// The database was overloaded when last asked, at most two seconds ago.
 static SLOW: AtomicBool = AtomicBool::new(false);
+/// Work that can be left out should be.
+pub fn strained() -> bool {
+    SLOW.load(SeqCst)
+}
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
 
 /// What there is to do, how much of it at once, and how much while the database is overloaded: then a job that

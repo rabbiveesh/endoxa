@@ -67,6 +67,13 @@ impl Sandbox {
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     }
 
+    /// The full name of the memory whose name starts with these words.
+    fn name(&self, words: &str) -> String {
+        let md = std::fs::read_dir(self.root.join("store")).unwrap().flatten().filter_map(|e| std::fs::read_to_string(e.path()).ok());
+        let mut names = md.filter_map(|t| t.lines().find_map(|l| l.strip_prefix("slug: ").map(String::from)));
+        names.find(|n| n.strip_prefix(words).is_some_and(|t| t.len() == 7)).unwrap_or_else(|| panic!("no memory named {words}"))
+    }
+
     fn beliefs(&self) -> Vec<String> {
         std::fs::read_dir(self.root.join("store"))
             .unwrap()
@@ -106,23 +113,23 @@ fn a_dead_end_is_kept_with_its_reason() {
     let files = sb.beliefs();
     assert_eq!(files.len(), 1, "{files:?}");
     assert!(files[0].contains("kind: lead") && files[0].contains("until: investigated") && files[0].contains("scope: repo:svc"), "{}", files[0]);
-    assert!(sb.mem(&["plan"]).contains("[the-502s-come-from-the-load]"));
+    assert!(sb.mem(&["plan"]).contains("[the-502s-come-from-the-load-"));
 
     // completing a step passes; completing the lead is held once, asking for the outcome
     assert_eq!(sb.hook(completed("2", "Run the test suite")), "");
     let held = sb.hook(completed("1", "Lead: the 502s come from the load balancer timeout"));
     let v: serde_json::Value = serde_json::from_str(&held).unwrap();
     assert_eq!(v["decision"], "block");
-    assert!(v["reason"].as_str().unwrap().contains("mem plan resolve the-502s-come-from-the-load --dead-end"), "{held}");
+    assert!(v["reason"].as_str().unwrap().contains("mem plan resolve the-502s-come-from-the-load-"), "{held}");
     assert_eq!(sb.hook(completed("1", "Lead: the 502s come from the load balancer timeout")), "", "asked once, never wedges");
 
-    let out = sb.mem(&["plan", "resolve", "the-502s-come-from-the-load", "--dead-end", "The LB idle timeout is 300s and the 502s start at 30s."]);
+    let out = sb.mem(&["plan", "resolve", &sb.name("the-502s-come-from-the-load"), "--dead-end", "The LB idle timeout is 300s and the 502s start at 30s."]);
     assert!(out.contains("Linker drew 1 edge"), "{out}");
     let recall = sb.mem(&["recall", "502s"]);
     assert!(recall.contains("Dead end: the 502s come from the load balancer timeout. The LB idle timeout is 300s"), "{recall}");
     assert!(recall.contains("ruled out") && recall.contains("1 superseded/refuted dropped"), "{recall}");
     assert!(sb.mem(&["plan"]).contains("No open leads"));
-    let ex = sb.mem(&["expand", "dead-end-the-502s-come-from"]);
+    let ex = sb.mem(&["expand", &sb.name("dead-end-the-502s-come-from")]);
     assert!(ex.contains("supersedes →") && ex.contains("the-502s-come-from-the-load"), "{ex}");
 }
 
@@ -133,10 +140,10 @@ fn open_leads_carry_into_the_next_session_and_resolve_once() {
     let next = sb.hook(serde_json::json!({"session_id": "sess-2", "hook_event_name": "SessionStart", "source": "startup"}));
     assert!(next.contains("Open leads") && next.contains("(hypothesis) the pool runs out of connections"), "{next}");
 
-    sb.mem(&["plan", "resolve", "the-pool-runs-out-of-connections", "--confirmed", "The pool caps at 10 connections and saturates at 40 rps."]);
+    sb.mem(&["plan", "resolve", &sb.name("the-pool-runs-out-of-connections"), "--confirmed", "The pool caps at 10 connections and saturates at 40 rps."]);
     // settled outside the hook: completing the task now passes straight through
     assert_eq!(sb.hook(completed("7", "Hypothesis: the pool runs out of connections under load")), "");
-    let again = sb.cmd().args(["plan", "resolve", "the-pool-runs-out-of-connections", "--dropped", "x"]).output().unwrap();
+    let again = sb.cmd().args(["plan", "resolve", &sb.name("the-pool-runs-out-of-connections"), "--dropped", "x"]).output().unwrap();
     assert!(String::from_utf8_lossy(&again.stdout).contains("already settled") || !again.status.success());
     let r = sb.mem(&["recall", "pool"]);
     assert!(r.contains("The pool caps at 10 connections"), "{r}");
@@ -217,7 +224,7 @@ fn the_desktop_apps_plan_tool_is_tracked_through_advance_done_and_start() {
     assert_eq!(plan(serde_json::json!({"done": ["x", 99], "start": -1})), "");
 
     // every filing and ask is on the analytics line; resolutions too
-    sb.mem(&["plan", "resolve", "the-sign-in-waits-on-the", "--dead-end", "The flag fetch is cached and takes 4 ms."]);
+    sb.mem(&["plan", "resolve", &sb.name("the-sign-in-waits-on-the"), "--dead-end", "The flag fetch is cached and takes 4 ms."]);
     let stats = sb.mem(&["stats"]);
     assert!(stats.contains("plan      3 lead(s) filed · 3 closing(s) asked what came of it · resolved 1 (dead end 1, confirmed 0, dropped 0)"), "{stats}");
 }
