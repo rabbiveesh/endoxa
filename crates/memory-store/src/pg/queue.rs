@@ -43,6 +43,13 @@ impl Queue for Pg {
         self.with(|c| Ok(c.query_opt(&format!("SELECT {SAVE} FROM saves WHERE id = $1"), &[&id])?.map(|r| save(&r))))
     }
 
+    fn due(&self) -> Result<Vec<String>> {
+        self.with(|c| {
+            let rows = c.query("SELECT DISTINCT kind FROM jobs WHERE due <= now() AND (leased IS NULL OR leased < now())", &[])?;
+            Ok(rows.iter().map(|r| r.get(0)).collect())
+        })
+    }
+
     fn take(&self, kind: &str, n: i64, lease_secs: f64) -> Result<Vec<Job>> {
         self.with(|c| {
             let rows = c.query(

@@ -53,6 +53,8 @@ pub trait Queue: Send + Sync {
     /// earlier one is undecided is that earlier one (`false` = it was there already).
     fn accept(&self, key: &str, req: &str) -> std::result::Result<(Save, bool), NotAccepted>;
     fn save(&self, id: i64) -> Result<Option<Save>>;
+    /// The kinds of work there are due jobs of. One question for all of them, because it is asked all day.
+    fn due(&self) -> Result<Vec<String>>;
     /// Take up to `n` due jobs of `kind` for `lease_secs`.
     fn take(&self, kind: &str, n: i64, lease_secs: f64) -> Result<Vec<Job>>;
     /// Still working on these: keep them another `lease_secs`.

@@ -207,9 +207,13 @@ fn work(dir: &std::path::Path) {
     });
     loop {
         let mut took = 0;
+        let due = q.due().unwrap_or_else(|e| {
+            eprintln!("(can't read the job queue: {e})");
+            Vec::new()
+        });
         for (i, (kind, most)) in LANES.iter().enumerate() {
             let free = most.saturating_sub(HELD[i].load(SeqCst));
-            if free == 0 {
+            if free == 0 || !due.iter().any(|k| k == kind) {
                 continue;
             }
             let jobs = q.take(kind, free as i64, LEASE_SECS).unwrap_or_else(|e| {
@@ -244,7 +248,9 @@ fn work(dir: &std::path::Path) {
                 });
             }
         }
-        if took == 0 {
+        if took > 0 {
+            std::thread::sleep(Duration::from_millis(20)); // jobs come in bunches; ask once for a bunch
+        } else {
             // Another server may have added work, so look again soon even if nobody here says so.
             let w = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
             let (mut w, _) = WAKE.1.wait_timeout_while(w, Duration::from_secs(2), |w| !*w).unwrap_or_else(|e| e.into_inner());
