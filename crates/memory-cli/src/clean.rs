@@ -46,6 +46,9 @@ struct Did {
 pub fn cmd_clean() {
     let dir = crate::store_dir();
     let Some(q) = memory_store::queue() else {
+        if memory_store::url().is_some() {
+            memory_store::open(&dir); // says why the database can't be used, and exits
+        }
         eprintln!("the daily clean-up is for a hosted store in Postgres ({}); `mem worker --now` is the one for files", memory_store::URL_ENV);
         std::process::exit(2);
     };
@@ -162,11 +165,15 @@ fn clean(q: &dyn Queue, dir: &Path, did: &mut Did) -> Result<(), String> {
 
     // After the sweep, because a pair with a connection isn't swept any more.
     if now.saturating_sub(at["dreamt_at"].as_u64().unwrap_or(0)) >= WEEK {
-        for (seq, id) in store.after(at["dreamt"].as_i64().unwrap_or(0), DREAMS)? {
+        let some = store.after(at["dreamt"].as_i64().unwrap_or(0), DREAMS)?;
+        // A store that has nothing yet doesn't wait a week for its first.
+        if !some.is_empty() {
+            at["dreamt_at"] = json!(now);
+        }
+        for (seq, id) in some {
             dream(&*store, dir, &id, did)?;
             at["dreamt"] = json!(seq);
         }
-        at["dreamt_at"] = json!(now);
         side.write(NOTE, &at.to_string())?;
     }
     Ok(())

@@ -379,6 +379,8 @@ fn a_new_machine_knows_what_the_last_one_did() {
 #[test]
 fn the_daily_clean_up_finds_what_went_stale_and_what_was_never_checked() {
     let Some(w) = World::new("clean") else { return };
+    // On an empty store it finds nothing, and doesn't take that for this week's dreaming.
+    w.run(&["__worker", "--cleanup"]);
     // Two that came in with an import, so nothing linked them.
     for (day, claim) in [("01", "The unrelated shop is in Lyon."), ("02", "The unrelated shop moved to Paris."), ("03", "The unrelated garden is green.")] {
         std::fs::write(w.sb.store().join(format!("b_{day}.md")), format!("---\nid: b_{day}\nslug: shop-{day}\nscope: repo:widgets\nclaim:\n  kind: text\n  text: >-\n    {claim}\nprovenance:\n  txn_time: 2026-01-{day}T00:00:00Z\n---\n")).unwrap();

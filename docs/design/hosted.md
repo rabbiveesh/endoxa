@@ -75,6 +75,7 @@ and Cloudflare (0.33 s). "Here" is a container that holds each server, and Postg
 | here, 3 servers, 440 sessions, about ten times Dec 27, every trouble below | 2.8 / 4.0 / 4.1 s | 0.4 / 0.6 / 3.1 s | 1,777 saves, each stored once; 101 calls turned away and 20 cut off, all saves of which went through on retry |
 | Fly, 3 servers and Basic Postgres, 44 sessions, 1.3 saves/s | 3.1 / 4.1 / 4.2 s | 0.9 / 1.1 / 2.5 s | 589 saves, each stored once, none turned away |
 | Fly, 3 servers, 440 sessions, every trouble below, first try: **failed** | 4.1 / 8.8 / 17.5 s | 4.4 / 9.1 / 60 s | 1,652 saves stored once, 51 never accepted; most recalls turned away, 50 hung; Postgres restarted by itself |
+| Fly, the same again after all fixes, on a rested database, without a database outage: **passed** | 3.2 / 4.1 / 4.5 s | 0.6 / 0.8 / 3.3 s | 1,768 saves, each stored once; none turned away; Postgres stayed up; killed servers were back in 4 s |
 | here, 3 servers, 440 sessions, every trouble below, a database with almost no CPU saved up, after the first fixes | 5.6 / 8.4 / 10.1 s | 5.5 / 11.4 / 16.5 s | 1,768 saves, each stored once; 705 recalls answered but 3,589 turned away |
 | here, 3 servers, 130 sessions at the same rate for 5 minutes, a database with none saved up, after all fixes | 4.3 / 5.9 / 8.5 s | 5.3 / 8.1 / 11.1 s | 502 saves, each stored once; 268 recalls answered, 73 calls turned away and served later |
 
