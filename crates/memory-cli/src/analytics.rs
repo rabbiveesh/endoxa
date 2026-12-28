@@ -531,6 +531,7 @@ struct Group {
     floor_on: usize,     // recalls that ran with a score floor
     floor_empty: usize,  // ... and came back "nothing on file"
     floored: usize,      // hits the floor left out
+    worded: usize,       // recalls under the floor that kept what holds every word asked for
     away_recalls: usize, // recalls that showed hits from scopes not active there
     away_shown: usize,
     away_labels: [usize; 2], // ratings of those hits: (used or relevant, all)
@@ -749,6 +750,7 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                         g.floor_empty += 1;
                     }
                     g.floored += e["floored"].as_u64().unwrap_or(0) as usize;
+                    g.worded += e["worded"].as_array().is_some_and(|a| !a.is_empty()) as usize;
                 }
                 let away = e["elsewhere"].as_array().map(|a| a.len()).unwrap_or(0);
                 if away > 0 {
@@ -876,9 +878,10 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
         if g.floor_on > 0 || g.away_recalls > 0 {
             let rated_away = if g.away_labels[1] == 0 { "–".into() } else { format!("{} of {} rated used/relevant", g.away_labels[0], g.away_labels[1]) };
             println!(
-                "  floor     nothing on file {} · {} hit(s) left out under it · from elsewhere: {} recall(s), {} hit(s), {rated_away}",
+                "  floor     nothing on file {} · {} hit(s) left out under it · {} recall(s) kept on their words · from elsewhere: {} recall(s), {} hit(s), {rated_away}",
                 pct(g.floor_empty, g.floor_on),
                 g.floored,
+                g.worded,
                 g.away_recalls,
                 g.away_shown
             );
