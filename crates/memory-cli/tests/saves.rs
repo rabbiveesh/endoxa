@@ -154,7 +154,7 @@ impl World {
     }
 
     fn start(&self, env: &[(&str, &str)]) -> Server {
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = common::free_port();
         let mut cmd = self.sb.cmd(&self.sb.root);
         cmd.env("MEM_DATABASE_URL", &self.url).env("MEM_DATABASE_SCHEMA", &self.schema).env("OLLAMA_URL", &self.model.url);
         for k in ["PREJUDGE_MODEL", "JUDGE_MODEL"] {

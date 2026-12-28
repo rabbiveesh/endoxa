@@ -6,6 +6,12 @@ that is only given Fly's share of the CPU. It replays what jammed the live serve
     sudo scripts/load-hosted.py target/release/mem --quick    # about 6
     sudo scripts/load-hosted.py target/release/mem --cloudflare '{"slow": 0.05}'   # embeddings from Cloudflare
 
+With --database the store is Postgres, in a schema made for the run and dropped after it. There can be several
+servers then, a clean-up while the traffic runs (--cleanup), and models and database cut off in turn (--outages):
+
+    sudo scripts/load-hosted.py target/release/mem --database postgres://… --machines 3 --sessions 440 \\
+      --cloudflare '{}' --cleanup --restart --outages
+
 Exits 1 when a caller was left hanging, a save was lost or stored twice, or recalls were too slow.
 
 The server and its embedding model run in a CPU cgroup held to a Fly shared machine's quota: 5 ms in
@@ -16,11 +22,12 @@ one for Cloudflare (cloudflare-standin.py), whose troubles --cloudflare takes as
 and what is saved are made up. Not covered: the real model, Claude's rate limits, Google sign-in, Fly's
 proxy, disk speed, and memory running out (the peak is printed).
 """
-import argparse, collections, glob, http.client, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.request
+import argparse, collections, glob, http.client, json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = "someone/parser"
-EMBED, CHAT, MEM, CLOUD = (int(os.environ.get("LOAD_PORT", 9911)) + i for i in range(4))
+PORTS = []
+EMBED, CHAT, CLOUD, WIRE, MEM = (int(os.environ.get("LOAD_PORT", 9911)) + i for i in range(5))  # servers are MEM and up
 CLOUD_MODEL = "cloudflare:@cf/qwen/qwen3-embedding-0.6b"
 
 
@@ -86,10 +93,10 @@ class Machine:
     above that before the quota bites."""
     PERIOD = 80_000
 
-    def __init__(self, vcpus, burst):
+    def __init__(self, vcpus, burst, name=""):
         self.vcpus, self.balance, self.starved, self.v1 = vcpus, burst, 0.0, os.path.isdir("/sys/fs/cgroup/cpu")
-        self.dir = f"/sys/fs/cgroup/{'cpu/' if self.v1 else ''}mem-load-{os.getpid()}"
-        self.acct = f"/sys/fs/cgroup/cpuacct/mem-load-{os.getpid()}"
+        self.dir = f"/sys/fs/cgroup/{'cpu/' if self.v1 else ''}mem-load-{os.getpid()}{name}"
+        self.acct = f"/sys/fs/cgroup/cpuacct/mem-load-{os.getpid()}{name}"
         os.makedirs(self.dir, exist_ok=True)
         if self.v1: os.makedirs(self.acct, exist_ok=True)
         self.quota(vcpus)
@@ -121,6 +128,41 @@ class Machine:
         for d in {self.dir, self.acct if self.v1 else self.dir}: open(f"{d}/cgroup.procs", "w").write(str(os.getpid()))
 
 
+class Wire:
+    """What the servers reach Postgres through, so that it can be cut."""
+
+    def __init__(self, host, port):
+        self.to, self.cut, self.open = (host, port), False, set()
+        self.door = socket.create_server(("127.0.0.1", WIRE), backlog=128)
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            a, _ = self.door.accept()
+            if self.cut:
+                a.close()
+                continue
+            b = socket.create_connection(self.to)
+            for x in (a, b): x.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.open |= {a, b}
+            for x, y in ((a, b), (b, a)): threading.Thread(target=self.pump, args=(x, y), daemon=True).start()
+
+    def pump(self, x, y):
+        try:
+            while d := x.recv(65536): y.sendall(d)
+        except OSError: pass
+        for z in (x, y):
+            self.open.discard(z)
+            try: z.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+
+    def set(self, cut):
+        self.cut = cut
+        for x in list(self.open) if cut else ():
+            try: x.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+
+
 def made_up_store(d, n, cloud):
     vec = {}
     for i in range(n):
@@ -134,19 +176,19 @@ def made_up_store(d, n, cloud):
     json.dump({"model": CLOUD_MODEL if cloud else "nomic-embed-text", "vectors": vec}, open(f"{d}/.embeddings.{name}json", "w"))
 
 
-def call(tool, args):
+def call(tool, args, words=False):
     """(what happened, seconds): ok, busy, hung (past the client's limit) or gone (no server)."""
-    t = time.time()
+    t, text = time.time(), ""
     try:
-        c = http.client.HTTPConnection("127.0.0.1", MEM, timeout=60)
+        c = http.client.HTTPConnection("127.0.0.1", random.choice(PORTS), timeout=60)
         c.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}), {"Authorization": "Bearer t"})
         r = json.loads(c.getresponse().read())["result"]
         text = r["content"][0]["text"]
-        how = "ok" if not r.get("isError") else "busy" if "busy" in text or "still saving" in text else "error: " + text[:90]
+        how = "ok" if not r.get("isError") else "busy" if "busy" in text or "still saving" in text or "again" in text or "Not saved" in text else "error: " + text[:90]
         if how == "ok" and "words only" in text: how = "ok by words"
     except TimeoutError: how = "hung"
     except (OSError, http.client.HTTPException, ValueError): how = "gone"
-    return how, time.time() - t
+    return (how, time.time() - t, text) if words else (how, time.time() - t)
 
 
 def main():
@@ -162,6 +204,11 @@ def main():
     p.add_argument("--restart", action="store_true", help="kill the server half way and start it again")
     p.add_argument("--minutes", type=float, default=30, help="give up on what isn't saved by then")
     p.add_argument("--cloudflare", metavar="JSON", type=json.loads, help="embeddings come from Cloudflare's stand-in, with these settings")
+    p.add_argument("--database", metavar="URL", help="keep the store in this Postgres")
+    p.add_argument("--database-pid", type=int, help="this local Postgres's main process, to hold it to a shared machine's CPU as well")
+    p.add_argument("--machines", type=int, default=1, help="servers, each with its own CPU quota")
+    p.add_argument("--cleanup", action="store_true", help="run the daily clean-up on a machine of its own, a third of the way in")
+    p.add_argument("--outages", action="store_true", help="cut off Claude, then the embeddings, then the database, for 40 s each")
     p.add_argument("--quick", action="store_true")
     a = p.parse_args()
     if a.quick: a.burst, a.minutes = a.burst / 3, a.minutes / 3
@@ -170,11 +217,16 @@ def main():
     store = f"{root}/store"
     os.makedirs(store)
     made_up_store(store, a.store, a.cloudflare is not None)
-    machine = Machine(a.vcpus, a.burst)
+    if not a.database and (a.machines > 1 or a.cleanup or a.outages): p.error("--machines, --cleanup and --outages need --database")
+    if a.outages and a.cloudflare is None: p.error("--outages needs --cloudflare")
+    machines = [Machine(a.vcpus, a.burst, f"-{i}") for i in range(a.machines)]
+    machine = machines[0]
+    PORTS.extend(MEM + i for i in range(a.machines))
     me = [sys.executable, os.path.abspath(__file__)]
     if a.cloudflare is None: embedder = subprocess.Popen(me + ["--model", str(a.embed_cost)], preexec_fn=machine.enter)
     else: embedder = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(me[1]), "cloudflare-standin.py"), "--port", str(CLOUD)] + [x for k, v in a.cloudflare.items() for x in ("--" + k.replace("_", "-"), str(v))])
-    kids = [embedder, subprocess.Popen(me + ["--judge-server", str(a.judge)])]
+    judge = lambda: subprocess.Popen(me + ["--judge-server", str(a.judge)])
+    kids = [embedder, judge()]
     os.makedirs(f"{root}/bin")  # the image has curl and no git
     os.symlink("/usr/bin/curl", f"{root}/bin/curl")
     env = dict(os.environ, PATH=f"{root}/bin", MEMORY_DIR=store, HOME=root, XDG_CONFIG_HOME=root, NO_PROXY="127.0.0.1", OLLAMA_URL=f"http://127.0.0.1:{EMBED}", MALLOC_ARENA_MAX="2",
@@ -182,11 +234,29 @@ def main():
                MEM_CHAT_SECS="20", MEM_SERVE_TOKEN="t")
     if a.cloudflare is not None: env.update(EMBED_MODEL=CLOUD_MODEL, CLOUDFLARE_BASE_URL=f"http://127.0.0.1:{CLOUD}", CLOUDFLARE_ACCOUNT_ID="test", CLOUDFLARE_API_TOKEN="test")
     for k in ("MEM_NO_BG", "MEM_URL", "MEM_DATABASE_URL"): env.pop(k, None)
-    srv = []
+    seed, wire, db = store, None, dict(env)
+    mem = lambda *args, **k: subprocess.run([os.path.abspath(a.mem), *args], env=db, check=True, capture_output=True, text=True, **k).stdout
+    if a.database:
+        u, schema = urllib.parse.urlsplit(a.database), f"load_{os.getpid()}"
+        db.update(MEM_DATABASE_URL=a.database, MEM_DATABASE_SCHEMA=schema, MEMORY_DIR=f"{root}/none")
+        mem("db", "import", seed)
+        env = dict(db)
+        if a.outages:
+            wire = Wire(u.hostname, u.port or 5432)
+            who = u.netloc.rpartition("@")[0]
+            env["MEM_DATABASE_URL"] = urllib.parse.urlunsplit(u._replace(netloc=f"{who}@127.0.0.1:{WIRE}"))
+        if a.database_pid:
+            d = Machine(2, a.burst, "-db")
+            machines.append(d)
+            for c in {d.dir, d.acct if d.v1 else d.dir}:
+                for x in [a.database_pid] + [int(x) for x in subprocess.run(["pgrep", "-P", str(a.database_pid)], capture_output=True, text=True).stdout.split()]:
+                    open(f"{c}/cgroup.procs", "w").write(str(x))
+    srv = {}
 
-    def boot():
-        srv.append(subprocess.Popen([os.path.abspath(a.mem), "serve", "--port", str(MEM)], env=env, stdout=open(f"{root}/log", "a"), stderr=subprocess.STDOUT, preexec_fn=machine.enter))
-    boot()
+    def boot(i):
+        own = dict(env, **({"MEMORY_DIR": f"{root}/empty{i}"} if a.database else {}))
+        srv[i] = subprocess.Popen([os.path.abspath(a.mem), "serve", "--port", str(MEM + i)], env=own, stdout=open(f"{root}/log", "a"), stderr=subprocess.STDOUT, preexec_fn=machines[i].enter)
+    for i in range(a.machines): boot(i)
     time.sleep(2)
 
     peak, how, secs, claims, lock = [0], collections.Counter(), {"save": [], "recall": []}, [], threading.Lock()
@@ -194,8 +264,9 @@ def main():
 
     def watch():
         while not over.is_set():
-            try: peak[0] = max(peak[0], int(next(l for l in open(f"/proc/{srv[-1].pid}/status") if l.startswith("VmRSS")).split()[1]) // 1024)
-            except (OSError, StopIteration): pass
+            for x in list(srv.values()):
+                try: peak[0] = max(peak[0], int(next(l for l in open(f"/proc/{x.pid}/status") if l.startswith("VmRSS")).split()[1]) // 1024)
+                except (OSError, StopIteration): pass
             time.sleep(.1)
 
     def tell(kind, tool, args):
@@ -228,25 +299,58 @@ def main():
     t0 = time.time()
     ts = [threading.Thread(target=session, args=(n,)) for n in range(a.sessions)]
     for t in ts: t.start()
+    clean = None
+    if a.cleanup:
+        time.sleep(a.pace * 3)
+        machines.append(Machine(1, a.burst, "-clean"))
+        clean = subprocess.Popen([os.path.abspath(a.mem), "__worker", "--cleanup"], env=dict(env, MEMORY_DIR=f"{root}/cleaner"), stdout=open(f"{root}/clean.log", "a"), stderr=subprocess.STDOUT, preexec_fn=machines[-1].enter)
     if a.restart:
         time.sleep(a.pace * 5)
-        srv[-1].send_signal(signal.SIGKILL)
-        srv[-1].wait()
-        time.sleep(3)
-        boot()
+        for i in list(srv):
+            srv[i].send_signal(signal.SIGKILL)
+            srv[i].wait()
+            time.sleep(3)
+            boot(i)
+    if a.outages:
+        def cloud(**k): urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{CLOUD}/_set", json.dumps(k).encode()))
+        time.sleep(a.pace)
+        kids[1].kill()
+        time.sleep(40)
+        kids[1] = judge()
+        time.sleep(a.pace)
+        cloud(fail=1)
+        time.sleep(40)
+        cloud(fail=a.cloudflare.get("fail", 0))
+        time.sleep(a.pace)
+        wire.set(True)
+        time.sleep(40)
+        wire.set(False)
     for t in ts: t.join()
     took = time.time() - t0
     time.sleep(3)
     over.set()
 
+    if a.database:  # every accepted save is finished once no job is left
+        end = time.time() + 900
+        while time.time() < end:
+            h, _, text = call("status", {}, True)
+            if h == "ok" and '"waiting":0' in text: break
+            time.sleep(3)
+        print(f"  the last jobs were done {time.time() - t0 - took:.0f} s after the traffic; {text.strip()!r}")
+        if clean:
+            try: clean.wait(max(1, end - time.time()))
+            except subprocess.TimeoutExpired: pass
+            print(f"  the clean-up {'ended with ' + str(clean.returncode) if clean.poll() is not None else 'was still running'}: {open(f'{root}/clean.log').read()[-400:].strip()}")
+        store = f"{root}/out/beliefs"
+        mem("db", "export", store)
     texts = [open(f).read() for f in glob.glob(f"{store}/*.md")]
     stored = collections.Counter(c for t in texts for c in [t.split("text: >-\n    ", 1)[1].split("\n", 1)[0]] if c.startswith("Session"))
     missing, twice = [c for c in claims if not stored[c]], [c for c in claims if stored[c] > 1]
     q = lambda k, x: sorted(secs[k])[min(len(secs[k]) - 1, int(len(secs[k]) * x))]
     print(f"{a.sessions} sessions, {len(claims)} memories, {len(secs['recall'])} recalls in {took:.0f}s; the CPU quota bit for {machine.starved:.0f}s of it; peak memory of `mem serve` {peak[0]} MB")
     for k in secs: print(f"  {k:7} p50 {q(k, .5):5.1f}s  p95 {q(k, .95):5.1f}s  max {q(k, 1):5.1f}s   " + ", ".join(f"{h.split(' ', 1)[1]} {n}" for h, n in sorted(how.items()) if h.startswith(k)))
-    print(f"  stored once {len(claims) - len(missing) - len(twice)}, not stored {len(missing)}, stored twice {len(twice)}; still running: {srv[-1].poll() is None}")
-    if a.cloudflare is not None:
+    print(f"  stored once {len(claims) - len(missing) - len(twice)}, not stored {len(missing)}, stored twice {len(twice)}; still running: {all(x.poll() is None for x in srv.values())}")
+    if a.cloudflare is not None and not a.database:
         vecs = open(f"{store}/.embeddings.cf-qwen-qwen3-embedding-0.6b.bin", "rb").read(1000)
         n = int.from_bytes(vecs[8:12], "little")
         have = int.from_bytes(vecs[12 + n:16 + n], "little") - a.store
@@ -255,17 +359,21 @@ def main():
         ("calls hung past the client's 60 s", how["save hung"] + how["recall hung"]),
         ("memories were never stored", len(missing)), ("memories were stored twice", len(twice)),
         ("callers were never told their memory was stored", len(lost)),
-        ("the server died", srv[-1].poll() is not None), ("answers took over 30 s at p95", max(q("save", .95), q("recall", .95)) > 30),
+        ("the server died", any(x.poll() is not None for x in srv.values())), ("answers took over 30 s at p95", max(q("save", .95), q("recall", .95)) > 30),
         ("recalls took over 10 s at p95", q("recall", .95) > 10),
         ("calls failed", sum(n for h, n in how.items() if "error" in h)),
         ("the CPU quota never bit, so this proved nothing", a.cloudflare is None and machine.starved < took / 4),
     ] if x]
     for h in how:
         if "error" in h: print("  ", h)
-    for x in srv + kids: x.kill()
+    for x in [*srv.values(), *kids, *([clean] if clean else [])]: x.kill()
     print(f"FAILED: {'; '.join(bad)}  (log: {root}/log)" if bad else "passed")
     if not bad: shutil.rmtree(root)
-    for d in {machine.dir, machine.acct}:
+    if a.database: subprocess.run(["psql", a.database, "-qc", f"drop schema {schema} cascade"], env=dict(os.environ, PGOPTIONS="-c client_min_messages=warning"))
+    if a.database_pid:  # Postgres outlives the run
+        for c in {d.dir, d.acct}:
+            for x in open(f"{c}/cgroup.procs").read().split(): open(f"{os.path.dirname(c)}/cgroup.procs", "w").write(x)
+    for d in {x for m in machines for x in (m.dir, m.acct)}:
         try: time.sleep(.5); os.rmdir(d)
         except OSError: pass
     sys.exit(bool(bad))
