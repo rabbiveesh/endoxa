@@ -214,6 +214,26 @@
     flex: 1;
     min-height: 0;
   }
+  @media (max-width: 820px) {
+    .shell {
+      height: 100dvh;
+    }
+    header {
+      flex-wrap: wrap;
+      gap: 8px;
+      height: auto;
+      padding: 8px 12px;
+    }
+    nav {
+      margin-left: 0;
+    }
+    nav a {
+      padding: 6px 9px;
+    }
+    .store {
+      display: none;
+    }
+  }
   .toast {
     position: fixed;
     bottom: 20px;

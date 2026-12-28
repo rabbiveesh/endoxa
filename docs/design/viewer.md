@@ -92,6 +92,13 @@ a hosted `mem serve` (`src/client.rs`): `remember`, `recall`, `expand`, `ask`, `
 `/mcp` offers the same reads and writes to Claude as tools, and with `MEM_PUBLIC_URL` set it takes
 sign-ins with Google, for `/mcp` and for the viewer. See [hosting.md](../hosting.md).
 
+## Size and screens
+
+The library asks for every memory at once and filters in the page, so what a row costs is multiplied by the store: work
+that looks at all edges is done once per read (`attacks` in `serve.rs`), never per row. The page draws 200 rows and more as
+you scroll. Under 820 px it shows one thing at a time (the list, its filters or the open memory), and the graph reads
+downwards.
+
 ## Safety
 
 - It binds to 127.0.0.1 by default. Any other host needs `MEM_SERVE_TOKEN`, sent as
