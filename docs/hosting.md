@@ -32,16 +32,20 @@ There is no delete. A memory can be superseded over MCP, and the old one stays o
 
 ## Sign-in
 
-`/mcp` takes an access token this server issued, or `MEM_SERVE_TOKEN`. To get a token, Claude
+**The viewer.** Open the server's address in a browser and continue with Google. Only an address in `MEM_ALLOWED_EMAILS`
+gets in. A browser stays signed in for 30 days, or until **Sign out**.
+
+**Claude.** `/mcp` takes an access token this server issued, or `MEM_SERVE_TOKEN`. To get a token, Claude
 opens `/authorize`; you see which app is asking, continue to Google, and only an address in
 `MEM_ALLOWED_EMAILS` gets further.
 
 - Access tokens last an hour, refresh tokens rotate, and a sign-in unused for 60 days ends.
-- Grants are kept with the memories, as hashes only: the note `.oauth.json` in the table `notes` (on files, the
+- Grants and the viewer's sessions are kept with the memories, as hashes only: the note `.oauth.json` in the table `notes` (on files, the
   file of that name). Delete it to sign everything out. Taking an address off the list ends its sign-ins at the next start.
 - Only apps whose client metadata is on `claude.ai` or `claude.com` can ask
   (`MEM_OAUTH_CLIENTS`, comma-separated origins, changes that). There is no open registration.
-- A sign-in opens `/mcp` only. The viewer and its API still need `MEM_SERVE_TOKEN`.
+- The two are separate: Claude's tokens open `/mcp` and nothing else, and a browser's session opens the viewer and its
+  API but not `/mcp`. `MEM_SERVE_TOKEN` opens both, for `mem` clients. Google sends both back to `/oauth/callback`.
 
 ## Settings
 
@@ -50,7 +54,7 @@ opens `/authorize`; you see which app is asking, continue to Google, and only an
 | `MEM_PUBLIC_URL` | the https origin the server is reached at. Setting it turns hosting on, and the server won't start until the rest are set |
 | `MEM_ALLOWED_EMAILS` | who may sign in, comma-separated |
 | `MEM_GOOGLE_CLIENT_ID`, `MEM_GOOGLE_CLIENT_SECRET` | the Google OAuth client |
-| `MEM_SERVE_TOKEN` | a long random string for the viewer, the API and `mem` clients |
+| `MEM_SERVE_TOKEN` | a long random string for `mem` clients, which can't sign in with Google |
 | `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID` | sign in to the Claude API as this Fly machine, with no key (see [below](#signing-in-to-claude)). `ANTHROPIC_WORKSPACE_ID` too, if the rule covers more than one workspace |
 | `ANTHROPIC_API_KEY` | a Claude API key instead. If both are set, the key wins |
 | `MEM_DATABASE_URL` | the Postgres that holds the store. A direct address, not a pooler's: sessions set their own time limits. At most 10 connections per server |
@@ -281,8 +285,8 @@ Without `MEM_SERVE_TOKEN` a loopback server's `/mcp` is open, like the viewer be
 Calls over MCP are ordinary `recall`, `expand`, `ask`, `remember` and `rate` events with `via: mcp`,
 in the store's log (the table `lines`, or `.events.jsonl` on files). `session` is the client's MCP session, or a stand-in made from
 the sign-in, repo and branch when the client's protocol has none. A refused call is an `mcp` event
-(`tool`, `refused`: `repo` or `no_place`); a sign-in is a `signin` event (`ok`, `why`). `mem stats`
-sums them on its `mcp` line. A call turned away because the server was busy has `busy: true`, and
+(`tool`, `refused`: `repo` or `no_place`); a sign-in is a `signin` event (`ok`, `why`), with `via: viewer` for a
+browser, whose sign-out is `signout`. `mem stats` sums them on its `mcp` and `viewer` lines. A call turned away because the server was busy has `busy: true`, and
 background embedding is an `embed` event (`embedder`, `embedded`, `refused`, `failed`, `why`); `mem stats` sums both on its `load` line, which
 is where an overload shows first. The server's own sign-in to Claude at startup is a `claude_signin` event (`ok`).
 

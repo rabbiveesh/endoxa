@@ -13,6 +13,7 @@ export const app = $state({
   compose: null, // null | { about, view, claim }
   tick: 0, // bumped after a write, so lists reload
   toast: null,
+  signedOut: false, // the last call was refused for want of a sign-in
 });
 
 export function readHash() {
