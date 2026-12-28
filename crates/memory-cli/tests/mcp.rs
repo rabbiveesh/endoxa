@@ -618,7 +618,8 @@ fn a_fly_machine_signs_in_to_claude_without_a_key() {
         let calls = to("POST /v1/messages");
         assert_eq!(calls.len(), 2);
         let head = &calls[1].0;
-        assert!(head.contains(&format!("Authorization: Bearer sk-ant-oat01-eyJ{name}{trades}.a.b")) && head.contains("anthropic-beta: oauth-2025-04-20"), "{head}");
+        let has = |name: &str, value: &str| head.lines().filter_map(|l| l.split_once(": ")).any(|(n, v)| n.eq_ignore_ascii_case(name) && v == value);
+        assert!(has("Authorization", &format!("Bearer sk-ant-oat01-eyJ{name}{trades}.a.b")) && has("anthropic-beta", "oauth-2025-04-20"), "{head}");
         assert!(!head.to_lowercase().contains("x-api-key"), "{head}");
         let stats = sb.cmd(&sb.root).arg("stats").output().unwrap();
         assert!(String::from_utf8_lossy(&stats.stdout).contains("claude    signed in as the Fly machine at 1 starts · 0 failed"));

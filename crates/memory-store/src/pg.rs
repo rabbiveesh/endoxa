@@ -184,11 +184,15 @@ impl Pg {
         };
         // An import, an export or the clean-up may read everything; nobody waits for those.
         let limit = if who == 0 && !crate::SERVING.load(std::sync::atomic::Ordering::SeqCst) { "2min" } else { LIMITS[who].2 };
+        // A save waits until the disk has it, and nothing else does. What a server's jobs write can be lost with a
+        // crash of the database only together with everything after it, their being done included, so the
+        // jobs run again.
+        let wait = if who == 0 && crate::SERVING.load(std::sync::atomic::Ordering::SeqCst) { "off" } else { "on" };
         // Little memory each and no helpers: some 30 of us share a database that has 1 GB, and its own settings
         // would let every sort take 64 MB of it.
         c.batch_execute(&format!(
             "SET search_path TO {}, public; SET jit TO off; SET plan_cache_mode TO force_custom_plan; SET work_mem TO '8MB';
-             SET max_parallel_workers_per_gather TO 0; SET statement_timeout TO '{limit}'",
+             SET max_parallel_workers_per_gather TO 0; SET statement_timeout TO '{limit}'; SET synchronous_commit TO {wait}",
             self.0.schema
         ))
         .map_err(say)?;
