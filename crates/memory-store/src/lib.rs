@@ -142,6 +142,12 @@ pub trait Store {
     fn claimed(&self, _claim: &str) -> Result<Graph> {
         self.load()
     }
+    /// The content beliefs in scope that share the most words with `claim`, at least those whose
+    /// `keyword::overlap` with it is `least` or more (the closest `k`), and whatever decides their standing.
+    /// A store without an index returns everything.
+    fn alike(&self, _scope: &Scope, _claim: &str, _least: f32, _k: usize) -> Result<Graph> {
+        self.load()
+    }
     /// The newest beliefs with no vector for `model` yet, wherever they hold: (id, claim).
     fn missing(&self, model: &str, max: usize) -> Result<Vec<(Id, String)>> {
         let (g, have) = (self.load()?, self.vectors(model));

@@ -582,6 +582,25 @@ impl Store for Pg {
         })
     }
 
+    fn alike(&self, scope: &Scope, claim: &str, least: f32, k: usize) -> Result<Graph> {
+        let mut words = keyword::tokens(claim);
+        words.sort();
+        words.dedup();
+        // Two texts can't overlap by `least` with fewer words in common than this, however short the other is.
+        let common = (least * words.len() as f32 / (2.0 - least)).ceil().max(1.0) as i64;
+        let private = Aspects::audience_rank("private") as i16;
+        let sql = format!(
+            "SELECT b.id FROM terms t JOIN beliefs b ON b.id = t.belief WHERE t.term = ANY($5) AND {}
+             GROUP BY b.id, b.terms HAVING count(*) >= $6 ORDER BY count(*)::float8 / ($7::int8 + b.terms) DESC, b.id LIMIT $8",
+            visible(false)
+        );
+        self.with(|c| {
+            let rows = c.query(&sql, &[&scope.home, &scope.tags, &scope.soft, &private, &words, &common, &(words.len() as i64), &(k as i64)])?;
+            let ids: Vec<Id> = rows.iter().map(|r| r.get(0)).collect();
+            if ids.is_empty() { Ok(graph(std::iter::empty())) } else { closure(c, &ids) }
+        })
+    }
+
     fn missing(&self, model: &str, max: usize) -> Result<Vec<(Id, String)>> {
         let sql = "SELECT b.id, b.claim FROM beliefs b WHERE b.content AND NOT EXISTS (SELECT 1 FROM embeddings e WHERE e.model = $1 AND e.belief = b.id) ORDER BY b.txn_time DESC LIMIT $2";
         self.with(|c| Ok(c.query(sql, &[&model, &(max as i64)])?.iter().map(|r| (r.get(0), r.get(1))).collect()))

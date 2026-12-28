@@ -88,6 +88,12 @@ pub fn holds_all(text: &str, query: &str) -> bool {
     !q.is_empty() && q.iter().all(|w| t.contains(w))
 }
 
+/// How much two texts say in the same words: the share of their distinct terms they have in common (Dice), 0 to 1.
+pub fn overlap(a: &str, b: &str) -> f32 {
+    let [a, b] = [a, b].map(|t| tokens(t).into_iter().collect::<std::collections::HashSet<String>>());
+    if a.is_empty() || b.is_empty() { 0.0 } else { 2.0 * a.intersection(&b).count() as f32 / (a.len() + b.len()) as f32 }
+}
+
 /// BM25 (k1 1.2, b 0.75) over a fixed set of documents.
 pub struct Bm25 {
     docs: Vec<HashMap<String, usize>>,

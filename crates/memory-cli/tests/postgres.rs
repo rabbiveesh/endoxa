@@ -148,6 +148,12 @@ fn recall_finds_the_same_beliefs() {
     assert!(f.contains("lexical fallback") && d.contains("lexical fallback"), "{f}\n{d}");
 }
 
+/// The name a memory with this claim gets.
+fn name(claim: &str) -> String {
+    let words: Vec<&str> = claim.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).take(6).collect();
+    format!("{}-{}", words.join("-").to_lowercase(), &memory_core::hash::sha256_hex(claim.as_bytes())[..6])
+}
+
 /// Write, link, forget, expand: the ids differ between the two, the slugs and the answers don't.
 #[test]
 fn a_working_session_reads_the_same_on_both() {
@@ -156,14 +162,14 @@ fn a_working_session_reads_the_same_on_both() {
     let steps: &[&[&str]] = &[
         &["remember", "alpha ships with make ship"],
         &["remember", "alpha lints with clippy"],
-        &["remember", "alpha ships with helm upgrade", "--supersedes", "alpha-ships-with-make-ship"],
+        &["remember", "alpha ships with helm upgrade", "--supersedes", &name("alpha ships with make ship")],
         &["remember", "alpha helm charts live in deploy/"],
-        &["link", "alpha-ships-with-helm-upgrade", "depends_on", "alpha-helm-charts-live-in-deploy"],
-        &["expand", "alpha-ships-with-helm-upgrade"],
+        &["link", &name("alpha ships with helm upgrade"), "depends_on", &name("alpha helm charts live in deploy/")],
+        &["expand", &name("alpha ships with helm upgrade")],
         &["recall", "how does alpha ship"],
-        &["forget", "alpha-helm-charts-live-in-deploy"],
+        &["forget", &name("alpha helm charts live in deploy/")],
         &["recall", "how does alpha ship"],
-        &["forget", "alpha-helm-charts-live-in-deploy"],
+        &["forget", &name("alpha helm charts live in deploy/")],
         &["expand", "no-such-thing"],
     ];
     // "[mode; N dropped]" counts the scope on files and the candidates on Postgres; ids are random, and edges list in id
@@ -202,7 +208,7 @@ fn a_repo_rename_works_the_same_on_both() {
     let mine = |s: &str| s.split("elsewhere").next().unwrap().contains("make ship");
     let found = |cwd: &[PathBuf; 2]| p.both(cwd, &["recall", "how does app ship"]).map(|s| mine(&s));
     assert_eq!((found(&new), found(&old)), ([true; 2], [true; 2]));
-    let [f, d] = p.both(&new, &["expand", "app-ships-with-make-ship"]);
+    let [f, d] = p.both(&new, &["expand", &name("app ships with make ship")]);
     assert!(f.contains("make ship") && d.contains("make ship"), "{f}\n{d}");
     p.both(&old, &["scope", "unrename", "folder"]);
     assert_eq!(found(&new), [false; 2]);
@@ -217,4 +223,53 @@ fn a_repo_rename_works_the_same_on_both() {
     let got = fresh.mem(&here, &["recall", "how does app ship"]);
     let _ = postgres::Client::connect(&p.url, postgres::NoTls).unwrap().batch_execute(&format!("DROP SCHEMA {schema} CASCADE"));
     assert!(mine(&got), "{got}");
+}
+
+/// Copies of one claim go together, and a near copy is pointed out, the same on both.
+#[test]
+fn copies_and_near_copies_are_handled_the_same_on_both() {
+    let Some(p) = Pair::new("copies") else { return };
+    let here = p.repo("widgets");
+    let old = "The widget cache expires after one hour because the CDN config says so.";
+    let first = p.both(&here, &["remember", old, "--scope", "repo"]);
+    p.both(&here, &["remember", "Deploys of the shop go out on Tuesday mornings.", "--scope", "repo"]);
+    for d in &here {
+        p.files.git(d, &["checkout", "-q", "-b", "feat/x"]);
+    }
+    let copy = p.both(&here, &["remember", old, "--body", "seen again", "--scope", "repo"]);
+    let name = first[0].split(['[', ']']).nth(1).unwrap().to_string();
+    for c in &copy {
+        assert!(c.contains(&name), "a copy has the same name: {c}");
+    }
+    let recall = p.both(&here, &["recall", "widget cache"]);
+    for r in &recall {
+        assert_eq!(r.matches("expires after one hour").count(), 1, "{r}");
+        assert!(r.contains("⊕1 dup"), "{r}");
+    }
+    let near = |d: usize, claim: &str| {
+        let sb = [&p.files, &p.pg][d];
+        let o = sb.cmd(&here[d]).args(["remember", claim, "--scope", "repo"]).output().unwrap();
+        String::from_utf8_lossy(&o.stderr).into_owned()
+    };
+    for d in [0, 1] {
+        let said = near(d, "The widget cache expires after one day because the CDN config says so.");
+        assert!(said.contains(&format!("[{name}]")) && said.contains("supersedes"), "{said}");
+        assert_eq!(said.matches("one hour").count(), 1, "{said}");
+        assert!(!near(d, "Builds of the parser take four minutes.").contains("Very like"));
+    }
+    // Sending it again, naming the old one, replaces both copies of that.
+    let said = p.both(&here, &["remember", "The widget cache expires after one day because the CDN config says so.", "--scope", "repo", "--supersedes", &name]);
+    for (s, r) in said.iter().zip(p.both(&here, &["recall", "widget cache"])) {
+        assert!(s.contains("already on file") && s.contains("drew 2 edge(s)"), "{s}");
+        assert!(r.contains("one day") && !r.contains("one hour"), "{r}");
+    }
+    // Forgetting goes for every copy as well.
+    let twice = "Lint runs before the tests in every pipeline we have.";
+    p.both(&here, &["remember", twice, "--scope", "repo"]);
+    let two = p.both(&here, &["remember", twice, "--body", "again", "--scope", "repo"]);
+    let name = two[0].split(['[', ']']).nth(1).unwrap().to_string();
+    p.both(&here, &["forget", &name]);
+    for r in p.both(&here, &["recall", "lint pipeline"]) {
+        assert!(!r.contains("Lint runs"), "{r}");
+    }
 }

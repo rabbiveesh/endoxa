@@ -190,7 +190,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - expand: `id`, `neighbors`, `from` (hit|neighbor|cold), `rank`, `depth`, `recall`.
     These chain into drill-downs.
   - remember: `scope`, `kind`, `prejudge` (accepted|rejected|unavailable), `linked`, `supersedes`,
-    `waited` (ms in line for its turns), `again` (the same memory was already on file, so nothing was written).
+    `alike` (ids of current memories that say nearly the same, which the author was told of; absent = it didn't look), `waited` (ms in line for its turns), `again` (the same memory was already on file, so nothing was written).
   - `busy` on a recall, remember or ask: a server turned it away (`backlog.rs`). `mem stats` counts it as neither
     a recall nor a memory written.
   - embed (a server's vectors for saved memories, made after the answer, or `mem embed`): `embedder`, `embedded`,
@@ -205,7 +205,8 @@ better instead of guessing, so **anything a change does that could matter must b
   - db: `action` (status|import|export|reindex), `added`/`skipped`/`conflicts`/`unreadable`/`vectors`, `failed`.
   - resolve (`mem plan resolve`): `outcome` (dead_end|confirmed|dropped), `id` (the lead), `settled`
     (it already was), `found`/`empty` on the error exits.
-  - ask, forget.
+  - shared_name (a ref that is the name of several memories, sent back with their ids): `on` (replace|expand|forget|link|resolve), `sharing`.
+  - ask, forget (`copies`: how many were retracted).
   - scope (`mem scope rename|unrename`): `action`, `changed`, `memories` (how many moved), `replaced`.
   - mcp: any of the above from `/mcp` has `via: mcp`. A call refused before its tool ran is `mcp`
     (`tool`, `refused`: repo|no_place). `signin` has `ok` and `why` (expired|declined|google|not_allowed).
@@ -229,13 +230,14 @@ better instead of guessing, so **anything a change does that could matter must b
   - keywords: % of recalls where keywords lifted a hit into the list, and the rated precision of
     lifted hits vs the rest
   - plan: leads filed, closings that asked for an outcome, resolutions by outcome
-  - remember: count, prejudge rejected/unavailable %
+  - remember: count, prejudge rejected/unavailable %, told of a near copy, sent again to replace one
   - mcp: calls by tool, refused calls, sign-ins
   - server: times it slept, hours awake
   - load: calls turned away busy, repeated saves, recalls by words only, memories embedded afterwards, model failures
   - embedder: recalls whose query got no vector, by why
   - claude: startup sign-ins as the Fly machine, failures
   - saves: accepted, late, not stored; jobs that failed; clean-ups and what they found
+  - names: refs that named several memories, by what was asked for
   - ask and forget counts
 
 Rules when you change `mem`:
@@ -277,6 +279,9 @@ Rules when you change `mem`:
 
 ## Conventions
 
+- Memories with the very same claim are copies of one: replacing or forgetting one does it to all in view (`copies`), and a recall gives them one row.
+- A memory's name (`slugify`) is its first six words plus a tag of the whole claim. Memories saved before 2026-12-28 lack the tag
+  and can share a name: resolve refs with `Graph::resolve_ref`/`shared_name` and show `Graph::name`, never `b.slug`, wherever it may be typed back.
 - Append-only by construction: beliefs are never mutated or deleted, only superseded/retracted by a
   new belief (non-destructive — prior worlds stay relivable).
 - Edges reify: an assertional edge is its own defeasible belief authored by a *Linker* (not the

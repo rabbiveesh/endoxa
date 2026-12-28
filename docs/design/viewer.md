@@ -37,9 +37,11 @@ picker beside "View as"; with none chosen it reads the default world (`main`, el
 
 ## Ids, not slugs
 
-Slugs come from a claim's first words, so they collide: two claims that start alike, or a
-branch copy and its promoted twin. The page navigates by belief id; a slug in a URL still
-resolves, and the inspector then rewrites the URL to the id.
+A slug is a claim's first words and a tag of the whole claim, so a branch copy and its promoted
+twin share one. Slugs from before 2026-12-28 have no tag, and different claims can share those: the
+API then gives the id where the slug would go, and answers 409 with the candidates for the slug.
+The page navigates by belief id; a slug in a URL still resolves, and the inspector then rewrites
+the URL to the id.
 
 ## Human provenance
 

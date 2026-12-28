@@ -201,7 +201,7 @@ fn a_branch_supersede_is_a_contest_off_its_branch() {
     let r = sb.repo("api", &[]);
     sb.mem(&r, &["remember", "lynx: sessions expire after 30 minutes"]);
     sb.git(&r, &["checkout", "-q", "-b", "feat/long-sessions"]);
-    let out = sb.mem(&r, &["remember", "lynx: sessions expire after 8 hours", "--supersedes", "lynx-sessions-expire-after-30-minutes"]);
+    let out = sb.mem(&r, &["remember", "lynx: sessions expire after 8 hours", "--supersedes", "lynx-sessions-expire-after-30-minutes-d3d4ea"]);
     assert!(out.contains("Linker drew 1 edge"), "{out}");
     // on the branch the supersede bites
     let on = sb.recall(&r, "lynx");
@@ -210,9 +210,9 @@ fn a_branch_supersede_is_a_contest_off_its_branch() {
     // on master canon still holds, marked as contested by the branch, with the branch's belief beside it
     sb.git(&r, &["checkout", "-q", "master"]);
     let off = sb.recall(&r, "lynx");
-    assert!(off.contains("30 minutes") && off.contains("⚑ superseded on feat/long-sessions by [lynx-sessions-expire-after-8-hours]"), "{off}");
+    assert!(off.contains("30 minutes") && off.contains("⚑ superseded on feat/long-sessions by [lynx-sessions-expire-after-8-hours-05b3e5]"), "{off}");
     assert!(off.contains("8 hours") && off.contains("⎇ feat/long-sessions"), "{off}");
-    let ex = sb.mem(&r, &["expand", "lynx-sessions-expire-after-30-minutes"]);
+    let ex = sb.mem(&r, &["expand", "lynx-sessions-expire-after-30-minutes-d3d4ea"]);
     assert!(ex.contains("⚑ superseded on feat/long-sessions"), "{ex}");
 
     // a third branch sees the same contest

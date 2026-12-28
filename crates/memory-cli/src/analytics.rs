@@ -477,6 +477,10 @@ pub fn cmd_rate(items: Vec<String>, verdict: Option<String>, note: String) {
 
 #[derive(Default)]
 struct Group {
+    /// Saves told of a near copy, and saves sent again to replace one.
+    alike: [usize; 2],
+    /// Refs that named several memories, by what was asked for (`shared_name`).
+    shared_names: BTreeMap<String, usize>,
     sessions: HashSet<String>,
     first: Option<String>,
     last: Option<String>,
@@ -689,6 +693,8 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
         }
         g.busy += usize::from(e["busy"] == true);
         g.again += usize::from(e["again"] == true);
+        g.alike[0] += usize::from(e["cmd"] == "remember" && e["alike"].as_array().is_some_and(|a| !a.is_empty()) && e["id"].is_string());
+        g.alike[1] += usize::from(e["again"] == true && e["supersedes"] == true);
         g.by_words += usize::from(e["cmd"] == "recall" && e["mode"] == "lexical" && e["via"] == "mcp");
         if let Some(why) = e["no_vector"].as_str() {
             *g.no_vector.entry(why.to_string()).or_default() += 1;
@@ -817,6 +823,7 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
             }
             "ask" => g.asks += 1,
             "forget" => g.forgets += 1,
+            "shared_name" => *g.shared_names.entry(e["on"].as_str().unwrap_or("?").to_string()).or_default() += 1,
             "resolve" if e["id"].is_string() && e["settled"] != true => {
                 *g.resolved.entry(e["outcome"].as_str().unwrap_or("?").to_string()).or_default() += 1;
             }
@@ -910,10 +917,12 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
             );
         }
         println!(
-            "  remember  {} · prejudge rejected {} · unavailable {}",
+            "  remember  {} · prejudge rejected {} · unavailable {} · told of a near copy {}, sent again to replace one {}",
             g.remembers,
             pct(g.rejected, g.remembers),
-            pct(g.unavailable, g.remembers)
+            pct(g.unavailable, g.remembers),
+            g.alike[0],
+            g.alike[1]
         );
         if g.starts + g.fired.len() > 0 {
             let fired: Vec<String> = g.fired.iter().map(|(k, n)| format!("{k} {n}")).collect();
@@ -973,6 +982,10 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
         }
         if g.claude_signins[0] > 0 {
             println!("  claude    signed in as the Fly machine at {} starts · {} failed", g.claude_signins[0] - g.claude_signins[1], g.claude_signins[1]);
+        }
+        if !g.shared_names.is_empty() {
+            let on: Vec<String> = g.shared_names.iter().map(|(k, n)| format!("{k} {n}")).collect();
+            println!("  names     {} ref(s) named several memories and were sent back for an id: {}", g.shared_names.values().sum::<usize>(), on.join(", "));
         }
         println!("  other     ask {} · forget {}\n", g.asks, g.forgets);
     }

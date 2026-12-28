@@ -490,7 +490,7 @@ fn open_leads(dir: &Path) -> Vec<(String, String, String)> {
         .current_content(&defeated)
         .into_iter()
         .filter(|b| matches!(b.aspects.kind.as_deref(), Some("lead" | "hypothesis")))
-        .map(|b| (b.txn_time.clone(), b.slug.clone(), b.aspects.kind.clone().unwrap_or_default(), b.claim.clone()))
+        .map(|b| (b.txn_time.clone(), sg.name(b).to_string(), b.aspects.kind.clone().unwrap_or_default(), b.claim.clone()))
         .collect();
     v.sort_by(|a, b| b.0.cmp(&a.0));
     v.into_iter().map(|(_, s, k, c)| (s, k, c)).collect()
@@ -535,6 +535,12 @@ pub fn cmd_resolve(reference: String, outcome: Outcome, body: String) {
     };
     let sg = crate::scoped_graph(&g, &crate::active_scopes());
     let Some(id) = sg.resolve_ref(reference.trim()) else {
+        if let Some(m) = crate::shared_name(&sg, reference.trim(), "resolve") {
+            eprintln!("{m}");
+            ev.set("found", false);
+            ev.finish();
+            std::process::exit(2);
+        }
         eprintln!("No lead '{}' here. Open leads: mem plan", reference.trim());
         ev.set("found", false);
         ev.finish();
