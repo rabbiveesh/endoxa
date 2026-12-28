@@ -65,3 +65,21 @@ a check that runs outside, because a server that is down can't say so.
 
 ## Rehearsal
 
+`scripts/load-hosted.py`, on 2026-12-28, with 1,900 made-up memories on file and stand-ins for Claude (2.5 s a call)
+and Cloudflare (0.33 s). "Here" is a container that holds each server, and Postgres, to the CPU of Fly's
+`shared-cpu-2x`. Dec 27 was about 0.4 saves a second.
+
+| | saves p50 / p95 / max | recalls p50 / p95 / max | |
+|---|---|---|---|
+| here, 1 server, 44 sessions, 1.4 saves/s, clean-up running | 2.8 / 3.9 / 4.0 s | 0.4 / 0.5 / 0.5 s | 589 saves, each stored once, none turned away |
+| here, 3 servers, 440 sessions, about ten times Dec 27, every trouble below | 2.8 / 4.0 / 4.1 s | 0.4 / 0.6 / 3.1 s | 1,777 saves, each stored once; 101 calls turned away and 20 cut off, all saves of which went through on retry |
+| Fly, 3 servers and Basic Postgres, 44 sessions, 1.3 saves/s | 3.1 / 4.1 / 4.2 s | 0.9 / 1.1 / 2.5 s | 589 saves, each stored once, none turned away |
+
+The troubles: a clean-up beside the traffic, every server killed in turn, then 40 s each without Claude, without
+embeddings and without the database, and 3% of embedding calls hanging throughout.
+
+What limits it is the database's CPU: Fly's Basic plan has an eighth of a core for good, and more only in bursts. At
+about thirty times Dec 27 that ran out, and calls were turned away for as long as it lasted.
+
+**Not covered:** how good recalls are with Qwen3, Cloudflare's real speed and limits from Fly, Claude's rate limits,
+and MCP tasks with a real client.
