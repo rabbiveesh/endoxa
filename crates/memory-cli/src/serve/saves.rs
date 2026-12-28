@@ -4,7 +4,7 @@
 //! The caller usually still hears the verdict, because the check takes a couple of seconds and the
 //! call waits that long. When the judge is slower it hears that the save is stored and being checked.
 //! A save that packs several claims is sent back with the split. An agent that never returns to it
-//! loses nothing: after an hour the split is filed as it stands (`split`).
+//! loses nothing: after ten minutes the split is filed as it stands (`split`).
 
 use super::{aspects_json, busy, ctx_from, Resp};
 use crate::{analytics, backlog, Aspects, Author, EdgeKind, RememberErr, RememberReq};
@@ -20,9 +20,10 @@ fn patience(agent: bool) -> Duration {
     Duration::from_secs_f64(set.unwrap_or(if agent { 4.0 } else { 25.0 }))
 }
 
-/// How long the author has to send the parts of a split itself.
+/// How long the author has to send the parts of a split itself. Whoever is told does it within a minute or
+/// two, and with a late verdict most are never told, so the memory shouldn't wait long.
 fn split_after() -> f64 {
-    std::env::var("MEM_SPLIT_AFTER_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3600.0)
+    std::env::var("MEM_SPLIT_AFTER_SECS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(600.0)
 }
 
 /// How long a save waits for a judge that doesn't answer before it is filed unchecked.

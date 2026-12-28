@@ -18,7 +18,7 @@ sessions ── /mcp ──> mem serve (0–3, no disk) ──> Postgres <──
 2. **The verdict, if it is quick.** The call waits 4 s for the check. In time, the answer is the usual one. Late,
    the caller hears that it is stored and still being checked, and can stop thinking about it.
 3. **Late rejections.** A client that speaks MCP tasks (`io.modelcontextprotocol/tasks`) gets a task and polls it. For
-   others, a save that packs several claims is split by the server after an hour, in the judge's words.
+   others, a save that packs several claims is split by the server after ten minutes, in the judge's words.
 4. **Filed.** The belief and its next jobs are one transaction again: `embed`, then `link` (edges to its neighbours).
 
 A job is a row taken with `FOR UPDATE SKIP LOCKED` and a 20 s lease that its server keeps renewing. When the server

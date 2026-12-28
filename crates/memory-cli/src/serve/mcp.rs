@@ -380,7 +380,7 @@ fn saved(resp: Resp, supersedes: Option<&str>) -> Result<String, String> {
         202 => return Ok("Stored safely, and still being checked because the checker is slow right now. You don't have to do anything: it will be filed, and split up first if it packs several claims. Until then recall won't find it.".into()),
         422 if v["state"] == "split" => {
             let id = s(&v, "save");
-            return Err(format!("Stored, but not filed yet: this packs several claims. {}\nSave each on its own, with detail in `evidence` and `split_of`: \"{id}\". If you don't, they will be filed in about an hour as worded here:\n{}", s(&v, "reason"), claims()));
+            return Err(format!("Stored, but not filed yet: this packs several claims. {}\nSave each on its own, with detail in `evidence` and `split_of`: \"{id}\". If you don't, they will be filed in about ten minutes as worded here:\n{}", s(&v, "reason"), claims()));
         }
         422 => return Err(format!("Not saved: this packs several claims. {}\nSave each on its own, with detail in `evidence`:\n{}", s(&v, "reason"), claims())),
         _ => {}

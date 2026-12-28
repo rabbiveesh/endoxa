@@ -254,7 +254,7 @@ fn a_save_is_filed_embedded_and_linked() {
     assert_eq!(w.sql("SELECT count(*) FROM embeddings"), 2);
     assert_eq!(w.sql("SELECT count(*) FROM edges WHERE kind = 'supports'"), 1);
     let (out, _) = tool(srv.1, "recall", json!({ "query": "widget cache", "repo": "dana/widgets" }));
-    assert!(out.contains("Redis") && out.contains("an hour"), "{out}");
+    assert!(out.contains("Redis") && out.contains("ten minutes"), "{out}");
     // A place it can't have is refused before anything is stored.
     let (out, err) = tool(srv.1, "remember", json!({ "claim": "", "repo": "dana/widgets" }));
     assert!(err, "{out}");
