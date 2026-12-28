@@ -9,7 +9,8 @@
 //!   - makes the same save twice at once wait for the first ([`alone`]).
 
 use crate::analytics;
-use std::collections::HashSet;
+use memory_store::{Job, Queue, Save};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex};
@@ -40,10 +41,15 @@ impl Gate {
 
     /// A place, or None when none came free in `patience`. Never enter a gate while holding a place in it.
     pub fn enter(&'static self, patience: Duration) -> Option<Pass> {
+        self.enter_if(self.max, patience)
+    }
+
+    /// The same while fewer than `most` are inside.
+    fn enter_if(&'static self, most: usize, patience: Duration) -> Option<Pass> {
         let t = Instant::now();
         let held = self.inside.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut n, r) = self.left.wait_timeout_while(held, patience, |n| *n >= self.max).unwrap_or_else(|e| e.into_inner());
-        if r.timed_out() && *n >= self.max {
+        let (mut n, r) = self.left.wait_timeout_while(held, patience, |n| *n >= most).unwrap_or_else(|e| e.into_inner());
+        if r.timed_out() && *n >= most {
             return None;
         }
         *n += 1;
@@ -60,7 +66,23 @@ impl Drop for Pass {
 
 /// Calls that hold the store in memory: each works on its own copy of what it reads, and a hosted
 /// machine has 1 GB.
-pub static STORE: Gate = Gate::new(2);
+static STORE: Gate = Gate::new(2);
+/// A database hands each call only what is near its question, so there it is the connections that count:
+/// a place for each a caller may have, and a line of their own for jobs, which nobody waits for.
+static ASKED: Gate = Gate::new(6);
+/// While the database is overloaded fewer go in, because those that do then get their answer in time. With six,
+/// most ran out of time half way, and what the database had done for them was lost.
+const ASKED_STRAINED: usize = 2;
+static JOBS: Gate = Gate::new(4);
+
+/// A turn at reading the store, or None when there are too many callers already.
+pub fn turn() -> Option<Pass> {
+    match (memory_store::url().is_some(), memory_store::waited_for()) {
+        (false, _) => STORE.enter(PATIENCE),
+        (true, true) => ASKED.enter_if(if SLOW.load(SeqCst) { ASKED_STRAINED } else { ASKED.max }, PATIENCE),
+        (true, false) => JOBS.enter(Duration::from_secs(60)),
+    }
+}
 /// Recalls waiting for the embedding model. It does one text at a time, so more would only be work for
 /// callers who have stopped waiting for it.
 pub static MODEL: Gate = Gate::new(2);
@@ -102,6 +124,10 @@ pub fn on() -> bool {
 
 /// Memories are being embedded right now (not when the model doesn't answer).
 pub fn busy() -> bool {
+    if let Some(q) = memory_store::queue().filter(|_| on()) {
+        // A database that doesn't answer has no work for us either, and the next start asks again.
+        return RUNNING.load(SeqCst) > 0 || q.backlog().is_ok_and(|b| b.open > 0);
+    }
     BUSY.load(SeqCst) || (on() && *WAKE.0.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -130,6 +156,10 @@ impl Drop for Asking {
 /// Start the background thread, first on whatever an earlier run left without a vector.
 pub fn start(dir: PathBuf) {
     if ON.swap(true, SeqCst) {
+        return;
+    }
+    if memory_store::queue().is_some() {
+        std::thread::spawn(move || work(&dir));
         return;
     }
     wake();
@@ -161,11 +191,186 @@ pub fn start(dir: PathBuf) {
     });
 }
 
+// --- jobs (a store in Postgres) -------------------------------------------------------------
+//
+// Work is rows in the database, so it survives this process, and any number of servers share it.
+// One thread hands jobs out; each runs in a thread of its own, so a slow judge holds up nothing else.
+
+/// The database was overloaded when last asked, at most two seconds ago.
+static SLOW: AtomicBool = AtomicBool::new(false);
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// What there is to do, how much of it at once, and how much while the database is overloaded: then a job that
+/// gets its turn finishes, where many together would all run out of time and start over. Links can come an
+/// hour late, so they give way first.
+const LANES: [(&str, usize, usize); 5] = [("check", 16, 3), ("embed", 4, 1), ("link", 8, 0), ("split", 1, 0), ("embed_all", 1, 0)];
+/// Asking what is due takes a millisecond or two. A database that takes this long over it is overloaded.
+const STRAINED: Duration = Duration::from_millis(100);
+/// A job stays ours while we say so this often; a server that dies leaves its jobs to others this
+/// long after.
+const LEASE_SECS: f64 = 20.0;
+static MINE: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+
+fn mine() -> std::sync::MutexGuard<'static, Vec<i64>> {
+    MINE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Keep the lease on a job taken outside the lanes, for as long as this process lives.
+pub fn keep(job: &Job) {
+    mine().push(job.id);
+}
+
+fn work(dir: &std::path::Path) {
+    let Some(q) = memory_store::queue() else { return };
+    static HELD: [AtomicUsize; LANES.len()] = [const { AtomicUsize::new(0) }; LANES.len()];
+    // Whatever was imported, or saved under another embedding model.
+    let _ = q.add(&[("embed_all", String::new(), 0.0)]);
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_secs_f64(LEASE_SECS / 4.0));
+        let ids = mine().clone();
+        if let Some(q) = memory_store::queue().filter(|_| !ids.is_empty()) {
+            let _ = q.hold(&ids, LEASE_SECS);
+        }
+    });
+    loop {
+        let mut took = 0;
+        let asked = Instant::now();
+        let due = q.due().unwrap_or_else(|e| {
+            eprintln!("(can't read the job queue: {e})");
+            Vec::new()
+        });
+        let strained = asked.elapsed() > STRAINED;
+        SLOW.store(strained, SeqCst);
+        for (i, (kind, most, strained_most)) in LANES.iter().enumerate() {
+            let most = if strained { strained_most } else { most };
+            let free = most.saturating_sub(HELD[i].load(SeqCst));
+            if free == 0 || !due.iter().any(|k| k == kind) {
+                continue;
+            }
+            let jobs = q.take(kind, free as i64, LEASE_SECS).unwrap_or_else(|e| {
+                eprintln!("(can't read the job queue: {e})");
+                Vec::new()
+            });
+            took += jobs.len();
+            for job in jobs {
+                HELD[i].fetch_add(1, SeqCst);
+                RUNNING.fetch_add(1, SeqCst);
+                mine().push(job.id);
+                let dir = dir.to_path_buf();
+                std::thread::spawn(move || {
+                    struct Done(usize, i64);
+                    impl Drop for Done {
+                        fn drop(&mut self) {
+                            mine().retain(|id| *id != self.1);
+                            HELD[self.0].fetch_sub(1, SeqCst);
+                            RUNNING.fetch_sub(1, SeqCst);
+                            wake();
+                        }
+                    }
+                    let _done = Done(i, job.id);
+                    let Some(q) = memory_store::queue() else { return };
+                    if let Err(e) = run(&*q, &job, &dir) {
+                        let _ = q.again(&job, crate::serve::saves::backoff(job.tries), &e);
+                        eprintln!("job {} {} failed, try {}: {e}", job.kind, job.target, job.tries);
+                        let mut ev = analytics::Event::start("job_failed");
+                        ev.set("kind", job.kind);
+                        ev.set("tries", job.tries);
+                    }
+                });
+            }
+        }
+        if took > 0 {
+            std::thread::sleep(Duration::from_millis(20)); // jobs come in bunches; ask once for a bunch
+        } else {
+            // Another server may have added work, so look again soon even if nobody here says so.
+            let w = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut w, _) = WAKE.1.wait_timeout_while(w, Duration::from_secs(2), |w| !*w).unwrap_or_else(|e| e.into_inner());
+            *w = false;
+        }
+    }
+}
+
+fn run(q: &dyn Queue, job: &Job, dir: &std::path::Path) -> Result<(), String> {
+    match job.kind.as_str() {
+        "check" => crate::serve::saves::check(q, job),
+        "split" => crate::serve::saves::split(q, job),
+        "embed" => {
+            let store = memory_store::open(dir);
+            let emb = memory_embed::Embedder::from_env();
+            let Some(claim) = store.claim(&job.target)? else { return q.done(job, None, &[]) };
+            let limit = if emb.remote() { DOCS_WAIT } else { memory_embed::PATIENT };
+            match emb.docs(&[&claim], limit).map_err(|e| e.to_string())?.into_iter().next().flatten() {
+                Some(v) => {
+                    store.save_vectors(emb.model(), &[(job.target.clone(), v)].into(), &[job.target.clone()])?;
+                    q.done(job, None, &[("link", job.target.clone(), 0.0)])
+                }
+                // The model won't take this text. The memory is found by its words.
+                None => q.done(job, None, &[]),
+            }
+        }
+        "link" => {
+            let mut ev = analytics::Event::start("link");
+            let drawn = crate::link_one(dir, &job.target);
+            ev.set("edges", drawn.as_ref().copied().unwrap_or(0));
+            ev.set("ok", drawn.is_ok());
+            drop(ev);
+            match drawn {
+                // Links are a help, not the memory: a judge that stays away doesn't hold them forever.
+                Err(e) if job.tries < 20 => Err(e),
+                _ => q.done(job, None, &[]),
+            }
+        }
+        _ => {
+            if let Some(why) = embed_missing(dir) {
+                return Err(format!("embedding stopped: {why}"));
+            }
+            q.done(job, None, &[])
+        }
+    }
+}
+
+/// Saves decided by this process, for the calls waiting to hear.
+static DECIDED: (Mutex<Option<HashMap<i64, Save>>>, Condvar) = (Mutex::new(None), Condvar::new());
+
+pub fn note_decided(s: Save) {
+    let mut d = DECIDED.0.lock().unwrap_or_else(|e| e.into_inner());
+    let m = d.get_or_insert_with(HashMap::new);
+    if m.len() > 500 {
+        m.clear(); // a waiter that misses it here reads the database within a second
+    }
+    m.insert(s.id, s);
+    DECIDED.1.notify_all();
+}
+
+/// The save once it is no longer being checked, or None when that takes longer than `patience`.
+pub fn decided(q: &dyn Queue, id: i64, patience: Duration) -> Option<Save> {
+    let end = Instant::now() + patience;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        let d = DECIDED.0.lock().unwrap_or_else(|e| e.into_inner());
+        let none = |d: &mut Option<HashMap<i64, Save>>| d.as_ref().is_none_or(|m| !m.contains_key(&id));
+        let (d, _) = DECIDED.1.wait_timeout_while(d, left.min(Duration::from_secs(1)), none).unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = d.as_ref().and_then(|m| m.get(&id)) {
+            return Some(s.clone());
+        }
+        drop(d);
+        // Another server may have checked it.
+        if let Ok(Some(s)) = q.save(id) {
+            if s.state != "checking" {
+                return Some(s);
+            }
+        }
+        if left.is_zero() {
+            return None;
+        }
+    }
+}
+
 /// How long a server gives one request for memories' vectors.
 const DOCS_WAIT: Duration = Duration::from_secs(20);
 
 /// Embed everything in the store without a vector, newest first. Says why it stopped short, if it did.
-fn embed_missing(dir: &std::path::Path) -> Option<&'static str> {
+pub fn embed_missing(dir: &std::path::Path) -> Option<&'static str> {
     /// What the model won't take, so that it isn't asked again until a restart.
     static REFUSED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
     let emb = memory_embed::Embedder::from_env();
@@ -183,7 +388,7 @@ fn embed_missing(dir: &std::path::Path) -> Option<&'static str> {
         if need.is_empty() {
             break;
         }
-        let mut new = std::collections::HashMap::new();
+        let mut new = HashMap::new();
         for some in need.chunks(each) {
             // Recalls first, but not forever: a memory without a vector is only found by its words.
             let t = Instant::now();

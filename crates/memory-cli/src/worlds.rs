@@ -53,19 +53,26 @@ impl WorldFile {
     }
 }
 
+pub const FILE: &str = "worlds.json";
+
 fn find_file(store: &Path) -> Option<PathBuf> {
-    let own = store.join("worlds.json");
+    let own = store.join(FILE);
     if own.is_file() {
         return Some(own);
     }
-    let beside = store.parent()?.join("worlds.json");
+    let beside = store.parent()?.join(FILE);
     beside.is_file().then_some(beside)
 }
 
 /// Load the store's worlds file, if any. `None` = no worlds authored (main-only reality).
 pub fn load(store: &Path) -> Option<WorldFile> {
-    let path = find_file(store)?;
-    let text = std::fs::read_to_string(&path).ok()?;
+    let (path, text) = if memory_store::url().is_some() {
+        (PathBuf::from(FILE), memory_store::side(store).read(FILE).ok()??)
+    } else {
+        let path = find_file(store)?;
+        let text = std::fs::read_to_string(&path).ok()?;
+        (path, text)
+    };
     let (worlds, fixtures) = parse(&text)?;
     Some(WorldFile { path, worlds, fixtures })
 }

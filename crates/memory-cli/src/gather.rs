@@ -74,7 +74,7 @@ impl<'a> Reader<'a> {
         self.vector = Some(self.embed_missing(false).and_then(|_| self.vector()));
         let mut k = K.max(limit * 4);
         loop {
-            let n = self.gather(false, k)?;
+            let n = self.gather(false, k, None)?;
             let ranks = Ranks { cosine: n.cosine, bm25: n.bm25, window: n.window };
             // Most candidates can be out of date on a much-revised topic: look further.
             let sg = crate::scoped_view_at(&n.graph, self.scopes, context::Reach::Soft, Some(self.clearance)).graph;
@@ -87,20 +87,20 @@ impl<'a> Reader<'a> {
     }
 
     /// The beliefs outside the scope that could answer it: from the whole store `g` when it is all
-    /// in memory, else gathered the same way.
-    pub fn outside(&mut self, g: &Graph, limit: usize) -> Result<(Graph, Option<Ranks>), String> {
+    /// in memory, else gathered the same way, unless none is nearer than `bar`.
+    pub fn outside(&mut self, g: &Graph, limit: usize, bar: f32) -> Result<(Graph, Option<Ranks>), String> {
         if !self.store.indexed() {
             return Ok((Graph::from_beliefs(g.iter().cloned().collect()), None));
         }
         self.embed_missing(true)?;
-        let n = self.gather(true, K.max(limit * 4))?;
+        let n = self.gather(true, K.max(limit * 4), Some(bar))?;
         Ok((n.graph, Some(Ranks { cosine: n.cosine, bm25: n.bm25, window: n.window })))
     }
 
-    fn gather(&self, outside: bool, k: usize) -> Result<memory_store::Neighborhood, String> {
+    fn gather(&self, outside: bool, k: usize, over: Option<f32>) -> Result<memory_store::Neighborhood, String> {
         let emb = Embedder::from_env();
         let vector = self.vector.as_ref().and_then(|v| v.as_ref().ok()).map(|v| (emb.model(), v.as_slice()));
-        self.store.gather(&Query { scope: &self.scope, outside, clearance: self.clearance, text: self.query, vector, k })
+        self.store.gather(&Query { scope: &self.scope, outside, clearance: self.clearance, text: self.query, vector, k, over })
     }
 
     /// Embed what this read covers and has no vector yet, as the in-memory ranking does.

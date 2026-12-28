@@ -150,6 +150,24 @@ fn fake() -> Fake {
 }
 
 #[test]
+fn a_store_being_moved_answers_recalls_and_takes_no_saves() {
+    let sb = Sandbox::new("mcp-paused");
+    let srv = start(&sb, free_port(), &[("MEM_SERVE_TOKEN", "sekrit")]);
+    let (p, t) = (srv.1, "sekrit");
+    let save = |claim: &str| tool(p, t, "remember", json!({ "claim": claim, "repo": "dana/widgets" }));
+    let (out, err) = save("The widget cache expires after an hour.");
+    assert!(!err, "{out}");
+    std::fs::write(sb.store().join(".paused"), "").unwrap();
+    let (out, err) = save("Widget labels are printed upside down.");
+    assert!(err && out.contains("NOT saved") && out.contains("5 minutes"), "{out}");
+    let (out, err) = tool(p, t, "recall", json!({ "query": "widget cache", "repo": "dana/widgets" }));
+    assert!(!err && out.contains("expires after an hour"), "{out}");
+    std::fs::remove_file(sb.store().join(".paused")).unwrap();
+    let (out, err) = save("Widget labels are printed upside down.");
+    assert!(!err, "{out}");
+}
+
+#[test]
 fn a_cloud_session_saves_and_recalls() {
     let sb = Sandbox::new("mcp");
     let srv = start(&sb, free_port(), &[("MEM_SERVE_TOKEN", "sekrit")]);
@@ -162,7 +180,7 @@ fn a_cloud_session_saves_and_recalls() {
     let note = http(p, "POST", "/mcp", &[("Authorization", "Bearer sekrit")], r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
     assert_eq!((note.status, note.text.as_str()), (202, ""));
     let names: Vec<String> = rpc(p, t, "tools/list", json!({})).json["result"]["tools"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap().to_string()).collect();
-    assert_eq!(names, ["recall", "expand", "ask", "remember", "rate"]);
+    assert_eq!(names, ["recall", "expand", "ask", "remember", "rate", "status"]);
 
     // It has to say where a memory holds, in a repo's name.
     let (out, err) = tool(p, t, "remember", json!({ "claim": "The widget cache expires after an hour." }));

@@ -164,6 +164,10 @@ fn remember(base: &str, claim: &str, supersedes: &Option<String>, global: bool, 
         }
     }
     let (status, v) = call(base, "POST", "remember", Some(&req));
+    if status == 202 {
+        println!("stored on the server, still being checked (the judge is slow). It will be filed on its own.");
+        return;
+    }
     if status == 422 {
         let claims: Vec<&str> = v["claims"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
         eprintln!("not stored: this packs {} separate claims. {}", claims.len().max(2), v["reason"].as_str().unwrap_or(""));

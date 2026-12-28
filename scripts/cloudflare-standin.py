@@ -17,7 +17,7 @@ What goes wrong can be set at the start or changed while it runs:
     curl -X POST localhost:9930/_set -d '{"slow": 0.1, "slow_secs": 30}'   # 1 call in 10 hangs
     curl localhost:9930/_stats
 """
-import argparse, collections, json, random, threading, time
+import argparse, collections, json, random, socket, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODEL = "@cf/qwen/qwen3-embedding-0.6b"
@@ -41,7 +41,7 @@ def vector(text):
     return [round(x / n, 6) for x in v]
 
 
-def serve(port, **knobs):
+def serve(port, host="127.0.0.1", **knobs):
     k = {name: knobs.get(name, default) for name, (default, _) in KNOBS.items()}
     lock, recent, stats = threading.Lock(), collections.deque(), collections.Counter()
     used = [0.0]
@@ -98,12 +98,14 @@ def serve(port, **knobs):
 
     class Listen(ThreadingHTTPServer):
         request_queue_size, daemon_threads = 512, True
-    Listen(("127.0.0.1", port), H).serve_forever()
+        address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    Listen((host, port), H).serve_forever()
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--port", type=int, default=9930)
+    p.add_argument("--host", default="127.0.0.1", help="where to listen; :: for other machines")
     for name, (default, what) in KNOBS.items(): p.add_argument("--" + name.replace("_", "-"), type=type(default), default=default, help=what)
     a = vars(p.parse_args())
     serve(a.pop("port"), **a)

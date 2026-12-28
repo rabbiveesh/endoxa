@@ -28,9 +28,9 @@ trigger refuses UPDATE, DELETE and TRUNCATE. `beliefs`, `edges` and `terms` are 
 the same transaction and can be rebuilt (`mem db reindex`; it also happens by itself when a build
 derives them differently, see `DERIVED` in `pg.rs`). `embeddings` is a cache keyed by model.
 
-Side files (scope map and aliases, `worlds.json`, the sweep and novelty ledgers, worker, hook and
-analytics state) stay in `MEMORY_DIR`, so a server still needs a small volume. Moving the durable
-ones into the database is the next step if we want a server without a disk.
+What used to lie beside the beliefs is in there too, through `memory_store::side()`: `notes` (sign-ins, scope map,
+worlds, sweep vetoes, recent recalls) and `lines` (the event log). So are `saves` and `jobs`, the queue of a hosted
+server ([hosted.md](hosted.md)). None of it is derived from `log`; the export writes it out again, except the sign-ins.
 
 ## Reading less than everything
 
@@ -50,20 +50,20 @@ itself, directly or around a loop: `defeated()` never settles there, and unrelat
 change its answer in memory.
 
 `expand`, `link`, `forget` and `remember` read the closure of the beliefs they name. Everything else
-(viewer lists, hook recall, consolidate, sweep, reduce, dream, promote, debt) still loads the whole
+(viewer lists, hook recall, reduce, promote, debt) still loads the whole
 graph. Those work, but they are what to convert next as a store grows.
 
 Differences from files that are visible, all in `recall`:
-- A keyword's rarity counts superseded beliefs too. With keywords off, the results are identical on
-  the corpora; with them on, near-ties can swap (`tests/postgres.rs` holds this to 98% shared hits).
+- A keyword's rarity counts superseded beliefs too. With keywords off, only ties can come out
+  differently; with them on, near-ties too (`tests/postgres.rs` holds this to 98% shared hits).
 - "N superseded dropped" counts among the candidates and what they link to, not the whole scope.
 
 ## Why these parts
 
 - **Our own BM25 postings, not an extension.** Fly's Managed Postgres offers `vector` and `pg_trgm` but no
   BM25 extension, and none of them would split `search_v2` and `searchV2` the way `keyword::tokens` does.
-- **Exact vector scan, no HNSW index yet.** It is a few ms per 5,000 vectors in scope, and exact. Past about
-  50,000 in one scope, add an HNSW index; pgvector 0.8+ scans iteratively, which filtered queries need.
+- **Exact vector scan, no HNSW index yet.** It is about 3 ms per 5,000 vectors in scope, kept in half
+  precision and in the row (7 and 15 ms per 2,500 without either). Past about 50,000 in one scope, add an HNSW index; pgvector 0.8+ scans iteratively, which filtered queries need.
 - **Recursive CTEs, not SQL/PGQ.** Property graph queries were pulled from Postgres 19 during beta.
   Our traversal is two joins per step anyway.
 - **DuckDB** 2.0 (October 2026) added a server mode, so it is a more serious runner-up than when we

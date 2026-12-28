@@ -13,7 +13,7 @@
 //! Set `MEM_PUBLIC_URL` and it is a hosted store: `/mcp` (`serve/mcp.rs`) takes Claude's cloud
 //! sessions, which sign in with Google (`serve/oauth.rs`). See docs/hosting.md.
 
-use crate::{analytics, context, AskMiss, Author, RecallMiss, RecallOut, RememberErr, RememberReq};
+use crate::{analytics, context, AskMiss, Author, RecallMiss, RecallOut, RememberErr};
 use memory_core::{Aspects, Belief, EdgeKind, Graph};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 mod mcp;
 mod oauth;
+pub(crate) mod saves;
 
 const RECENT_RECALLS: usize = 50;
 
@@ -118,7 +119,8 @@ pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<Stri
     ev.set("loopback", loopback);
     ev.set("ui", if server.ui_dir.is_some() { "dir" } else if endoxa_ui::built() { "embedded" } else { "missing" });
     ev.finish();
-    println!("mem viewer on {url}  (store: {}){}", crate::store_dir().display(), world.as_deref().map(|w| format!("  world: {w}")).unwrap_or_default());
+    let store = if memory_store::url().is_some() { "Postgres".to_string() } else { crate::store_dir().display().to_string() };
+    println!("mem viewer on {url}  (store: {store}){}", world.as_deref().map(|w| format!("  world: {w}")).unwrap_or_default());
     if server.ui_dir.is_none() && !endoxa_ui::built() {
         println!("note: this binary was built without the UI (no Node at build time). The API works;");
         println!("      for the pages, run `npm ci` in crates/endoxa-ui/ui and rebuild, or set MEM_UI_DIR=<built dist>.");
@@ -154,16 +156,35 @@ pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<Stri
         let s = Arc::clone(&server);
         std::thread::spawn(move || sleep_when_idle(&s, Duration::from_secs(secs)));
     }
+    analytics::write_behind();
+    memory_store::serving();
     crate::backlog::start(crate::store_dir());
     for stream in listener.incoming().flatten() {
         let s = Arc::clone(&server);
-        s.traffic.lock().unwrap().open += 1;
+        let open = {
+            let mut t = s.traffic.lock().unwrap();
+            t.open += 1;
+            t.open
+        };
+        if open > MOST_OPEN {
+            let _open = Open(&s);
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+            let _ = write_resp(stream, Resp::err(503, "too many calls at once; nothing was saved, try again in 30 seconds"));
+            continue;
+        }
         std::thread::spawn(move || {
             let _open = Open(&s);
+            memory_store::answering();
             let _ = handle(&s, stream);
         });
     }
 }
+
+/// Calls being answered at once, each in a thread of its own. Past this one is turned away at the door.
+const MOST_OPEN: usize = 500;
+
+/// A read that hasn't got what it needs from the database by now tells its caller so.
+const READ_WITHIN: Duration = Duration::from_secs(5);
 
 /// What the idle check looks at.
 struct Traffic {
@@ -223,6 +244,7 @@ fn sleep_when_idle(s: &Server, idle: Duration) {
         ev.set("served", served);
         ev.finish();
         println!("idle for {}s, stopping", idle.as_secs());
+        analytics::flush();
         std::process::exit(0);
     }
 }
@@ -487,14 +509,17 @@ fn clearance(r: &Req) -> Option<u8> {
 /// machine, toolchains, extra tags); products come from this store's scope map. Without the
 /// header (the browser, a local viewer), it is wherever `mem serve` runs.
 fn ctx_of(r: &Req) -> context::Context {
-    let Some(v) = r.headers.get("x-mem-context").and_then(|h| serde_json::from_str::<Value>(h).ok()) else {
-        return context::Context::detect();
-    };
+    r.headers.get("x-mem-context").and_then(|h| ctx_from(h)).unwrap_or_else(context::Context::detect)
+}
+
+/// The place an `X-Mem-Context` header names.
+fn ctx_from(header: &str) -> Option<context::Context> {
+    let v = serde_json::from_str::<Value>(header).ok()?;
     let st = |k: &str| v.get(k).and_then(Value::as_str).filter(|x| !x.is_empty()).map(String::from);
     let list = |k: &str| v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
     let repo = st("repo");
     let products = repo.as_deref().map(|rp| context::ScopeMap::load(&crate::store_dir()).products_of(rp)).unwrap_or_default();
-    context::Context { machine: st("machine"), toolchains: list("toolchains"), products, repo, branch: st("branch"), extra: list("extra") }
+    Some(context::Context { machine: st("machine"), toolchains: list("toolchains"), products, repo, branch: st("branch"), extra: list("extra") })
 }
 
 fn remote(r: &Req) -> bool {
@@ -549,7 +574,7 @@ struct Lens {
 
 fn lens(r: &Req) -> Result<Lens, Resp> {
     let dir = crate::store_dir();
-    let g = memory_store::load(&dir).map_err(|_| Resp::err(404, "no store yet"))?;
+    let g = memory_store::load(&dir).map_err(|_| no_store())?;
     let ctx = ctx_of(r);
     let world = world_of(r)?;
     let as_of = as_of(r);
@@ -769,7 +794,12 @@ fn api_beliefs(r: &Req) -> Resp {
     )
 }
 
-const NOT_READ: &str = "The memory server is busy and didn't look. This says nothing about what is on file. Try again in a minute.";
+const NOT_READ: &str = "The memory server is busy or its database is down, so it didn't look. This says nothing about what is on file. Try again in a minute.";
+
+/// The store couldn't be read: there is none yet, or its database isn't answering.
+fn no_store() -> Resp {
+    if memory_store::url().is_some() { busy(None, NOT_READ) } else { Resp::err(404, "no store yet") }
+}
 
 /// Too many calls at once: say so while the caller is still listening, and in the log.
 fn busy(ev: Option<&mut analytics::Event>, say: &str) -> Resp {
@@ -783,8 +813,15 @@ fn busy(ev: Option<&mut analytics::Event>, say: &str) -> Resp {
     r
 }
 
+/// `touch $MEMORY_DIR/.paused` stops saves and sign-ins while the store is moved (docs/hosting.md): a file,
+/// because the server must go on answering recalls, and a setting would need it restarted.
+fn paused() -> bool {
+    crate::store_dir().join(crate::worker::PAUSED).exists()
+}
+
 fn api_belief(r: &Req, reference: &str) -> Resp {
-    let Some(_turn) = crate::backlog::STORE.enter(crate::backlog::PATIENCE) else { return busy(None, NOT_READ) };
+    memory_store::within(READ_WITHIN);
+    let Some(_turn) = crate::backlog::turn() else { return busy(None, NOT_READ) };
     let l = match lens(r) {
         Ok(l) => l,
         Err(e) => return e,
@@ -892,6 +929,7 @@ fn past(k: &EdgeKind) -> String {
 }
 
 fn api_recall(r: &Req) -> Resp {
+    memory_store::within(READ_WITHIN);
     let q = r.query.get("q").map(|s| s.trim().to_string()).unwrap_or_default();
     if q.is_empty() {
         return Resp::err(400, "recall needs ?q=");
@@ -1074,7 +1112,7 @@ fn api_worlds(r: &Req) -> Resp {
     let Some(wf) = crate::worlds::load(&dir) else { return Resp::json(200, json!({ "worlds": [] })) };
     let g = match memory_store::load(&dir) {
         Ok(g) => g,
-        Err(_) => return Resp::err(404, "no store yet"),
+        Err(_) => return no_store(),
     };
     let ctx = ctx_of(r);
     let all = match r.query.get("reach").map(String::as_str) {
@@ -1116,37 +1154,48 @@ fn api_world_save(r: &Req) -> Resp {
         return Resp::err(400, "a world needs a name of letters, digits, - and _");
     }
     let dir = crate::store_dir();
-    let path = crate::worlds::load(&dir).map(|wf| wf.path).unwrap_or_else(|| dir.join("worlds.json"));
-    let mut file: Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
-    if !file.get("worlds").is_some_and(Value::is_object) {
-        file["worlds"] = json!({ "main": { "default": true, "assumption": "what the store believes" } });
-    }
-    let worlds = file["worlds"].as_object_mut().unwrap();
-    let created = !worlds.contains_key(name);
-    let w = worlds.entry(name.to_string()).or_insert_with(|| json!({ "assumption": "" }));
-    if let Some(a) = v.get("assumption").and_then(Value::as_str) {
-        w["assumption"] = json!(a.trim());
-    }
-    if created && w["assumption"].as_str().unwrap_or("").is_empty() {
-        return Resp::err(400, "a new world needs its assumption: what holds in it that doesn't in the store");
-    }
-    let mut suppress: Vec<String> = w.get("suppress").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
-    if let Some(list) = v.get("suppress").and_then(Value::as_array) {
-        suppress = list.iter().filter_map(Value::as_str).map(String::from).collect();
-    }
-    if let Some(a) = v.get("add").and_then(Value::as_str) {
-        if !suppress.iter().any(|x| x == a) {
-            suppress.push(a.to_string());
+    let path = crate::worlds::load(&dir).map(|wf| wf.path).unwrap_or_else(|| dir.join(crate::worlds::FILE));
+    // The file may sit beside the store rather than in it.
+    let side: Box<dyn memory_store::Side> = match path.parent() {
+        Some(p) if memory_store::url().is_none() => Box::new(memory_store::Beside(p.to_path_buf())),
+        _ => memory_store::side(&dir),
+    };
+    let (mut created, mut suppress, mut unexplained) = (false, Vec::new(), false);
+    let changed = side.change(crate::worlds::FILE, &mut |now| {
+        let mut file: Value = now.and_then(|t| serde_json::from_str(t).ok()).unwrap_or_else(|| json!({}));
+        if !file.get("worlds").is_some_and(Value::is_object) {
+            file["worlds"] = json!({ "main": { "default": true, "assumption": "what the store believes" } });
         }
-    }
-    if let Some(rm) = v.get("remove").and_then(Value::as_str) {
-        suppress.retain(|x| x != rm);
-    }
-    w["suppress"] = json!(suppress);
-    let tmp = path.with_extension("json.tmp");
-    let text = serde_json::to_string_pretty(&file).unwrap_or_default();
-    if std::fs::write(&tmp, text + "\n").and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+        let worlds = file["worlds"].as_object_mut().unwrap();
+        created = !worlds.contains_key(name);
+        let w = worlds.entry(name.to_string()).or_insert_with(|| json!({ "assumption": "" }));
+        if let Some(a) = v.get("assumption").and_then(Value::as_str) {
+            w["assumption"] = json!(a.trim());
+        }
+        unexplained = created && w["assumption"].as_str().unwrap_or("").is_empty();
+        if unexplained {
+            return None;
+        }
+        suppress = w.get("suppress").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
+        if let Some(list) = v.get("suppress").and_then(Value::as_array) {
+            suppress = list.iter().filter_map(Value::as_str).map(String::from).collect();
+        }
+        if let Some(a) = v.get("add").and_then(Value::as_str) {
+            if !suppress.iter().any(|x| x == a) {
+                suppress.push(a.to_string());
+            }
+        }
+        if let Some(rm) = v.get("remove").and_then(Value::as_str) {
+            suppress.retain(|x| x != rm);
+        }
+        w["suppress"] = json!(suppress);
+        Some(serde_json::to_string_pretty(&file).unwrap_or_default() + "\n")
+    });
+    if changed.is_err() {
         return Resp::err(500, "couldn't write worlds.json");
+    }
+    if unexplained {
+        return Resp::err(400, "a new world needs its assumption: what holds in it that doesn't in the store");
     }
     let mut ev = analytics::Event::start("world");
     caller(&mut ev, r);
@@ -1157,8 +1206,26 @@ fn api_world_save(r: &Req) -> Resp {
 
 // --- recent recalls (a bounded sidecar the viewer lists; derived, disposable) ----------------
 
-fn recent_path(dir: &Path) -> PathBuf {
-    dir.join(".recent-recalls.json")
+const RECENT: &str = ".recent-recalls.json";
+
+/// The last few recalls, newest first.
+fn recent(dir: &Path) -> Vec<Value> {
+    let side = memory_store::side(dir);
+    if side.many() {
+        return side.newest("recall/", RECENT_RECALLS as i64).unwrap_or_default().iter().filter_map(|(_, t)| serde_json::from_str(t).ok()).collect();
+    }
+    let mut list: Vec<Value> = side.read(RECENT).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    list.reverse();
+    list
+}
+
+/// What a recall showed, while it can still be rated.
+fn recalled(dir: &Path, id: &str) -> Option<Value> {
+    let side = memory_store::side(dir);
+    if side.many() {
+        return serde_json::from_str(&side.read(&format!("recall/{id}")).ok()??).ok();
+    }
+    recent(dir).into_iter().find(|x| x["id"] == id)
 }
 
 /// Keep the last few recalls (from the CLI, hooks and the viewer) for the viewer's list. It lives
@@ -1167,57 +1234,38 @@ pub fn remember_recent(dir: &Path, id: &str, query: &str, hits: &[String], via: 
     if id.is_empty() {
         return;
     }
-    let mut list: Vec<Value> = std::fs::read_to_string(recent_path(dir)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    list.push(json!({ "id": id, "at": crate::iso_now(), "query": query, "hits": hits, "via": via, "session": analytics::session() }));
-    if list.len() > RECENT_RECALLS {
-        let extra = list.len() - RECENT_RECALLS;
-        list.drain(..extra);
-    }
-    let tmp = recent_path(dir).with_extension("json.tmp");
-    if std::fs::write(&tmp, Value::Array(list).to_string()).is_ok() {
-        let _ = std::fs::rename(tmp, recent_path(dir));
-    }
+    let one = json!({ "id": id, "at": crate::iso_now(), "query": query, "hits": hits, "via": via, "session": analytics::session() });
+    let side = memory_store::side(dir);
+    // A list of the last few is enough for one person; dozens of sessions would push each other's
+    // recalls off it before they were rated.
+    let _ = if side.many() {
+        side.write(&format!("recall/{id}"), &one.to_string())
+    } else {
+        side.change(RECENT, &mut |now| {
+            let mut list: Vec<Value> = now.and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+            list.push(one.clone());
+            list.drain(..list.len().saturating_sub(RECENT_RECALLS));
+            Some(Value::Array(list).to_string())
+        })
+    };
 }
 
 fn api_recalls() -> Resp {
-    let dir = crate::store_dir();
-    let mut list: Vec<Value> = std::fs::read_to_string(recent_path(&dir)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    list.reverse();
-    Resp::json(200, json!({ "recalls": list }))
+    Resp::json(200, json!({ "recalls": recent(&crate::store_dir()) }))
 }
 
 // --- writes -------------------------------------------------------------------------------
 
 fn api_remember(s: &Server, r: &Req) -> Resp {
     let Ok(v) = serde_json::from_slice::<Value>(&r.body) else { return Resp::err(400, "send a JSON body") };
+    if paused() {
+        return busy(None, "This memory was NOT saved: the store is being moved. Send it again in 5 minutes. Recalls work meanwhile.");
+    }
     let str_of = |k: &str| v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
-    let Some(claim) = str_of("claim") else { return Resp::err(400, "a memory needs a claim") };
-    let mut aspects = Aspects::default();
-    for key in ["kind", "grounding", "force", "temporality", "generality", "audience", "context", "until", "as_of"] {
-        if let Some(val) = str_of(key) {
-            if let Err(e) = aspects.set(key, &val) {
-                return Resp::err(400, &e);
-            }
-        }
-    }
-    if v.get("negative").and_then(Value::as_bool).unwrap_or(false) {
-        aspects.negative = true;
-    }
-    let link = match (str_of("rel"), str_of("about")) {
-        (Some(rel), Some(about)) if rel != "none" => Some((EdgeKind::parse(&rel), about)),
-        _ => None,
-    };
     let view = str_of("view").unwrap_or_else(|| "library".into());
     let session = match str_of("about") {
         Some(a) => format!("{view} of {a}"),
         None => view.clone(),
-    };
-    let strs = |k: &str| -> Vec<String> {
-        match v.get(k) {
-            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(String::from).collect(),
-            Some(Value::String(x)) if !x.trim().is_empty() => vec![x.trim().to_string()],
-            _ => vec![],
-        }
     };
     // The viewer writes as the human at the keyboard; a thin client says who it writes as
     // (default: the agent CLI, like a local `mem remember`).
@@ -1229,21 +1277,19 @@ fn api_remember(s: &Server, r: &Req) -> Resp {
     } else {
         Author { kind: "human".into(), id: s.author.clone(), source: "viewer".into(), session: session.replace(['\n', ':'], " ") }
     };
-    let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
-    let req = RememberReq {
-        claim,
-        supersedes: str_of("supersedes"),
-        global: flag("global"),
-        scope_flags: strs("scope"),
-        refs: strs("refs"),
-        body: str_of("body").unwrap_or_default(),
-        aspects,
-        no_prejudge: flag("no_prejudge"),
-        keep_bundle: flag("keep_bundle"),
-        author,
-        link,
-        ctx: remote(r).then(|| ctx_of(r)),
+    let req = match saves::request(&v, author.clone(), remote(r).then(|| ctx_of(r))) {
+        Ok(req) => req,
+        Err(e) => return Resp::err(400, &e),
     };
+    if let Some(q) = memory_store::queue() {
+        // What can be told wrong now is told now, not after it is stored.
+        if let Err(RememberErr::Usage(e)) = crate::check_place(&req) {
+            return Resp::err(400, &e);
+        }
+        let via = if remote(r) { r.headers.get("x-mem-via").map_or("client", String::as_str) } else { "viewer" };
+        let sent = saves::Sent { body: &v, author: &author, context: r.headers.get("x-mem-context").map(String::as_str), session: r.headers.get("x-mem-session").map(String::as_str), via };
+        return saves::accept(&*q, &sent);
+    }
     let mut ev = analytics::Event::start("remember");
     caller(&mut ev, r);
     if !remote(r) {
@@ -1259,15 +1305,14 @@ fn api_remember(s: &Server, r: &Req) -> Resp {
         }
         Err(RememberErr::Busy) => busy(Some(&mut ev), "This memory was NOT saved: the memory server is busy. Send it again in a minute."),
         Err(RememberErr::Underway) => busy(Some(&mut ev), "An earlier call is still saving this very memory. Send it again in a minute to hear how that went; it won't be stored twice."),
-        Err(RememberErr::Io(e)) => Resp::err(500, &e),
+        Err(RememberErr::Io(e) | RememberErr::Unjudged(e)) => Resp::err(500, &e),
     }
 }
 
 fn api_rate(r: &Req) -> Resp {
     let Ok(v) = serde_json::from_slice::<Value>(&r.body) else { return Resp::err(400, "send a JSON body") };
     let Some(recall) = v.get("recall").and_then(Value::as_str) else { return Resp::err(400, "rate needs a recall id") };
-    let list: Vec<Value> = std::fs::read_to_string(recent_path(&crate::store_dir())).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    let Some(hits) = list.iter().find(|x| x["id"] == recall).and_then(|x| x["hits"].as_array().cloned()) else {
+    let Some(hits) = recalled(&crate::store_dir(), recall).and_then(|x| x["hits"].as_array().cloned()) else {
         return Resp::err(404, "only recent recalls can be rated");
     };
     let verdict = v.get("verdict").and_then(Value::as_str).filter(|x| analytics::VERDICTS.contains(x));

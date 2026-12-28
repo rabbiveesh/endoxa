@@ -13,8 +13,9 @@
 //! rotating refresh token. A cookie ties the consent page to the callback, so nobody can finish a
 //! sign-in someone else started.
 //!
-//! Grants live in `$MEMORY_DIR/.oauth.json` (mode 0600), holding only SHA-256 hashes of tokens and
-//! of the account's address. Deleting it signs everyone out. Sign-ins in progress are in memory.
+//! Grants and sign-ins in progress live in the store's side note `.oauth.json` (a file of mode 0600, or
+//! a row in Postgres, where any server can finish what another started). It holds only SHA-256 hashes
+//! of tokens, cookies and the account's address. Deleting it signs everyone out.
 
 use super::{Req, Resp};
 use crate::{analytics, client::enc};
@@ -22,8 +23,8 @@ use memory_core::hash::{sha256, sha256_hex};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const PENDING_SECS: u64 = 600;
 const CODE_SECS: u64 = 60;
@@ -50,17 +51,40 @@ pub struct OAuth {
 
 #[derive(Default)]
 struct State {
-    pending: Vec<Pending>,
-    codes: Vec<Code>,
     /// client_id → (redirect URIs, fetched at)
     docs: HashMap<String, (Vec<String>, u64)>,
+    /// What the note held when last read, and when that was.
+    seen: Kept,
+    at: Option<Instant>,
+}
+
+const NOTE: &str = ".oauth.json";
+/// A token already seen is good this long without asking the store, so a grant ended through another
+/// server lives on here for no longer than this.
+const SEEN_FOR: Duration = Duration::from_secs(10);
+
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Kept {
+    pending: Vec<Pending>,
+    codes: Vec<Code>,
     grants: Vec<Grant>,
 }
 
+impl Kept {
+    fn parse(text: Option<&str>) -> Result<Kept, String> {
+        let Some(t) = text else { return Ok(Kept::default()) };
+        // Once it was only the list of grants.
+        let old = serde_json::from_str(t).map(|grants| Kept { grants, ..Kept::default() });
+        old.or_else(|_| serde_json::from_str(t)).map_err(|e| format!("{NOTE} is damaged ({e}); delete it to sign everyone out and start over"))
+    }
+}
+
 /// A sign-in between `/authorize` and Google's answer.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Pending {
     id: String,
+    /// SHA-256 of the cookie the browser holds.
     cookie: String,
     nonce: String,
     client: String,
@@ -70,6 +94,7 @@ struct Pending {
     at: u64,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Code {
     hash: String,
     p: Pending,
@@ -233,15 +258,47 @@ impl OAuth {
             clients: list(var("MEM_OAUTH_CLIENTS").unwrap_or_else(|| "https://claude.ai,https://claude.com".into())),
             state: Mutex::default(),
         };
-        if let Ok(text) = std::fs::read_to_string(store()) {
-            // An unreadable file must not be overwritten by the next sign-in without anyone noticing.
-            o.lock().grants = serde_json::from_str(&text).map_err(|e| format!("{} is damaged ({e}); delete it to sign everyone out and start over", store().display()))?;
-        }
+        // Unreadable sign-ins must not be overwritten by the next one without anyone noticing.
+        o.read()?;
         Ok(Some(o))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What is kept, read afresh.
+    fn read(&self) -> Result<Kept, String> {
+        let k = Kept::parse(memory_store::side(&crate::store_dir()).read(NOTE)?.as_deref())?;
+        self.saw(&k);
+        Ok(k)
+    }
+
+    fn saw(&self, k: &Kept) {
+        let mut st = self.lock();
+        st.seen = k.clone();
+        st.at = Some(Instant::now());
+    }
+
+    /// Change what is kept, with no other server changing it meanwhile. `f` may run twice; only the
+    /// last run's answer counts, and only once it is stored.
+    fn edit<T>(&self, mut f: impl FnMut(&mut Kept) -> T) -> Result<T, String> {
+        let mut out = Err("nothing was read".to_string());
+        let r = memory_store::side(&crate::store_dir()).change(NOTE, &mut |now| match Kept::parse(now) {
+            Ok(mut k) => {
+                let t = f(&mut k);
+                let text = serde_json::to_string(&k).ok();
+                out = Ok((t, k));
+                text
+            }
+            Err(e) => {
+                out = Err(e);
+                None
+            }
+        });
+        let (t, k) = r.and(out).inspect_err(|e| eprintln!("sign-in: can't save: {e}"))?;
+        self.saw(&k);
+        Ok(t)
     }
 
     pub fn resource(&self) -> String {
@@ -259,8 +316,19 @@ impl OAuth {
     /// The grant an access token belongs to, if it is live and its account still allowed.
     pub fn grant_of(&self, token: &str) -> Option<String> {
         let (h, t) = (hash(token), now());
-        let st = self.lock();
-        st.grants.iter().find(|g| g.access.iter().any(|(a, until)| *a == h && *until > t) && self.allowed.contains(&g.who)).map(|g| g.id.clone())
+        let find = |k: &Kept| k.grants.iter().find(|g| g.access.iter().any(|(a, until)| *a == h && *until > t) && self.allowed.contains(&g.who)).map(|g| g.id.clone());
+        let (known, fresh) = {
+            let st = self.lock();
+            (find(&st.seen), st.at.is_some_and(|a| a.elapsed() < SEEN_FOR))
+        };
+        if known.is_some() && fresh {
+            return known;
+        }
+        match self.read() {
+            Ok(k) => find(&k),
+            // The call is about to find the database away and say so; that is a better answer than "sign in".
+            Err(_) => known,
+        }
     }
 
     /// The OAuth endpoints; None when the path isn't one.
@@ -343,7 +411,8 @@ impl OAuth {
         if !resource.is_empty() && resource.trim_end_matches('/') != self.resource() && resource.trim_end_matches('/') != self.base {
             return back("invalid_target");
         }
-        let p = Pending { id: random(), cookie: random(), nonce: random(), client, redirect, state: q("state"), challenge: q("code_challenge"), at: now() };
+        let cookie = random();
+        let p = Pending { id: random(), cookie: hash(&cookie), nonce: random(), client, redirect, state: q("state"), challenge: q("code_challenge"), at: now() };
         let host = |u: &str| origin(u).map(|o| html(o.split_once("://").map(|x| x.1).unwrap_or(&o))).unwrap_or_default();
         let mut resp = page(
             200,
@@ -356,15 +425,16 @@ impl OAuth {
                 p.id
             ),
         );
-        resp.extra.push(("Set-Cookie".into(), format!("{}={}; {}HttpOnly; SameSite=Lax; Path=/; Max-Age={PENDING_SECS}", self.cookie_name(), p.cookie, if self.secure() { "Secure; " } else { "" })));
-        let mut st = self.lock();
+        resp.extra.push(("Set-Cookie".into(), format!("{}={}; {}HttpOnly; SameSite=Lax; Path=/; Max-Age={PENDING_SECS}", self.cookie_name(), cookie, if self.secure() { "Secure; " } else { "" })));
         let t = now();
-        st.pending.retain(|x| t - x.at < PENDING_SECS);
-        if st.pending.len() >= MAX_PENDING {
-            st.pending.remove(0);
-        }
-        st.pending.push(p);
-        resp
+        let kept = self.edit(|k| {
+            k.pending.retain(|x| t.saturating_sub(x.at) < PENDING_SECS);
+            if k.pending.len() >= MAX_PENDING {
+                k.pending.remove(0);
+            }
+            k.pending.push(p.clone());
+        });
+        if kept.is_err() { problem(AWAY) } else { resp }
     }
 
     fn secure(&self) -> bool {
@@ -380,7 +450,8 @@ impl OAuth {
         let cookies = r.headers.get("cookie").map(String::as_str).unwrap_or("");
         let given = cookies.split(';').filter_map(|kv| kv.trim().split_once('=')).find(|(k, _)| *k == self.cookie_name())?.1;
         let t = now();
-        self.lock().pending.iter().find(|p| p.id == id && hash(&p.cookie) == hash(given) && t - p.at < PENDING_SECS).cloned()
+        let given = hash(given);
+        self.read().ok()?.pending.into_iter().find(|p| p.id == id && p.cookie == given && t.saturating_sub(p.at) < PENDING_SECS)
     }
 
     fn to_google(&self, r: &Req) -> Resp {
@@ -405,7 +476,16 @@ impl OAuth {
             ev.set("why", "expired");
             return problem("this sign-in has expired; start again from the app");
         };
-        self.lock().pending.retain(|x| x.id != p.id); // one try each
+        // One try each, whichever server it lands on.
+        let first = self.edit(|k| {
+            let n = k.pending.len();
+            k.pending.retain(|x| x.id != p.id);
+            k.pending.len() < n
+        });
+        if !first.unwrap_or(false) {
+            ev.set("why", "expired");
+            return problem("this sign-in has expired; start again from the app");
+        }
         if q("code").is_empty() {
             ev.set("why", "declined");
             return self.back(&p.redirect, &p.state, &[("error", "access_denied")]);
@@ -423,13 +503,18 @@ impl OAuth {
             ev.set("why", "not_allowed");
             return page(403, "Not your memory", &format!("<p>{} isn't allowed on this server. Its owner can add it to <code>MEM_ALLOWED_EMAILS</code>.</p>", html(&email)));
         }
-        ev.set("ok", true);
         let code = random();
         let t = now();
-        let mut st = self.lock();
-        st.codes.retain(|c| t - c.at < CODE_SECS);
         let to = self.back(&p.redirect, &p.state, &[("code", &code)]);
-        st.codes.push(Code { hash: hash(&code), p, who, at: t });
+        let kept = self.edit(|k| {
+            k.codes.retain(|c| t.saturating_sub(c.at) < CODE_SECS);
+            k.codes.push(Code { hash: hash(&code), p: p.clone(), who: who.clone(), at: t });
+        });
+        if kept.is_err() {
+            ev.set("why", "store");
+            return problem(AWAY);
+        }
+        ev.set("ok", true);
         to
     }
 
@@ -480,14 +565,21 @@ impl OAuth {
 
     fn token(&self, r: &Req) -> Resp {
         let f = form(r);
+        if super::paused() {
+            return Resp::err(503, "the store is being moved, try again in 5 minutes"); // a token rotated now would be lost
+        }
+        // Tokens that couldn't be saved are not handed out.
+        self.edit(|k| self.swap(k, &f)).unwrap_or_else(|_| Resp::err(503, "couldn't save the sign-in"))
+    }
+
+    fn swap(&self, k: &mut Kept, f: &HashMap<String, String>) -> Resp {
         let q = |k: &str| f.get(k).map(String::as_str).unwrap_or("");
         match q("grant_type") {
             "authorization_code" => {
                 let (h, t) = (hash(q("code")), now());
-                let mut st = self.lock();
-                let Some(i) = st.codes.iter().position(|c| c.hash == h) else { return oauth_err("invalid_grant", "unknown or used code") };
-                let c = st.codes.remove(i); // one use, right or wrong
-                let good = t - c.at < CODE_SECS
+                let Some(i) = k.codes.iter().position(|c| c.hash == h) else { return oauth_err("invalid_grant", "unknown or used code") };
+                let c = k.codes.remove(i); // one use, right or wrong
+                let good = t.saturating_sub(c.at) < CODE_SECS
                     && c.p.client == q("client_id")
                     && c.p.redirect == q("redirect_uri")
                     && b64url(&sha256(q("code_verifier").as_bytes())) == c.p.challenge;
@@ -496,32 +588,32 @@ impl OAuth {
                 }
                 let mut g = Grant { id: random()[..8].to_string(), client: c.p.client, who: c.who, access: vec![], refresh: String::new(), spent: vec![], used: t };
                 let resp = issue(&mut g, t);
-                st.grants.retain(|g| t.saturating_sub(g.used) < IDLE_SECS && self.allowed.contains(&g.who));
-                st.grants.push(g);
-                saved(&st, resp)
+                k.grants.retain(|g| t.saturating_sub(g.used) < IDLE_SECS && self.allowed.contains(&g.who));
+                k.grants.push(g);
+                resp
             }
             "refresh_token" => {
                 let (h, t) = (hash(q("refresh_token")), now());
-                let mut st = self.lock();
-                let Some(i) = st.grants.iter().position(|g| g.refresh == h || g.spent.iter().any(|(s, _)| *s == h)) else {
+                let Some(i) = k.grants.iter().position(|g| g.refresh == h || g.spent.iter().any(|(s, _)| *s == h)) else {
                     return oauth_err("invalid_grant", "unknown refresh token; sign in again");
                 };
-                let g = &mut st.grants[i];
+                let g = &mut k.grants[i];
                 if g.client != q("client_id") {
                     return oauth_err("invalid_grant", "that refresh token belongs to another app");
                 }
                 let replayed = g.spent.iter().any(|(s, until)| *s == h && *until <= t);
                 if replayed || t.saturating_sub(g.used) >= IDLE_SECS || !self.allowed.contains(&g.who) {
-                    st.grants.remove(i);
-                    return saved(&st, oauth_err("invalid_grant", "sign in again"));
+                    k.grants.remove(i);
+                    return oauth_err("invalid_grant", "sign in again");
                 }
-                let resp = issue(g, t);
-                saved(&st, resp)
+                issue(g, t)
             }
             _ => oauth_err("unsupported_grant_type", "use authorization_code or refresh_token"),
         }
     }
 }
+
+const AWAY: &str = "this memory's store isn't answering; try again in a minute";
 
 /// Fresh tokens for a grant, retiring its refresh token.
 fn issue(g: &mut Grant, t: u64) -> Resp {
@@ -536,30 +628,6 @@ fn issue(g: &mut Grant, t: u64) -> Resp {
     g.refresh = hash(&refresh);
     g.used = t;
     Resp::json(200, json!({ "access_token": access, "token_type": "Bearer", "expires_in": ACCESS_SECS, "refresh_token": refresh, "scope": "memory" }))
-}
-
-fn store() -> PathBuf {
-    crate::store_dir().join(".oauth.json")
-}
-
-/// Persist the grants, then answer; tokens that couldn't be saved are not handed out.
-fn saved(st: &State, resp: Resp) -> Resp {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let tmp = store().with_extension("json.tmp");
-    let write = || -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-        f.write_all(serde_json::to_string(&st.grants)?.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, store())
-    };
-    match write() {
-        Ok(()) => resp,
-        Err(e) => {
-            eprintln!("sign-in: can't write {}: {e}", store().display());
-            Resp::err(500, "couldn't save the sign-in")
-        }
-    }
 }
 
 #[cfg(test)]

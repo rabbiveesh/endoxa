@@ -65,12 +65,16 @@ fn run(action: DbCmd, ev: &mut crate::analytics::Event) -> Result<(), String> {
             let keep: Vec<(&str, &[f32])> =
                 vectors.iter().filter(|(id, _)| there.contains(id.as_str()) && !differ.contains(id)).map(|(id, v)| (id.as_str(), v.as_slice())).collect();
             db.put_vectors(&model, &keep)?;
+            // A server embeds what came without a vector for its model.
+            memory_store::Queue::add(&db, &[("embed_all", String::new(), 0.0)])?;
+            let beside = import_side(&dir, &db)?;
+            ev.set("beside", beside);
             ev.set("added", added);
             ev.set("skipped", items.len() - added);
             ev.set("conflicts", differ.len());
             ev.set("unreadable", unreadable.len());
             ev.set("vectors", keep.len());
-            println!("imported {added} belief(s) from {} ({} already there), {} vector(s)", dir.display(), items.len() - added, keep.len());
+            println!("imported {added} belief(s) from {} ({} already there), {} vector(s), {beside} side note(s) and log line(s)", dir.display(), items.len() - added, keep.len());
             for name in &unreadable {
                 println!("  not a belief, left out: {name}");
             }
@@ -79,20 +83,119 @@ fn run(action: DbCmd, ev: &mut crate::analytics::Event) -> Result<(), String> {
             }
         }
         DbCmd::Export { dir } => {
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            if std::fs::read_dir(&dir).map_err(|e| e.to_string())?.next().is_some() {
-                return Err(format!("{} isn't empty", dir.display()));
-            }
-            let files = Files(dir.clone());
-            let texts = db.texts()?;
-            for (id, md) in &texts {
-                files.put(id, md)?;
-            }
-            let vectors = db.vectors(&model);
-            let ids: Vec<String> = vectors.keys().cloned().collect();
-            files.save_vectors(&model, &vectors, &ids)?;
-            ev.set("beliefs", texts.len());
-            println!("exported {} belief(s) and {} vector(s) to {}", texts.len(), ids.len(), dir.display());
+            let (beliefs, vectors) = export(&dir)?;
+            ev.set("beliefs", beliefs);
+            println!("exported {beliefs} belief(s) and {vectors} vector(s) to {}", dir.display());
+        }
+    }
+    Ok(())
+}
+
+/// Write the whole store out as files, into an empty or new directory: (beliefs, vectors).
+#[cfg(feature = "postgres")]
+pub fn export(dir: &std::path::Path) -> Result<(usize, usize), String> {
+    use memory_store::{pg, Files, Store};
+    let db = pg::shared(&memory_store::url().ok_or("no database")?)?;
+    let model = memory_embed::Embedder::from_env().model().to_string();
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    if std::fs::read_dir(dir).map_err(|e| e.to_string())?.next().is_some() {
+        return Err(format!("{} isn't empty", dir.display()));
+    }
+    let files = Files(dir.to_path_buf());
+    let texts = db.texts()?;
+    for (id, md) in &texts {
+        files.put(id, md)?;
+    }
+    let vectors = db.vectors(&model);
+    let ids: Vec<String> = vectors.keys().cloned().collect();
+    files.save_vectors(&model, &vectors, &ids)?;
+    export_side(&db, dir)?;
+    Ok((texts.len(), ids.len()))
+}
+
+#[cfg(not(feature = "postgres"))]
+pub fn export(_: &std::path::Path) -> Result<(usize, usize), String> {
+    Err("this `mem` was built without Postgres support".into())
+}
+
+/// Notes that are one file each, and the same in both homes. Sign-ins only ever come in.
+#[cfg(feature = "postgres")]
+const NOTES: [&str; 4] = [".oauth.json", crate::worlds::FILE, crate::context::SCOPE_MAP_FILE, "scope-aliases.json"];
+#[cfg(feature = "postgres")]
+const LOGS: [&str; 3] = [".events.jsonl", ".worker-metrics.jsonl", "novelty-probes.jsonl"];
+#[cfg(feature = "postgres")]
+const SWEEPS: &str = ".sweep-ledger.json";
+
+/// Bring in what lies beside the beliefs. A note the database has stays as it is there; of a log only
+/// the lines added since the last import come over.
+#[cfg(feature = "postgres")]
+fn import_side(dir: &std::path::Path, db: &memory_store::pg::Pg) -> Result<usize, String> {
+    use memory_store::Side;
+    use serde_json::Value;
+    let files = memory_store::Beside(dir.to_path_buf());
+    let mut n = 0;
+    let mut keep = |name: &str, text: &str| {
+        db.change(name, &mut |had| {
+            n += had.is_none() as usize;
+            had.is_none().then(|| text.to_string())
+        })
+    };
+    for name in NOTES {
+        if let Some(t) = files.read(name)? {
+            keep(name, &t)?;
+        }
+    }
+    // One file here is a note per thing there (`Side::many`).
+    let json = |name: &str| -> Result<Value, String> { Ok(files.read(name)?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)) };
+    for (pair, v) in json(SWEEPS)?.as_object().into_iter().flatten().filter(|(k, _)| k.contains('|') && !k.starts_with("__")) {
+        keep(&format!("sweep/{pair}"), &v.to_string())?;
+    }
+    for (id, v) in json(".analytics-state.json")?["sessions"].as_object().into_iter().flatten() {
+        keep(&format!("session/{id}"), &v.to_string())?;
+    }
+    for v in json(".recent-recalls.json")?.as_array().into_iter().flatten() {
+        if let Some(id) = v["id"].as_str() {
+            keep(&format!("recall/{id}"), &v.to_string())?;
+        }
+    }
+    for name in LOGS {
+        let text = files.lines(name)?;
+        let all: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+        let mark = format!("imported/{name}");
+        let had: usize = db.read(&mark)?.and_then(|t| t.parse().ok()).unwrap_or(0);
+        for lines in all.get(had..).unwrap_or_default().chunks(2000) {
+            db.append(name, &lines.join("\n"))?;
+            n += lines.len();
+        }
+        if all.len() > had {
+            db.write(&mark, &all.len().to_string())?;
+        }
+    }
+    Ok(n)
+}
+
+#[cfg(feature = "postgres")]
+fn export_side(db: &memory_store::pg::Pg, dir: &std::path::Path) -> Result<(), String> {
+    use memory_store::Side;
+    use serde_json::{Map, Value};
+    let files = memory_store::Beside(dir.to_path_buf());
+    for name in NOTES.into_iter().filter(|n| *n != ".oauth.json") {
+        if let Some(t) = db.read(name)? {
+            files.write(name, &t)?;
+        }
+    }
+    let swept: Map<String, Value> = db
+        .newest("sweep/", i64::MAX)?
+        .into_iter()
+        .filter_map(|(k, t)| Some((k.strip_prefix("sweep/")?.to_string(), serde_json::from_str(&t).ok()?)))
+        .collect();
+    if !swept.is_empty() {
+        files.write(SWEEPS, &Value::Object(swept).to_string())?;
+    }
+    for name in LOGS {
+        let text = db.lines(name)?;
+        if !text.is_empty() {
+            files.append(name, &text)?;
         }
     }
     Ok(())

@@ -51,7 +51,59 @@ CREATE TABLE IF NOT EXISTS terms (
 CREATE TABLE IF NOT EXISTS embeddings (
   model text NOT NULL,
   belief text NOT NULL,
-  vec vector NOT NULL,
+  vec halfvec NOT NULL,
   PRIMARY KEY (model, belief)
 );
+-- Half precision: three vectors of 1,024 numbers to a page instead of one, and a question compared with 2,500 of
+-- them in 1.5 ms instead of 7. Outside the row (the default for this size) it would be 15.
+DO $$ BEGIN
+  IF (SELECT format_type(atttypid, NULL) <> 'halfvec' FROM pg_attribute WHERE attrelid = 'embeddings'::regclass AND attname = 'vec') THEN
+    ALTER TABLE embeddings ALTER COLUMN vec TYPE halfvec USING vec::halfvec;
+  END IF;
+END $$;
 ALTER TABLE embeddings ALTER COLUMN vec SET STORAGE PLAIN;
+
+-- Everything below is a hosted server's working state, not memory.
+
+-- What a caller asked to have saved, from the moment it was accepted. `req` is the call as it came;
+-- `result` is what became of it.
+CREATE TABLE IF NOT EXISTS saves (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  key text NOT NULL,               -- the same claim, evidence and place: the same key
+  req jsonb NOT NULL,
+  at timestamptz NOT NULL DEFAULT now(),
+  state text NOT NULL DEFAULT 'checking', -- checking | filed | split | returned | resaved | refused
+  result jsonb NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS saves_key ON saves (key, id);
+
+-- Work to do. Whoever sets `leased` has the job until then; a server that dies just lets it lapse.
+CREATE TABLE IF NOT EXISTS jobs (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  kind text NOT NULL,
+  ref text NOT NULL,
+  due timestamptz NOT NULL DEFAULT now(),
+  leased timestamptz,
+  tries integer NOT NULL DEFAULT 0,
+  error text,
+  made timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (kind, ref)
+);
+CREATE INDEX IF NOT EXISTS jobs_due ON jobs (kind, due);
+
+-- What the files beside a store hold (`side.rs`), under the same names: texts that change...
+CREATE TABLE IF NOT EXISTS notes (
+  name text PRIMARY KEY,           -- 'worlds.json', '.oauth.json', or one per thing: 'recall/r12ab34'
+  body text NOT NULL,
+  at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS notes_at ON notes (at);
+-- ...and logs that only grow.
+CREATE TABLE IF NOT EXISTS lines (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  log text NOT NULL,
+  body text NOT NULL,
+  at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS lines_log ON lines (log, id);
+CREATE INDEX IF NOT EXISTS lines_at ON lines (log, at);

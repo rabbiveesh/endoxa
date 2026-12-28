@@ -20,8 +20,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Mutex;
 use std::time::Instant;
 
 pub const LABELS: &[&str] = &["used", "relevant", "irrelevant", "stale", "wrong"];
@@ -51,12 +51,12 @@ fn settings() -> AnalyticsSettings {
     crate::load_settings().analytics
 }
 
-fn log_path(dir: &Path) -> PathBuf {
-    dir.join(".events.jsonl")
-}
+const LOG: &str = ".events.jsonl";
+const STATE: &str = ".analytics-state.json";
 
-fn state_path(dir: &Path) -> PathBuf {
-    dir.join(".analytics-state.json")
+/// Where the log is, for people.
+fn log_place(dir: &Path) -> String {
+    if memory_store::url().is_some() { "the database".into() } else { dir.join(LOG).display().to_string() }
 }
 
 /// The session this invocation belongs to: `MEM_SESSION` (the plugin exports it), else a
@@ -179,10 +179,42 @@ impl Drop for Event {
     }
 }
 
+/// Lines waiting to be written, on a server whose log is in a database: a caller doesn't wait for
+/// its own log line, least of all when the database is what's slow.
+static WAITING: Mutex<Option<Vec<String>>> = Mutex::new(None);
+/// Lines kept while the database is away. Past this, the newest are lost and the memory isn't.
+const MOST_WAITING: usize = 20_000;
+
 fn append(dir: &Path, v: &Value) {
-    // One write of one line with O_APPEND: concurrent `mem` calls don't interleave lines.
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path(dir)) {
-        let _ = f.write_all(format!("{v}\n").as_bytes());
+    if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if w.len() < MOST_WAITING {
+            w.push(v.to_string());
+        }
+        return;
+    }
+    let _ = memory_store::side(dir).append(LOG, &format!("{v}\n"));
+}
+
+/// From here on this process writes its log about once a second, in one go.
+pub fn write_behind() {
+    if memory_store::url().is_none() || WAITING.lock().unwrap_or_else(|e| e.into_inner()).replace(Vec::new()).is_some() {
+        return;
+    }
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        flush();
+    });
+}
+
+/// Write what is waiting. A server calls this before it stops.
+pub fn flush() {
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(lines) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(std::mem::take).filter(|l| !l.is_empty()) else { return };
+    if memory_store::side(&crate::store_dir()).append(LOG, &lines.join("\n")).is_err() {
+        if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            w.splice(0..0, lines);
+        }
     }
 }
 
@@ -215,22 +247,40 @@ struct SessionState {
     t: u64,
 }
 
-fn load_state(dir: &Path) -> State {
-    std::fs::read_to_string(state_path(dir))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+/// Change what is remembered of `session`. A store that can keeps a note per session, so that dozens
+/// of them don't queue for one; `forget_old` clears those out.
+fn with_session(dir: &Path, session: &str, mut f: impl FnMut(&mut SessionState)) {
+    let side = memory_store::side(dir);
+    let _ = if side.many() {
+        side.change(&format!("session/{session}"), &mut |now| {
+            let mut ss: SessionState = now.and_then(|t| serde_json::from_str(t).ok()).unwrap_or_default();
+            f(&mut ss);
+            serde_json::to_string(&ss).ok()
+        })
+    } else {
+        side.change(STATE, &mut |now| {
+            let mut st: State = now.and_then(|t| serde_json::from_str(t).ok()).unwrap_or_default();
+            f(st.sessions.entry(session.to_string()).or_default());
+            let cutoff = epoch_now().saturating_sub(DAYS_KEPT as u64 * 86_400);
+            st.sessions.retain(|_, v| v.t >= cutoff);
+            serde_json::to_string(&st).ok()
+        })
+    };
 }
 
-fn save_state(dir: &Path, s: &mut State) {
-    let cutoff = epoch_now().saturating_sub(30 * 86_400);
-    s.sessions.retain(|_, v| v.t >= cutoff);
-    if let Ok(txt) = serde_json::to_string(s) {
-        let tmp = state_path(dir).with_extension("json.tmp");
-        if std::fs::write(&tmp, txt).is_ok() {
-            let _ = std::fs::rename(tmp, state_path(dir));
-        }
+/// Sessions and recalls untouched this long can't be rated or drilled into any more.
+const DAYS_KEPT: i32 = 30;
+
+/// Every session remembered, or on a store with a note per session, this one.
+fn sessions(dir: &Path) -> HashMap<String, SessionState> {
+    let side = memory_store::side(dir);
+    if side.many() {
+        let s = session();
+        let one = side.read(&format!("session/{s}")).ok().flatten().and_then(|t| serde_json::from_str(&t).ok());
+        return one.map(|x| (s, x)).into_iter().collect();
     }
+    let st: Option<State> = side.read(STATE).ok().flatten().and_then(|t| serde_json::from_str(&t).ok());
+    st.unwrap_or_default().sessions
 }
 
 /// A recall just printed these hits (in rank order). Records them on the event and in the
@@ -249,22 +299,22 @@ pub fn note_recall_in(ev: &mut Event, session: String, query: &str, hits: &[Stri
         return None;
     }
     let dir = crate::store_dir();
-    let mut st = load_state(&dir);
-    let ss = st.sessions.entry(session.clone()).or_default();
-    ss.recalls += 1;
-    ss.last_recall = Some(id.clone());
-    ss.recall_hits = hits.to_vec();
-    ss.recent.push((id.clone(), hits.to_vec()));
-    if ss.recent.len() > RATEABLE {
-        let extra = ss.recent.len() - RATEABLE;
-        ss.recent.drain(..extra);
-    }
-    ss.last_expand = None;
-    ss.expand_neighbors.clear();
-    ss.depth = 0;
-    ss.t = epoch_now();
-    let n = ss.recalls;
-    save_state(&dir, &mut st);
+    let mut n = 1;
+    with_session(&dir, &session, |ss| {
+        ss.recalls += 1;
+        ss.last_recall = Some(id.clone());
+        ss.recall_hits = hits.to_vec();
+        ss.recent.push((id.clone(), hits.to_vec()));
+        if ss.recent.len() > RATEABLE {
+            let extra = ss.recent.len() - RATEABLE;
+            ss.recent.drain(..extra);
+        }
+        ss.last_expand = None;
+        ss.expand_neighbors.clear();
+        ss.depth = 0;
+        ss.t = epoch_now();
+        n = ss.recalls;
+    });
 
     // Ask only where an agent is reading (a session, or inside Claude Code), on 1 recall in N.
     let agent = !session.is_empty() || std::env::var("CLAUDECODE").is_ok();
@@ -301,28 +351,27 @@ pub fn note_expand_in(ev: &mut Event, session: String, id: &str, neighbors: &[St
         return;
     }
     let dir = crate::store_dir();
-    let mut st = load_state(&dir);
-    let ss = st.sessions.entry(session).or_default();
-    let (from, depth) = if ss.expand_neighbors.iter().any(|n| n == id) {
-        ("neighbor", ss.depth + 1)
-    } else if let Some(rank) = ss.recall_hits.iter().position(|h| h == id) {
-        ev.set("rank", rank + 1);
-        ("hit", 1)
-    } else {
-        ("cold", 1)
-    };
-    ev.set("from", from);
-    ev.set("depth", depth);
-    if let Some(r) = &ss.last_recall {
-        if from != "cold" {
-            ev.set("recall", r.clone());
+    with_session(&dir, &session, |ss| {
+        let (from, depth) = if ss.expand_neighbors.iter().any(|n| n == id) {
+            ("neighbor", ss.depth + 1)
+        } else if let Some(rank) = ss.recall_hits.iter().position(|h| h == id) {
+            ev.set("rank", rank + 1);
+            ("hit", 1)
+        } else {
+            ("cold", 1)
+        };
+        ev.set("from", from);
+        ev.set("depth", depth);
+        if let Some(r) = &ss.last_recall {
+            if from != "cold" {
+                ev.set("recall", r.clone());
+            }
         }
-    }
-    ss.last_expand = Some(id.to_string());
-    ss.expand_neighbors = neighbors.to_vec();
-    ss.depth = depth;
-    ss.t = epoch_now();
-    save_state(&dir, &mut st);
+        ss.last_expand = Some(id.to_string());
+        ss.expand_neighbors = neighbors.to_vec();
+        ss.depth = depth;
+        ss.t = epoch_now();
+    });
 }
 
 // --- mem rate ----------------------------------------------------------------------------
@@ -332,7 +381,8 @@ fn is_recall_id(s: &str) -> bool {
 }
 
 fn read_events(dir: &Path) -> Vec<Value> {
-    std::fs::read_to_string(log_path(dir))
+    memory_store::side(dir)
+        .lines(LOG)
         .unwrap_or_default()
         .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
@@ -343,12 +393,12 @@ fn read_events(dir: &Path) -> Vec<Value> {
 /// recall. Labels go on the hits by their printed rank; `*:label` covers the rest.
 pub fn cmd_rate(items: Vec<String>, verdict: Option<String>, note: String) {
     let dir = crate::store_dir();
-    let st = load_state(&dir);
+    let known = sessions(&dir);
     let mut items = items;
     let id = if items.first().map(|s| is_recall_id(s)).unwrap_or(false) {
         items.remove(0)
     } else {
-        match st.sessions.get(&session()).and_then(|s| s.last_recall.clone()) {
+        match known.get(&session()).and_then(|s| s.last_recall.clone()) {
             Some(r) => r,
             None => {
                 eprintln!("no recall to rate in this session; name one:  mem rate rXXXXXX 1:used …");
@@ -356,8 +406,7 @@ pub fn cmd_rate(items: Vec<String>, verdict: Option<String>, note: String) {
             }
         }
     };
-    let Some(hits) = st
-        .sessions
+    let Some(hits) = known
         .values()
         .find_map(|s| s.recent.iter().rev().find(|(r, _)| *r == id).map(|(_, h)| h.clone()))
     else {
@@ -470,6 +519,14 @@ struct Group {
     embedded: u64,       // memories a server embedded after answering
     embed_ms: u64,
     embed_failed: usize, // times the model didn't answer it
+    accepted: usize,      // saves stored before their check (a store in Postgres)
+    not_accepted: usize,  // ... and calls that couldn't be stored, or nobody can say
+    late: usize,          // answered before the verdict was in
+    jobs_failed: usize,   // tries of background jobs that failed, each made again later
+    linked_jobs: usize,
+    link_edges: usize,
+    cleanups: [usize; 2], // daily clean-ups: all, stopped early
+    cleaned: [usize; 6],  // memories looked at, pairs judged, found stale, connections, checked late, of those split
     claude_signins: [usize; 2], // sign-ins to the Claude API as a Fly machine, at startup: all, failed
     floor_on: usize,     // recalls that ran with a score floor
     floor_empty: usize,  // ... and came back "nothing on file"
@@ -533,7 +590,7 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
     }
     let ghosts = drop_judge_ghosts(&mut events);
     if events.is_empty() {
-        println!("No events logged yet{}. They collect in {} as you use mem.", if since.is_some() || repo.is_some() { " for that filter" } else { "" }, log_path(&dir).display());
+        println!("No events logged yet{}. They collect in {} as you use mem.", if since.is_some() || repo.is_some() { " for that filter" } else { "" }, log_place(&dir));
         return;
     }
     let by = by.unwrap_or_default();
@@ -644,6 +701,26 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 g.claude_signins[0] += 1;
                 g.claude_signins[1] += usize::from(e["ok"] == false);
             }
+            // A hosted save: `accept` is the call, `remember` below what became of it.
+            "accept" => {
+                g.accepted += usize::from(e["stored"] == "yes");
+                g.not_accepted += usize::from(e["stored"] == "no" || e["stored"] == "unknown");
+                g.late += usize::from(e["state"] == "checking");
+            }
+            "job_failed" => g.jobs_failed += 1,
+            "link" => {
+                g.linked_jobs += 1;
+                g.link_edges += e["edges"].as_u64().unwrap_or(0) as usize;
+            }
+            "cleanup" => {
+                g.cleanups[0] += 1;
+                g.cleanups[1] += usize::from(e["ok"] == false);
+                for (i, k) in ["swept", "pairs", "stale", "bridges", "rechecked", "split"].iter().enumerate() {
+                    g.cleaned[i] += e[*k].as_u64().unwrap_or(0) as usize;
+                }
+            }
+            // Not a new memory: a try that will be made again, or an old one checked late.
+            "remember" if e["retry"] == true || e["recheck"] == true => {}
             "sleep" => {
                 g.sleeps += 1;
                 g.awake += e["up"].as_u64().unwrap_or(0);
@@ -864,6 +941,19 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 g.busy, g.again, g.by_words, g.embedded, g.embed_ms as f64 / 1000.0, g.embed_failed
             );
         }
+        if g.accepted + g.not_accepted > 0 {
+            println!(
+                "  saves     {} stored first · {} not stored · {} answered before the check was done · {} linked with {} edge(s) · {} job tries failed",
+                g.accepted, g.not_accepted, g.late, g.linked_jobs, g.link_edges, g.jobs_failed
+            );
+        }
+        if g.cleanups[0] > 0 {
+            let c = g.cleaned;
+            println!(
+                "  clean-up  {} run(s), {} stopped early · {} memories looked at · {} pairs judged, {} stale · {} connections · {} checked late, {} split",
+                g.cleanups[0], g.cleanups[1], c[0], c[1], c[2], c[3], c[4], c[5]
+            );
+        }
         if !g.no_vector.is_empty() {
             let why: Vec<String> = g.no_vector.iter().map(|(w, n)| format!("{w} {n}")).collect();
             println!("  embedder  {} recall(s) without the embedding model: {}", g.no_vector.values().sum::<usize>(), why.join(", "));
@@ -876,7 +966,7 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
     if ghosts > 0 {
         println!("left out {ghosts} start-only session(s) outside any repo: endoxa's own `claude -p` model calls, logged before hooks learned to skip them");
     }
-    println!("log: {}  (local only)", log_path(&dir).display());
+    println!("log: {}  (local only)", log_place(&dir));
 }
 
 /// Before `MEM_CHILD`, every `claude -p` endoxa ran as a model call (prejudge, judge) fired the

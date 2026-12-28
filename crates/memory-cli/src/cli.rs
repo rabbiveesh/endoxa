@@ -233,6 +233,9 @@ pub enum Cmd {
         /// Only the automatic promotion pass (kicked by reads in a repo)
         #[arg(long, conflicts_with_all = ["limit", "cli"])]
         promote: bool,
+        /// A hosted store's daily clean-up, on a machine of its own (`clean.rs`)
+        #[arg(long, conflicts_with_all = ["limit", "cli", "promote"])]
+        cleanup: bool,
     },
     /// The Claude Code hook entry point (plugins/endoxa): one event as JSON on stdin.
     /// `replay` runs the end-of-turn signals over past session transcripts, offline

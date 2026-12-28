@@ -6,14 +6,17 @@
 use crate::{note_renames, Neighborhood, Query, Result, Scope, Store};
 use memory_core::{content_id, keyword, Aspects, Belief, Graph, Id, Semantic, RENAMED_TO};
 use postgres::types::ToSql;
-use postgres::{Client, Config, GenericClient, NoTls, Transaction};
+use postgres::{Client, Config, NoTls, Row, Statement, Transaction};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
+
+mod queue;
+mod side;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 /// Bump when `schema.sql` changes shape.
-const SCHEMA: &str = "1";
+const SCHEMA: &str = "4";
 /// Bump when what we derive from a belief's text changes (tokenizer, edge semantics, columns): the
 /// next connection rebuilds the derived tables.
 const DERIVED: &str = "1";
@@ -25,8 +28,92 @@ struct Inner {
     config: Config,
     tls: bool,
     schema: String,
-    idle: Mutex<Vec<Client>>,
+    lines: [Line; 2],
 }
+
+/// Connections for one kind of work, so that jobs can never hold the ones a waiting caller needs.
+#[derive(Default)]
+struct Line {
+    pool: Mutex<Pool>,
+    freed: Condvar,
+}
+
+/// Who waits for the answer: the work behind the answers (and the command line), or a caller.
+/// Connections at once, how long to wait for one, and how long a statement may take.
+/// A small database slows down for everyone well before it runs out of connections.
+const LIMITS: [(usize, Duration, &str); 2] = [(4, Duration::from_secs(30), "8s"), (6, PATIENCE, "3s")];
+/// How long a caller waits for a connection, and for a database that stopped answering.
+const PATIENCE: Duration = Duration::from_secs(2);
+
+/// A connection that remembers what it has prepared. A new statement costs a round trip more than one the
+/// database knows, and a recall is some twenty statements.
+struct Conn {
+    client: Client,
+    known: HashMap<String, Statement>,
+}
+
+impl Conn {
+    fn known(&mut self, sql: &str) -> std::result::Result<Statement, postgres::Error> {
+        if let Some(s) = self.known.get(sql) {
+            return Ok(s.clone());
+        }
+        let s = self.client.prepare(sql)?;
+        self.known.insert(sql.to_string(), s.clone());
+        Ok(s)
+    }
+    fn query(&mut self, sql: &str, args: &[&(dyn ToSql + Sync)]) -> std::result::Result<Vec<Row>, postgres::Error> {
+        let s = self.known(sql)?;
+        self.client.query(&s, args)
+    }
+    fn query_one(&mut self, sql: &str, args: &[&(dyn ToSql + Sync)]) -> std::result::Result<Row, postgres::Error> {
+        let s = self.known(sql)?;
+        self.client.query_one(&s, args)
+    }
+    fn query_opt(&mut self, sql: &str, args: &[&(dyn ToSql + Sync)]) -> std::result::Result<Option<Row>, postgres::Error> {
+        let s = self.known(sql)?;
+        self.client.query_opt(&s, args)
+    }
+    fn execute(&mut self, sql: &str, args: &[&(dyn ToSql + Sync)]) -> std::result::Result<u64, postgres::Error> {
+        let s = self.known(sql)?;
+        self.client.execute(&s, args)
+    }
+    fn transaction(&mut self) -> std::result::Result<Transaction<'_>, postgres::Error> {
+        self.client.transaction()
+    }
+}
+
+#[derive(Default)]
+struct Pool {
+    idle: Vec<Conn>,
+    out: usize,
+}
+
+/// A place in a line, given back however its holder ends.
+struct Place<'a>(&'a Line);
+
+impl Line {
+    fn pool(&self) -> std::sync::MutexGuard<'_, Pool> {
+        self.pool.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn place(&self, most: usize, patience: Duration) -> Result<(Place<'_>, Option<Conn>)> {
+        let (mut p, _) = self.freed.wait_timeout_while(self.pool(), patience, |p| p.out >= most).unwrap_or_else(|e| e.into_inner());
+        if p.out >= most {
+            return Err(format!("{BUSY}: every connection to the database is in use"));
+        }
+        p.out += 1;
+        Ok((Place(self), p.idle.pop()))
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0.pool().out -= 1;
+        self.0.freed.notify_one();
+    }
+}
+
+/// How an error for want of a free connection starts.
+pub const BUSY: &str = "busy";
 
 /// The process-wide store for `MEM_DATABASE_URL`, connected and migrated once.
 pub fn shared(url: &str) -> Result<Pg> {
@@ -62,12 +149,28 @@ impl Pg {
             config.connect_timeout(Duration::from_secs(30)); // a paused cluster takes a while to wake
         }
         let tls = config.get_ssl_mode() != postgres::config::SslMode::Disable;
-        let pg = Pg(Arc::new(Inner { config, tls, schema: schema.into(), idle: Mutex::new(Vec::new()) }));
-        pg.migrate()?;
-        Ok(pg)
+        let schema = schema.to_string();
+        Pg(Arc::new(Inner { config: config.clone(), tls, schema: schema.clone(), lines: Default::default() })).migrate()?;
+        // It answered, so from here on a slow connection is an outage, and a caller should hear so.
+        config.connect_timeout(PATIENCE);
+        // A database host that vanished says nothing. Without these a query waits minutes for it.
+        config.tcp_user_timeout(Duration::from_secs(5)).keepalives_idle(Duration::from_secs(3)).keepalives_interval(Duration::from_secs(1)).keepalives_retries(3);
+        Ok(Pg(Arc::new(Inner { config, tls, schema, lines: Default::default() })))
     }
 
-    fn client(&self) -> Result<Client> {
+    /// A new connection. `connect_timeout` only covers reaching the host, and an overloaded database takes the
+    /// call and then says nothing, so a caller doesn't wait for it here.
+    fn client(&self, who: usize) -> Result<Conn> {
+        if who == 0 {
+            return self.dial(who);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let me = self.clone();
+        std::thread::spawn(move || tx.send(me.dial(who)));
+        rx.recv_timeout(PATIENCE).unwrap_or_else(|_| Err(format!("{BUSY}: the database takes too long to connect")))
+    }
+
+    fn dial(&self, who: usize) -> Result<Conn> {
         let mut c = if self.0.tls {
             let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
             let conf = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
@@ -79,28 +182,44 @@ impl Pg {
         } else {
             self.0.config.connect(NoTls).map_err(say)?
         };
-        c.batch_execute(&format!("SET search_path TO {}, public; SET jit TO off", self.0.schema)).map_err(say)?;
-        Ok(c)
+        // An import, an export or the clean-up may read everything; nobody waits for those.
+        let limit = if who == 0 && !crate::SERVING.load(std::sync::atomic::Ordering::SeqCst) { "2min" } else { LIMITS[who].2 };
+        // Little memory each and no helpers: some 30 of us share a database that has 1 GB, and its own settings
+        // would let every sort take 64 MB of it.
+        c.batch_execute(&format!(
+            "SET search_path TO {}, public; SET jit TO off; SET plan_cache_mode TO force_custom_plan; SET work_mem TO '8MB';
+             SET max_parallel_workers_per_gather TO 0; SET statement_timeout TO '{limit}'",
+            self.0.schema
+        ))
+        .map_err(say)?;
+        Ok(Conn { client: c, known: HashMap::new() })
     }
 
     /// Run `f` on a pooled connection. A connection that died while idle (the server restarted, or
     /// paused) is replaced once; everything we run is safe to run twice.
-    fn with<T>(&self, mut f: impl FnMut(&mut Client) -> std::result::Result<T, postgres::Error>) -> Result<T> {
-        let idle = || self.0.idle.lock().unwrap_or_else(|e| e.into_inner());
-        let pooled = idle().pop();
+    fn with<T>(&self, mut f: impl FnMut(&mut Conn) -> std::result::Result<T, postgres::Error>) -> Result<T> {
+        let who = usize::from(crate::waited_for());
+        if crate::too_late() {
+            return Err(format!("{BUSY}: the database is too slow to answer in time"));
+        }
+        let line = &self.0.lines[who];
+        let (_place, pooled) = line.place(LIMITS[who].0, LIMITS[who].1)?;
         let reused = pooled.is_some();
         let mut c = match pooled {
             Some(c) => c,
-            None => self.client()?,
+            None => self.client(who)?,
         };
         let mut r = f(&mut c);
-        if r.is_err() && reused && c.is_closed() {
-            idle().clear();
-            c = self.client()?;
+        if r.is_err() && reused && c.client.is_closed() {
+            line.pool().idle.clear();
+            c = self.client(who)?;
             r = f(&mut c);
         }
-        if !c.is_closed() {
-            idle().push(c);
+        if r.is_err() {
+            c.known.clear(); // a table that was changed meanwhile needs them prepared again
+        }
+        if !c.client.is_closed() {
+            line.pool().idle.push(c);
         }
         r.map_err(say)
     }
@@ -124,7 +243,8 @@ impl Pg {
         if !is("schema", SCHEMA) {
             self.with(|c| {
                 let mut t = c.transaction()?;
-                lock(&mut t)?;
+                set_timeout(&mut t, "0")?;
+            lock(&mut t)?;
                 t.batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema}"))?;
                 if t.query_opt("SELECT 1 FROM pg_extension WHERE extname = 'vector'", &[])?.is_none() {
                     t.batch_execute("CREATE EXTENSION vector SCHEMA public")?;
@@ -147,6 +267,7 @@ impl Pg {
     pub fn reindex(&self) -> Result<usize> {
         self.with(|c| {
             let mut t = c.transaction()?;
+            set_timeout(&mut t, "0")?;
             lock(&mut t)?;
             t.batch_execute("TRUNCATE beliefs, edges, terms")?;
             let mut n = 0;
@@ -212,7 +333,7 @@ impl Pg {
     pub fn status(&self) -> Result<Vec<(String, i64, i64)>> {
         self.with(|c| {
             let mut out = Vec::new();
-            for t in ["log", "beliefs", "edges", "terms", "embeddings"] {
+            for t in ["log", "beliefs", "edges", "terms", "embeddings", "saves", "jobs", "notes", "lines"] {
                 let r = c.query_one(&format!("SELECT count(*), pg_total_relation_size('{t}'::regclass) FROM {t}"), &[])?;
                 out.push((t.to_string(), r.get(0), r.get(1)));
             }
@@ -230,13 +351,34 @@ impl Pg {
         Ok(())
     }
 
+    /// The `k` beliefs in scope at one end of the ranking by likeness to `id`, `id` itself, and whatever
+    /// decides their standing.
+    fn beside(&self, scope: &Scope, model: &str, id: &str, k: usize, order: &str) -> Result<(Graph, HashMap<Id, Vec<f32>>)> {
+        let sql = format!(
+            // The vectors are only fetched for those that made it: converting all of them took longer than comparing.
+            "WITH near AS MATERIALIZED (
+               SELECT e.belief FROM embeddings e JOIN beliefs b ON b.id = e.belief
+               WHERE e.model = $5 AND b.id <> $6 AND {} ORDER BY e.vec <=> (SELECT vec FROM embeddings WHERE model = $5 AND belief = $6) {order} LIMIT $7
+             )
+             SELECT belief, vec::real[] FROM embeddings WHERE model = $5 AND belief IN (SELECT belief FROM near UNION ALL SELECT $6)",
+            visible(false)
+        );
+        let private = Aspects::audience_rank("private") as i16;
+        self.with(|c| {
+            let rows = c.query(&sql, &[&scope.home, &scope.tags, &scope.soft, &private, &model, &id, &(k as i64)])?;
+            let vectors: HashMap<Id, Vec<f32>> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+            let seeds: Vec<Id> = vectors.keys().cloned().chain([id.to_string()]).collect();
+            Ok((closure(c, &seeds)?, vectors))
+        })
+    }
+
     pub fn put_vectors(&self, model: &str, items: &[(&str, &[f32])]) -> Result<()> {
         if items.is_empty() {
             return Ok(());
         }
         self.with(|c| {
             let mut t = c.transaction()?;
-            let st = t.prepare("INSERT INTO embeddings (model, belief, vec) VALUES ($1, $2, $3::real[]::vector) ON CONFLICT DO NOTHING")?;
+            let st = t.prepare("INSERT INTO embeddings (model, belief, vec) VALUES ($1, $2, $3::real[]::halfvec) ON CONFLICT DO NOTHING")?;
             for (id, v) in items {
                 t.execute(&st, &[&model, id, v])?;
             }
@@ -252,6 +394,10 @@ fn lock(t: &mut Transaction) -> std::result::Result<(), postgres::Error> {
 }
 fn share(t: &mut Transaction) -> std::result::Result<(), postgres::Error> {
     t.execute("SELECT pg_advisory_xact_lock_shared($1)", &[&LOCK]).map(|_| ())
+}
+
+fn set_timeout(t: &mut Transaction, limit: &str) -> std::result::Result<(), postgres::Error> {
+    t.batch_execute(&format!("SET LOCAL statement_timeout = '{limit}'"))
 }
 
 fn set_meta(t: &mut Transaction, k: &str, v: &str) -> std::result::Result<(), postgres::Error> {
@@ -354,7 +500,7 @@ WITH RECURSIVE near AS (
 -- would otherwise read the whole log to join it.
 SELECT l.md FROM seen CROSS JOIN LATERAL (SELECT md FROM log WHERE id = seen.id OFFSET 0) l";
 
-fn closure(c: &mut impl GenericClient, seeds: &[Id]) -> std::result::Result<Graph, postgres::Error> {
+fn closure(c: &mut Conn, seeds: &[Id]) -> std::result::Result<Graph, postgres::Error> {
     Ok(graph(c.query(CLOSURE, &[&seeds])?.iter().map(|r| r.get(0))))
 }
 
@@ -401,6 +547,10 @@ impl Store for Pg {
         })
     }
 
+    fn claim(&self, id: &str) -> Result<Option<String>> {
+        self.with(|c| Ok(c.query_opt("SELECT claim FROM beliefs WHERE id = $1 AND content", &[&id])?.map(|r| r.get(0))))
+    }
+
     fn indexed(&self) -> bool {
         true
     }
@@ -408,6 +558,20 @@ impl Store for Pg {
     fn scopes(&self) -> Result<Vec<String>> {
         self.read_renames()?;
         self.with(|c| Ok(c.query("SELECT DISTINCT scope FROM beliefs", &[])?.iter().map(|r| r.get(0)).collect()))
+    }
+
+    fn near(&self, scope: &Scope, model: &str, id: &str, k: usize) -> Result<(Graph, HashMap<Id, Vec<f32>>)> {
+        self.beside(scope, model, id, k, "ASC")
+    }
+
+    fn far(&self, scope: &Scope, model: &str, id: &str, k: usize) -> Result<(Graph, HashMap<Id, Vec<f32>>)> {
+        self.beside(scope, model, id, k, "DESC")
+    }
+
+    fn after(&self, seq: i64, max: usize) -> Result<Vec<(i64, Id)>> {
+        // A row takes its number before it commits, so the newest few seconds may still have gaps.
+        let sql = "SELECT l.seq, l.id FROM log l JOIN beliefs b USING (id) WHERE l.seq > $1 AND b.content AND l.stored_at < now() - interval '1 minute' ORDER BY l.seq LIMIT $2";
+        self.with(|c| Ok(c.query(sql, &[&seq, &(max as i64)])?.iter().map(|r| (r.get(0), r.get(1))).collect()))
     }
 
     fn claimed(&self, claim: &str) -> Result<Graph> {
@@ -446,12 +610,30 @@ impl Store for Pg {
         words.dedup();
         // One snapshot for every statement: a belief written meanwhile is in all of them or none.
         self.with(|c| {
-            let mut t = c.build_transaction().isolation_level(postgres::IsolationLevel::RepeatableRead).read_only(true).start()?;
+            let counts = c.known(&format!(
+                "SELECT count(*), coalesce(avg(b.terms), 0)::float8, min(nullif(b.txn_time, '')), max(b.txn_time) FROM beliefs b WHERE {seen}"
+            ))?;
+            let nearest = c.known(&format!(
+                "SELECT e.belief, (e.vec <=> $6::real[]::halfvec)::float4 AS d FROM embeddings e JOIN beliefs b ON b.id = e.belief
+                 WHERE e.model = $5 AND {seen} ORDER BY d LIMIT $7"
+            ))?;
+            let by_words = c.known(&format!(
+                "WITH hit AS (
+                   SELECT t.term, t.belief, t.tf, b.terms AS len FROM terms t JOIN beliefs b ON b.id = t.belief WHERE t.term = ANY($5) AND {seen}
+                 ), idf AS (
+                   SELECT term, ln(1 + ($6::float8 - count(*) + 0.5) / (count(*) + 0.5)) AS w FROM hit GROUP BY term
+                 ), scored AS (
+                   SELECT belief, sum(w * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * greatest(len, 1) / $7::float8))) AS s FROM hit JOIN idf USING (term) GROUP BY belief
+                 ), ranked AS (
+                   SELECT belief, s, row_number() OVER (ORDER BY s DESC, belief) AS r FROM scored
+                 )
+                 SELECT belief, s::float4, r FROM ranked WHERE r <= $9 OR belief = ANY($8)"
+            ))?;
+            let likeness = c.known("SELECT belief, (1 - (vec <=> $3::real[]::halfvec))::float4 FROM embeddings WHERE model = $1 AND belief = ANY($2)")?;
+            let around = c.known(CLOSURE)?;
+            let mut t = c.client.build_transaction().isolation_level(postgres::IsolationLevel::RepeatableRead).read_only(true).start()?;
             let base: [&(dyn ToSql + Sync); 4] = [&q.scope.home, &q.scope.tags, &q.scope.soft, &clearance];
-            let r = t.query_one(
-                &format!("SELECT count(*), coalesce(avg(b.terms), 0)::float8, min(nullif(b.txn_time, '')), max(b.txn_time) FROM beliefs b WHERE {seen}"),
-                &base,
-            )?;
+            let r = t.query_one(&counts, &base)?;
             let in_scope: i64 = r.get(0);
             let avg = r.get::<_, f64>(1).max(1.0);
             let window = r.get::<_, Option<String>>(2).zip(r.get::<_, Option<String>>(3));
@@ -461,15 +643,12 @@ impl Store for Pg {
             if let Some((model, v)) = q.vector {
                 let mut args = base.to_vec();
                 args.extend([&model as &(dyn ToSql + Sync), &v, &k]);
-                let rows = t.query(
-                    &format!(
-                        "SELECT e.belief, (e.vec <=> $6::real[]::vector)::float4 AS d FROM embeddings e JOIN beliefs b ON b.id = e.belief
-                         WHERE e.model = $5 AND {seen} ORDER BY d LIMIT $7"
-                    ),
-                    &args,
-                )?;
+                let rows = t.query(&nearest, &args)?;
                 cut |= rows.len() as i64 == k;
                 cosine.extend(rows.iter().map(|r| (r.get(0), 1.0 - r.get::<_, f32>(1))));
+            }
+            if q.over.is_some_and(|bar| !cosine.values().any(|c| *c > bar)) {
+                return Ok(Neighborhood { graph: graph(std::iter::empty()), cosine: HashMap::new(), bm25: HashMap::new(), window, in_scope: in_scope as usize, cut: false });
             }
 
             // BM25 (k1 1.2, b 0.75), the formula in memory_core::keyword, with its corpus being
@@ -480,30 +659,13 @@ impl Store for Pg {
                 let n = in_scope as f64;
                 let mut args = base.to_vec();
                 args.extend([&words as &(dyn ToSql + Sync), &n, &avg, &near, &k]);
-                let rows = t.query(
-                    &format!(
-                        "WITH hit AS (
-                           SELECT t.term, t.belief, t.tf, b.terms AS len FROM terms t JOIN beliefs b ON b.id = t.belief WHERE t.term = ANY($5) AND {seen}
-                         ), idf AS (
-                           SELECT term, ln(1 + ($6::float8 - count(*) + 0.5) / (count(*) + 0.5)) AS w FROM hit GROUP BY term
-                         ), scored AS (
-                           SELECT belief, sum(w * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * greatest(len, 1) / $7::float8))) AS s FROM hit JOIN idf USING (term) GROUP BY belief
-                         ), ranked AS (
-                           SELECT belief, s, row_number() OVER (ORDER BY s DESC, belief) AS r FROM scored
-                         )
-                         SELECT belief, s::float4, r FROM ranked WHERE r <= $9 OR belief = ANY($8)"
-                    ),
-                    &args,
-                )?;
+                let rows = t.query(&by_words, &args)?;
                 cut |= rows.iter().any(|r| r.get::<_, i64>(2) == k);
                 bm25.extend(rows.iter().map(|r| (r.get::<_, Id>(0), r.get::<_, f32>(1))));
             }
             if let Some((model, v)) = q.vector {
                 let rest: Vec<&String> = bm25.keys().filter(|id| !cosine.contains_key(*id)).collect();
-                let rows = t.query(
-                    "SELECT belief, (1 - (vec <=> $3::real[]::vector))::float4 FROM embeddings WHERE model = $1 AND belief = ANY($2)",
-                    &[&model, &rest, &v],
-                )?;
+                let rows = t.query(&likeness, &[&model, &rest, &v])?;
                 cosine.extend(rows.iter().map(|r| (r.get::<_, Id>(0), r.get::<_, f32>(1))));
             }
 
@@ -513,9 +675,48 @@ impl Store for Pg {
                 seeds.extend(twins);
             }
             let seeds: Vec<Id> = seeds.into_iter().collect();
-            let graph = closure(&mut t, &seeds)?;
+            let graph = graph(t.query(&around, &[&seeds])?.iter().map(|r| r.get(0)));
             t.commit()?;
             Ok(Neighborhood { graph, cosine, bm25, window, in_scope: in_scope as usize, cut })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Jobs that hold every connection they may have leave a caller's free, and a caller's slow query is cut off.
+    #[test]
+    fn jobs_dont_starve_callers() {
+        let Ok(url) = std::env::var("MEM_TEST_DATABASE_URL") else { return };
+        let schema = format!("lines_{}", std::process::id());
+        let pg = Pg::connect(&url, &schema).unwrap();
+        let jobs: Vec<_> = (0..12)
+            .map(|_| {
+                let pg = pg.clone();
+                std::thread::spawn(move || pg.with(|c| c.client.batch_execute("SELECT pg_sleep(1)")))
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(300));
+        let caller = pg.clone();
+        std::thread::spawn(move || {
+            crate::answering();
+            let t = Instant::now();
+            caller.with(|c| c.client.batch_execute("SELECT 1")).unwrap();
+            assert!(t.elapsed() < Duration::from_millis(500), "a caller waited {:?} behind jobs", t.elapsed());
+            let slow = caller.with(|c| c.client.batch_execute("SELECT pg_sleep(20)"));
+            assert!(slow.is_err() && t.elapsed() < Duration::from_secs(5), "{slow:?} after {:?}", t.elapsed());
+            crate::within(Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(5));
+            assert!(caller.with(|c| c.client.batch_execute("SELECT 1")).unwrap_err().starts_with(BUSY));
+        })
+        .join()
+        .unwrap();
+        for j in jobs {
+            j.join().unwrap().unwrap(); // they wait their turn: 12 one-second jobs on 4 connections
+        }
+        pg.with(|c| c.client.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))).unwrap();
     }
 }

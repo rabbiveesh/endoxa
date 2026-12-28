@@ -22,6 +22,10 @@ use std::time::SystemTime;
 
 #[cfg(feature = "postgres")]
 pub mod pg;
+mod queue;
+mod side;
+pub use queue::*;
+pub use side::*;
 
 /// Set to a Postgres URL to keep beliefs there. Deliberately not `DATABASE_URL`: `mem` runs inside
 /// other projects' checkouts, whose own `DATABASE_URL` must never become the memory store.
@@ -52,6 +56,9 @@ pub struct Query<'a> {
     pub vector: Option<(&'a str, &'a [f32])>,
     /// Candidates to take from each of the two rankings.
     pub k: usize,
+    /// The caller only wants beliefs with a plain cosine over this. When there is none, nothing is returned,
+    /// and nothing more is read.
+    pub over: Option<f32>,
 }
 
 /// The part of the store one query needs.
@@ -88,6 +95,10 @@ pub trait Store {
     fn around(&self, _refs: &[&str]) -> Result<Graph> {
         self.load()
     }
+    /// The claim of one content belief.
+    fn claim(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.load()?.by_id(id).filter(|b| b.relation.is_none()).map(|b| b.claim.clone()))
+    }
     /// Can answer `gather`. When false, read with `load` and rank in memory.
     fn indexed(&self) -> bool {
         false
@@ -98,6 +109,20 @@ pub trait Store {
     }
     /// The neighbourhood of a query.
     fn gather(&self, _q: &Query) -> Result<Neighborhood> {
+        Err("this store has no index".into())
+    }
+    /// The `k` beliefs in scope nearest to `id` by vector, with it, and whatever decides their
+    /// standing; and their vectors.
+    fn near(&self, _scope: &Scope, model: &str, _id: &str, _k: usize) -> Result<(Graph, HashMap<Id, Vec<f32>>)> {
+        Ok((self.load()?, self.vectors(model)))
+    }
+    /// As `near`, with the `k` least alike instead.
+    fn far(&self, _scope: &Scope, model: &str, _id: &str, _k: usize) -> Result<(Graph, HashMap<Id, Vec<f32>>)> {
+        Ok((self.load()?, self.vectors(model)))
+    }
+    /// Content beliefs in the order they were stored, from the one after `seq`: (seq, id). For a pass
+    /// that walks the store a little at a time.
+    fn after(&self, _seq: i64, _max: usize) -> Result<Vec<(i64, Id)>> {
         Err("this store has no index".into())
     }
     /// Every belief with this very claim, and whatever decides its standing. A store without an index
@@ -231,13 +256,46 @@ impl Store for Files {
     }
 }
 
-/// The configured database URL, if any.
+/// The configured database URL, if any. `fly mpg attach` hands out the pooler's address and never shows it,
+/// so nobody can correct it; the direct one is the same but for that word. We pool for ourselves, and a
+/// pooler that shares connections between transactions would mix up their settings.
 pub fn url() -> Option<String> {
-    std::env::var(URL_ENV).ok().filter(|u| !u.trim().is_empty())
+    std::env::var(URL_ENV).ok().filter(|u| !u.trim().is_empty()).map(|u| if u.contains(".flympg.net") { u.replacen("@pgbouncer.", "@direct.", 1) } else { u })
 }
 
-/// The store for `dir`: Postgres when `MEM_DATABASE_URL` is set, else the files in `dir`. Side files
-/// (worker state, scope map, worlds, analytics) stay in `dir` either way.
+thread_local! {
+    static CALLER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// This process is a server, so no query of its background work may hold the database for long.
+pub fn serving() {
+    SERVING.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+pub(crate) static SERVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This thread answers someone who is waiting: its queries have connections of their own, and give up sooner.
+pub fn answering() {
+    CALLER.with(|c| c.set(true));
+}
+
+/// Everything this thread asks a database after `limit` fails at once: the caller has had long enough.
+pub fn within(limit: std::time::Duration) {
+    UNTIL.with(|u| u.set(Some(std::time::Instant::now() + limit)));
+}
+
+/// Does someone wait for what this thread does?
+pub fn waited_for() -> bool {
+    CALLER.with(|c| c.get())
+}
+
+#[cfg(feature = "postgres")]
+fn too_late() -> bool {
+    UNTIL.with(|u| u.get()).is_some_and(|t| std::time::Instant::now() > t)
+}
+
+/// The store for `dir`: Postgres when `MEM_DATABASE_URL` is set, else the files in `dir`. What
+/// isn't a belief (worker state, scope map, worlds, analytics) is behind [`side`].
 ///
 /// A URL this binary can't honour ends the process: quietly falling back to files would split the
 /// memory in two.
