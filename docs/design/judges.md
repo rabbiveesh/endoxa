@@ -56,6 +56,20 @@ in December looked newer than the June note that corrected it, so "still open" h
 counts as old as its original (`Belief::said`). 82 of the 745 pairs judged before had the wrong order;
 their verdicts no longer count, and the walk over the store starts again (`SWEEP_RULE`).
 
+**The check reads the notes too.** Both judges saw only each memory's claim. A personal note was hidden
+because a newer one named a second criterion: from the two headlines it looked replaced, and the 2,500
+characters under it said otherwise. Sonnet now also gets what stands under both claims. Replayed twice on
+pairs read by hand, with the same Haiku answers for both rules (right / wrong hides, run 1 and run 2):
+
+| Pairs | Claims only | With notes |
+|---|---|---|
+| 25 hides of three live runs: 24 rightly, 1 wrongly | 22 / 1, 21 / 0 | 23 / 0, 22 / 0 |
+| The 21: 10 rightly, 11 wrongly | 8 / 0, 8 / 0 | 8 / 0, 8 / 0 |
+| The 24: 18 rightly, 6 wrongly | 12 / 0, 12 / 1 | 12 / 0, 13 / 0 |
+
+Asked four more times about that note, claims alone hid it 4 times and with its notes it was kept 4 times.
+The gain in right hides may be chance, and these pairs are no blind test either.
+
 ## Cost
 
 A save costs one prejudge call and about 3.5 background calls. At list prices, through `claude -p`,

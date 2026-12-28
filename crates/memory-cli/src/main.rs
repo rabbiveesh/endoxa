@@ -2048,7 +2048,8 @@ detail. When unsure, do not answer SUPERSEDES. Reply JSON: \
 {\"main_point\":\"<one sentence>\",\"verdict\":\"SUPERSEDES\"|\"PARTLY\"|\"INDEPENDENT\",\"why\":\"<12 words>\"}";
 const REFUTE_SYS: &str = "Someone claims the NEWER belief makes the OLDER one stale and that the \
 older should be RETRACTED from an engineer's memory, all of it. Your job is to check that claim, \
-because retracting a still-true belief destroys information. Put the OLDER belief's main point in one \
+because retracting a still-true belief destroys information. NOTES, where given, are what stands under a \
+belief's headline; they show what it was saved to tell someone. Put the OLDER belief's main point in one \
 sentence: what it was saved to tell someone. Answer MISLEADING if the newer one says outright, or it \
 follows directly, that this main point is false today, even if side details of the older one still hold. \
 Answer KEEP if the main point still holds, if the older one describes several parts, steps or rules and \
@@ -2056,9 +2057,17 @@ most of them still hold, if the newer one only decides how, where or by whom an 
 will be handled without saying it was delivered or dropped, or if the newer one is about something else. Reply JSON: \
 {\"main_point\":\"<one sentence>\",\"verdict\":\"KEEP\"|\"MISLEADING\",\"why\":\"<12 words>\"}";
 
-fn sweep_ask(model: &str, sys: &str, older: &Belief, newer: &Belief, stale_word: &str) -> Option<SweepVerdict> {
+/// What a memory saved without notes has in their place, from the CLI and from the viewer.
+const NO_NOTES: [&str; 2] = ["(remembered via mem CLI)", "(remembered via the mem viewer)"];
+
+/// `notes`: show what stands under each claim too. A headline can sound outdated while the page under it isn't.
+fn sweep_ask(model: &str, sys: &str, older: &Belief, newer: &Belief, stale_word: &str, notes: bool) -> Option<SweepVerdict> {
     let day = |b: &Belief| if b.said().len() >= 10 { b.said()[..10].to_string() } else { "?".into() };
-    let u = format!("OLDER ({}): {}\n\nNEWER ({}): {}", day(older), older.claim, day(newer), newer.claim);
+    let under = |b: &Belief, most: usize| match b.body.trim() {
+        text if notes && !text.is_empty() && !NO_NOTES.contains(&text) => format!("\nNOTES: {}", text.chars().take(most).collect::<String>()),
+        _ => String::new(),
+    };
+    let u = format!("OLDER ({}): {}{}\n\nNEWER ({}): {}{}", day(older), older.claim, under(older, 4000), day(newer), newer.claim, under(newer, 2000));
     match memory_embed::chat_json(&memory_embed::Ollama::from_env().url, model, sys, &u) {
         Ok(v) => Some(SweepVerdict {
             stale: v.get("verdict").and_then(|x| x.as_str()).unwrap_or("").eq_ignore_ascii_case(stale_word),
@@ -2072,11 +2081,11 @@ fn sweep_ask(model: &str, sys: &str, older: &Belief, newer: &Belief, stale_word:
 }
 
 pub(crate) fn sweep_propose(model: &str, older: &Belief, newer: &Belief) -> Option<SweepVerdict> {
-    sweep_ask(model, PROPOSE_SYS, older, newer, "SUPERSEDES")
+    sweep_ask(model, PROPOSE_SYS, older, newer, "SUPERSEDES", false)
 }
 
 pub(crate) fn sweep_refute(model: &str, older: &Belief, newer: &Belief) -> Option<SweepVerdict> {
-    sweep_ask(model, REFUTE_SYS, older, newer, "MISLEADING")
+    sweep_ask(model, REFUTE_SYS, older, newer, "MISLEADING", true)
 }
 
 /// The sweep's two judges. A wrong verdict hides a live memory, so a stronger model than the proposer
@@ -3386,7 +3395,7 @@ fn belief_md(id: &str, slug: &str, scope: &str, claim: &str, refs: &[String], bo
     fm.push_str("confidence:\n  directness: stated\n  observation_count: 1\n  source_weight: 0.8\n  asserted: null\n");
     fm.push_str(&aspects.to_frontmatter());
     fm.push_str("edges: []\ncoord: null\n---\n\n");
-    fm.push_str(if !body.is_empty() { body } else if author.source == "viewer" { "(remembered via the mem viewer)" } else { "(remembered via mem CLI)" });
+    fm.push_str(if !body.is_empty() { body } else if author.source == "viewer" { NO_NOTES[1] } else { NO_NOTES[0] });
     fm.push('\n');
     fm
 }
