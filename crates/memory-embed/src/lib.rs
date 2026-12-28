@@ -525,7 +525,7 @@ fn anthropic_reply(v: &Value) -> Result<Value, String> {
 }
 
 /// Tolerant "the model was asked for JSON" parsing: direct → fenced (```json … ```) →
-/// outermost `{…}` slice. Providers without hard JSON forcing (Claude) need this; harmless
+/// the last `{…}` in the text, since a model that corrects itself writes its answer twice. Providers without hard JSON forcing (Claude) need this; harmless
 /// for those with it (ollama).
 pub fn extract_json(text: &str) -> Result<Value, String> {
     let t = text.trim();
@@ -540,12 +540,26 @@ pub fn extract_json(text: &str) -> Result<Value, String> {
     if let Ok(v) = serde_json::from_str(stripped) {
         return Ok(v);
     }
-    if let (Some(a), Some(b)) = (t.find('{'), t.rfind('}')) {
-        if b > a {
-            if let Ok(v) = serde_json::from_str(&t[a..=b]) {
-                return Ok(v);
+    let (mut last, mut rest) = (None, t);
+    while let Some(at) = rest.find('{') {
+        rest = &rest[at..];
+        let mut objects = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        match objects.next() {
+            Some(Ok(v)) => {
+                rest = &rest[objects.byte_offset()..];
+                last = Some(v);
             }
+            // An answer cut short or malformed: neither an object inside it nor the one it corrects is the answer.
+            _ if rest[1..].trim_start().starts_with('"') => {
+                last = None;
+                break;
+            }
+            // Braces in prose.
+            _ => rest = &rest[1..],
         }
+    }
+    if let Some(v) = last {
+        return Ok(v);
     }
     Err(format!("model returned non-JSON: {}", t.chars().take(200).collect::<String>()))
 }
@@ -770,6 +784,12 @@ mod tests {
         assert_eq!(extract_json("```\n{\"k\": true}\n```").unwrap()["k"], true);
         // prose-wrapped
         assert_eq!(extract_json("Here you go:\n{\"a\": [1,2]}\nHope that helps!").unwrap()["a"][0], 1);
+        // a second answer that corrects the first
+        let twice = "{\"s\": [\"repo\"]}\n\nWait, {repo} wasn't offered:\n```json\n{\"s\": [], \"a\": {\"k\": \"}\"}}\n```";
+        assert_eq!(extract_json(twice).unwrap(), serde_json::json!({"s": [], "a": {"k": "}"}}));
+        // cut short: not the object inside it, nor the answer it was correcting
+        assert!(extract_json("{\"s\": 1, \"a\": {\"k\": 2}").is_err());
+        assert!(extract_json("{\"s\": 1}\nCorrected: {\"s\": 2, \"a\": {\"k\": 2}").is_err());
         // garbage errors, not panics
         assert!(extract_json("no json here").is_err());
     }
