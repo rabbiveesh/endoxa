@@ -136,14 +136,19 @@ fn clean(q: &dyn Queue, dir: &Path, did: &mut Did) -> Result<(), String> {
     }
 
     let mut at: Value = side.read(NOTE)?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
-    loop {
+    let now = now();
+    if at["since"].is_null() {
+        at["since"] = json!(now);
+        side.write(NOTE, &at.to_string())?;
+    }
+    'sweep: loop {
         let batch = store.after(at["swept"].as_i64().unwrap_or(0), 50)?;
         if batch.is_empty() {
             break;
         }
         for (seq, id) in batch {
             if did.pairs >= PAIRS || start.elapsed() > LONGEST {
-                return Ok(());
+                break 'sweep;
             }
             if !sweep(&*store, &*side, dir, &id, did)? {
                 return Err("the judge didn't answer".into());
@@ -154,7 +159,7 @@ fn clean(q: &dyn Queue, dir: &Path, did: &mut Did) -> Result<(), String> {
         }
     }
 
-    let now = now();
+    // After the sweep, because a pair with a connection isn't swept any more.
     if now.saturating_sub(at["dreamt_at"].as_u64().unwrap_or(0)) >= WEEK {
         for (seq, id) in store.after(at["dreamt"].as_i64().unwrap_or(0), DREAMS)? {
             dream(&*store, dir, &id, did)?;

@@ -43,13 +43,13 @@ pub fn check(q: &dyn Queue, side: &dyn Side) -> Result<Value, String> {
         problems.push(format!("Recalls are slow: 1 in 20 took over {:.1} s in the last {HOURS} hours.", p as f64 / 1000.0));
     }
 
-    // Nightly work that never ran at all counts from when the store was set up.
+    // Nightly work that was never done counts from the first clean-up that began.
     let at: Value = side.read(clean::NOTE)?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let age = |k: &str| at[k].as_u64().map(|t| clean::now().saturating_sub(t) / 3600);
     for (k, what) in [("finished_at", "The daily clean-up hasn't finished"), ("exported_at", "There has been no export")] {
         match age(k) {
             Some(h) if h > 48 => problems.push(format!("{what} for {} days.", h / 24)),
-            None if at.is_object() => problems.push(format!("{what} since the clean-up was set up.")),
+            None if age("since").is_some_and(|h| h > 48) => problems.push(format!("{what} since the store was set up.")),
             _ => {}
         }
     }

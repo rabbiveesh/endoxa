@@ -372,7 +372,7 @@ def main():
     if a.database: subprocess.run(["psql", a.database, "-qc", f"drop schema {schema} cascade"], env=dict(os.environ, PGOPTIONS="-c client_min_messages=warning"))
     if a.database_pid:  # Postgres outlives the run
         for c in {d.dir, d.acct}:
-            for x in open(f"{c}/cgroup.procs").read().split(): open(f"{os.path.dirname(c)}/cgroup.procs", "w").write(x)
+            for x in open(f"{c}/cgroup.procs").read().split(): subprocess.run(["sh", "-c", f"echo {x} > {os.path.dirname(c)}/cgroup.procs"], stderr=subprocess.DEVNULL)
     for d in {x for m in machines for x in (m.dir, m.acct)}:
         try: time.sleep(.5); os.rmdir(d)
         except OSError: pass
