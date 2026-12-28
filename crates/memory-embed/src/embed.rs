@@ -6,7 +6,7 @@
 //! models can't be compared either: vectors are stored per model, and every threshold on a cosine
 //! comes from [`Embedder::tuning`].
 
-use crate::{curl, env, Ollama, EMBED_CALLS, EMBED_ERRORS, EMBED_MS, EMBED_TEXTS};
+use crate::{env, model_call, Ollama, EMBED_CALLS, EMBED_ERRORS, EMBED_MS, EMBED_TEXTS};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fmt;
@@ -251,7 +251,7 @@ fn cloudflare(base: &str, account: &str, token: &str, model: &str, texts: &[&str
     let body = if docs { json!({ "documents": texts }) } else { json!({ "queries": texts }) }.to_string();
     let url = format!("{}/accounts/{account}/ai/run/{model}", base.trim_end_matches('/'));
     let auth = format!("Bearer {token}");
-    let a = curl(None, "POST", &url, &[("Authorization", &auth), ("Content-Type", "application/json")], Some(&body), limit)
+    let a = model_call(&url, &[("Authorization", auth.as_str()), ("Content-Type", "application/json")], &body, limit)
         .map_err(|e| EmbedError::Down(format!("Cloudflare didn't answer: {e}")))?;
     let v: Value = serde_json::from_str(&a.body).unwrap_or(Value::Null);
     if a.status != 200 || v["success"] == false {

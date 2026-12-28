@@ -8,5 +8,11 @@ description = "Ollama-backed embeddings + an on-disk vector cache (shared by the
 [lib]
 path = "src/lib.rs"
 
+[features]
+default = []
+# Model calls over connections that stay open, for a server. Everything else shells out to curl.
+kept = ["dep:ureq"]
+
 [dependencies]
 serde_json = "1"
+ureq = { version = "3", optional = true, default-features = false, features = ["rustls"] }

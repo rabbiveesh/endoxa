@@ -109,7 +109,7 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   graph; `gather`/`around` = a query's or a belief's neighbourhood, on which `defeated()` gives the same answers
   (`memory-cli/src/gather.rs` is the caller). `mem db status|import|export|reindex`. Changing the tokenizer
   or edge semantics means bumping `DERIVED` in `pg.rs`. See `docs/design/postgres.md`.
-- **`crates/memory-embed`** — embeddings (shells to `curl`, no HTTP crate) + on-disk
+- **`crates/memory-embed`** — embeddings (shells to `curl`; only a server, built with `postgres`, keeps connections open with `ureq` for model calls, see `model_call`) + on-disk
   vector cache (per model) + **the pluggable chat-provider seam**. `chat_json(url,model,system,user)`,
   `load_cache(dir,model)` / `save_cache`. **`Embedder::from_env()`** (`src/embed.rs`): `.docs(texts, limit)`,
   `.query(text, limit)`, `EmbedError` by what a caller can do about it, and `.tuning()`. `EMBED_MODEL` picks:
