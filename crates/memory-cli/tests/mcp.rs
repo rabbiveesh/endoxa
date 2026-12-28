@@ -150,6 +150,24 @@ fn fake() -> Fake {
 }
 
 #[test]
+fn a_store_being_moved_answers_recalls_and_takes_no_saves() {
+    let sb = Sandbox::new("mcp-paused");
+    let srv = start(&sb, free_port(), &[("MEM_SERVE_TOKEN", "sekrit")]);
+    let (p, t) = (srv.1, "sekrit");
+    let save = |claim: &str| tool(p, t, "remember", json!({ "claim": claim, "repo": "dana/widgets" }));
+    let (out, err) = save("The widget cache expires after an hour.");
+    assert!(!err, "{out}");
+    std::fs::write(sb.store().join(".paused"), "").unwrap();
+    let (out, err) = save("Widget labels are printed upside down.");
+    assert!(err && out.contains("NOT saved") && out.contains("5 minutes"), "{out}");
+    let (out, err) = tool(p, t, "recall", json!({ "query": "widget cache", "repo": "dana/widgets" }));
+    assert!(!err && out.contains("expires after an hour"), "{out}");
+    std::fs::remove_file(sb.store().join(".paused")).unwrap();
+    let (out, err) = save("Widget labels are printed upside down.");
+    assert!(!err, "{out}");
+}
+
+#[test]
 fn a_cloud_session_saves_and_recalls() {
     let sb = Sandbox::new("mcp");
     let srv = start(&sb, free_port(), &[("MEM_SERVE_TOKEN", "sekrit")]);

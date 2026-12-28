@@ -28,9 +28,9 @@ trigger refuses UPDATE, DELETE and TRUNCATE. `beliefs`, `edges` and `terms` are 
 the same transaction and can be rebuilt (`mem db reindex`; it also happens by itself when a build
 derives them differently, see `DERIVED` in `pg.rs`). `embeddings` is a cache keyed by model.
 
-Side files (scope map and aliases, `worlds.json`, the sweep and novelty ledgers, worker, hook and
-analytics state) stay in `MEMORY_DIR`, so a server still needs a small volume. Moving the durable
-ones into the database is the next step if we want a server without a disk.
+What used to lie beside the beliefs is in there too, through `memory_store::side()`: `notes` (sign-ins, scope map,
+worlds, sweep vetoes, recent recalls) and `lines` (the event log). So are `saves` and `jobs`, the queue of a hosted
+server ([hosted.md](hosted.md)). None of it is derived from `log`; the export writes it out again, except the sign-ins.
 
 ## Reading less than everything
 
@@ -50,7 +50,7 @@ itself, directly or around a loop: `defeated()` never settles there, and unrelat
 change its answer in memory.
 
 `expand`, `link`, `forget` and `remember` read the closure of the beliefs they name. Everything else
-(viewer lists, hook recall, consolidate, sweep, reduce, dream, promote, debt) still loads the whole
+(viewer lists, hook recall, reduce, promote, debt) still loads the whole
 graph. Those work, but they are what to convert next as a store grows.
 
 Differences from files that are visible, all in `recall`:

@@ -87,10 +87,15 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   (grants hashed in `.oauth.json`), and the worker consolidates each repo recently written to
   (`worker::hosted_places`), since a server has no "here". With `MEM_IDLE_EXIT_SECS`
   it finishes due background work and exits when idle; the host wakes it on the next request. `Dockerfile` + `fly.toml` package it.
+- **A hosted store in Postgres** (`docs/design/hosted.md`): a save is committed to `saves` with a job, answered, and checked,
+  embedded and linked by jobs (`serve/saves.rs`, `src/backlog.rs`, `memory_store::queue()`) that outlive a server. Servers have no disk:
+  read and write anything beside the beliefs through `memory_store::side(dir)`, never `fs`. `src/clean.rs` = the daily
+  clean-up on its own machine, `src/export.rs` = the nightly copy to a bucket, `src/health.rs` = the `status` tool.
+  `deploy/ship.sh` deploys. `touch .paused` in a store of files refuses saves while it is moved.
 - **Load on a server** (`src/backlog.rs`): a call that can't get a turn in 2 s is told the server is busy and
   whether its save was stored; saves are embedded after the answer; a repeated save stores nothing new.
   `scripts/load-hosted.py <mem>` replays 44 sessions under Fly's CPU quota (needs root): run it before and after
-  any change to how a server saves or recalls. `--cloudflare '{…}'` takes embeddings from
+  any change to how a server saves or recalls. `--database URL --machines 3 --cleanup --restart --outages` does it with Postgres. `--cloudflare '{…}'` takes embeddings from
   `scripts/cloudflare-standin.py` (slow calls, rate limits, a used-up allowance).
 - **`crates/endoxa-ui`** — the viewer's Svelte 5 + Vite SPA in `ui/`, embedded by `build.rs`: it runs
   `npm run build` when `ui/node_modules` exists (`npm ci` once), else embeds a prebuilt `ui/dist` or
@@ -190,6 +195,10 @@ better instead of guessing, so **anything a change does that could matter must b
   - rate: `recall`, `labels` [{rank,id,label}], `verdict`, `note`.
   - hook: `event`, `fired`, `held`, `chars`, plus per feature; the plan hook adds `leads` (lead ids
     filed by this call) and `asked` (lead ids whose closing asked what came of it).
+  - accept (a save stored by a hosted server, before its check): `stored` (yes|already|no|unknown), `save`, `stored_ms`, `state` (checking = the verdict was late). The `remember` it leads to
+    has `save`, `tries`, `age`, and `retry`/`part`/`recheck` when it isn't the first.
+  - link (a saved memory's edges): `ok`, `edges`. job_failed: `kind`, `tries`.
+  - cleanup: `swept`, `pairs`, `stale`, `dreamt`, `bridges`, `rechecked`, `split`, `errors`, `slow`, `exported` (bytes).
   - db: `action` (status|import|export|reindex), `added`/`skipped`/`conflicts`/`unreadable`/`vectors`, `failed`.
   - resolve (`mem plan resolve`): `outcome` (dead_end|confirmed|dropped), `id` (the lead), `settled`
     (it already was), `found`/`empty` on the error exits.
@@ -223,6 +232,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - load: calls turned away busy, repeated saves, recalls by words only, memories embedded afterwards, model failures
   - embedder: recalls whose query got no vector, by why
   - claude: startup sign-ins as the Fly machine, failures
+  - saves: accepted, late, not stored; jobs that failed; clean-ups and what they found
   - ask and forget counts
 
 Rules when you change `mem`:

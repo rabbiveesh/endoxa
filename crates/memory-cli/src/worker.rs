@@ -20,6 +20,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Workers this process started that haven't finished.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
 
+/// While this file is in the store, nothing is added to it: it is being moved.
+pub const PAUSED: &str = ".paused";
 const STATE_FILE: &str = ".worker-state.json";
 const STATE_LOCK_FILE: &str = ".worker-state.lock";
 const LOCK_FILE: &str = ".worker.lock";
@@ -577,6 +579,9 @@ pub fn background_allowed() -> bool {
 }
 
 fn spawn_detached_args(dir: &Path, extra: &[&str]) -> Result<(), String> {
+    if dir.join(PAUSED).exists() {
+        return Err("the store is being moved".into());
+    }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let log_path = dir.join(LOG_FILE);
     // Bounded log: rotate once, keep one old generation. A racing worker's open fd follows the

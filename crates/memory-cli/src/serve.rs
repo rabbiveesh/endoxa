@@ -802,6 +802,12 @@ fn busy(ev: Option<&mut analytics::Event>, say: &str) -> Resp {
     r
 }
 
+/// `touch $MEMORY_DIR/.paused` stops saves and sign-ins while the store is moved (docs/hosting.md): a file,
+/// because the server must go on answering recalls, and a setting would need it restarted.
+fn paused() -> bool {
+    crate::store_dir().join(crate::worker::PAUSED).exists()
+}
+
 fn api_belief(r: &Req, reference: &str) -> Resp {
     let Some(_turn) = crate::backlog::STORE.enter(crate::backlog::PATIENCE) else { return busy(None, NOT_READ) };
     let l = match lens(r) {
@@ -1239,6 +1245,9 @@ fn api_recalls() -> Resp {
 
 fn api_remember(s: &Server, r: &Req) -> Resp {
     let Ok(v) = serde_json::from_slice::<Value>(&r.body) else { return Resp::err(400, "send a JSON body") };
+    if paused() {
+        return busy(None, "This memory was NOT saved: the store is being moved. Send it again in 5 minutes. Recalls work meanwhile.");
+    }
     let str_of = |k: &str| v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     let view = str_of("view").unwrap_or_else(|| "library".into());
     let session = match str_of("about") {

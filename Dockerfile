@@ -12,7 +12,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 COPY --from=ui /ui/dist crates/endoxa-ui/ui/dist
-# Postgres is only used when MEM_DATABASE_URL is set; without it beliefs are files on the volume.
+# Postgres is only used when MEM_DATABASE_URL is set; without it beliefs are files in MEMORY_DIR.
 RUN cargo build --release --locked -p memory-cli --bin mem --features postgres
 
 # The embedding model is baked in: a machine that starts can answer without a download.

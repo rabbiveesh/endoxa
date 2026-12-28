@@ -565,6 +565,9 @@ impl OAuth {
 
     fn token(&self, r: &Req) -> Resp {
         let f = form(r);
+        if super::paused() {
+            return Resp::err(503, "the store is being moved, try again in 5 minutes"); // a token rotated now would be lost
+        }
         // Tokens that couldn't be saved are not handed out.
         self.edit(|k| self.swap(k, &f)).unwrap_or_else(|_| Resp::err(503, "couldn't save the sign-in"))
     }

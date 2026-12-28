@@ -178,7 +178,7 @@ pub fn start(dir: PathBuf) {
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
 
 /// What there is to do, and how much of it at once.
-const LANES: [(&str, usize); 5] = [("check", 16), ("embed", 4), ("link", 4), ("split", 1), ("embed_all", 1)];
+const LANES: [(&str, usize); 5] = [("check", 16), ("embed", 4), ("link", 8), ("split", 1), ("embed_all", 1)];
 /// A job stays ours while we say so this often; a server that dies leaves its jobs to others this
 /// long after.
 const LEASE_SECS: f64 = 20.0;

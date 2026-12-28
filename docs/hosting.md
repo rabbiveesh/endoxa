@@ -5,9 +5,11 @@
 you sign in with Google. Laptops can share it through the thin client (`MEM_URL`, see
 [viewer.md](design/viewer.md)).
 
-One small machine runs everything: `mem serve`, the embedding model (nomic, on the CPU) and the
-background worker. Judging goes to the Claude API. Embeddings can go to Cloudflare instead, which takes most of
-the work off the machine ([below](#embeddings-from-cloudflare)).
+The store is in Postgres. The servers in front of it keep nothing on their own disks, so there can be several, and
+none when nobody asks. Judging goes to the Claude API. Embeddings come from a model beside each server (nomic, on
+the CPU) or from Cloudflare, which takes most of the work off the machines ([below](#embeddings-from-cloudflare)).
+Once a day a machine of its own cleans up and copies the store to a bucket. How a save and a recall go, and what
+happens when something is down: [design/hosted.md](design/hosted.md).
 
 ## What Claude gets
 
@@ -18,6 +20,7 @@ the work off the machine ([below](#embeddings-from-cloudflare)).
 | `ask` | one answer reduced from several memories, with sources, conflicts and gaps |
 | `remember` | saves one claim, through the same one-claim check as `mem remember` |
 | `rate` | says how useful a recall was |
+| `status` | whether the server is all right: what is waiting, what went wrong in the last 3 hours, when the clean-up and the copy last finished. Counts only |
 
 There is no delete. A memory can be superseded over MCP, and the old one stays on disk; forgetting
 (`mem forget`) needs the store itself.
@@ -34,8 +37,8 @@ opens `/authorize`; you see which app is asking, continue to Google, and only an
 `MEM_ALLOWED_EMAILS` gets further.
 
 - Access tokens last an hour, refresh tokens rotate, and a sign-in unused for 60 days ends.
-- Grants are in `.oauth.json` beside the memories (hashes only). Delete it and restart to sign
-  everything out. Taking an address off the list ends its sign-ins at the next start.
+- Grants are kept with the memories, as hashes only: the note `.oauth.json` in the table `notes` (on files, the
+  file of that name). Delete it to sign everything out. Taking an address off the list ends its sign-ins at the next start.
 - Only apps whose client metadata is on `claude.ai` or `claude.com` can ask
   (`MEM_OAUTH_CLIENTS`, comma-separated origins, changes that). There is no open registration.
 - A sign-in opens `/mcp` only. The viewer and its API still need `MEM_SERVE_TOKEN`.
@@ -50,6 +53,8 @@ opens `/authorize`; you see which app is asking, continue to Google, and only an
 | `MEM_SERVE_TOKEN` | a long random string for the viewer, the API and `mem` clients |
 | `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID` | sign in to the Claude API as this Fly machine, with no key (see [below](#signing-in-to-claude)). `ANTHROPIC_WORKSPACE_ID` too, if the rule covers more than one workspace |
 | `ANTHROPIC_API_KEY` | a Claude API key instead. If both are set, the key wins |
+| `MEM_DATABASE_URL` | the Postgres that holds the store. A direct address, not a pooler's: sessions set their own time limits. At most 10 connections per server |
+| `AWS_ENDPOINT_URL_S3`, `BUCKET_NAME`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` | where the nightly copy goes, any S3-compatible bucket (region `auto` unless set). Unset, there is no copy |
 | `EMBED_MODEL` | what embeds. Unset is nomic on the machine; `cloudflare:@cf/qwen/qwen3-embedding-0.6b` is Cloudflare |
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` | for Cloudflare: the account, and a token that can only use Workers AI |
 | `PREJUDGE_MODEL`, `ASK_MODEL`, `JUDGE_MODEL`, `SWEEP_MODEL` | who judges. `fly.toml` uses `anthropic:sonnet` for the check on each save and for `ask`, and `anthropic:haiku` for the background passes; `opus` or a full model id works too. `ANTHROPIC_EFFORT` sets the effort |
@@ -57,7 +62,8 @@ opens `/authorize`; you see which app is asking, continue to Google, and only an
 A save costs about one cent in model calls with that split ($0.007 to $0.011, measured through
 Claude Code rather than this server), so $200 covers roughly 600 to 900 saves a day.
 
-If the sign-in to Claude fails or the account is out of credit, saves still work: they skip the one-claim check and say so.
+If the sign-in to Claude fails or the account is out of credit, saves still work: they are stored, wait ten minutes for a
+check, and are then filed unchecked. The clean-up checks those again.
 
 ## Deploying to Fly
 
@@ -73,20 +79,16 @@ If the sign-in to Claude fails or the account is out of credit, saves still work
    fly secrets set --stage MEM_GOOGLE_CLIENT_ID=… MEM_GOOGLE_CLIENT_SECRET=… \
      MEM_ALLOWED_EMAILS=… \
      MEM_SERVE_TOKEN=$(openssl rand -hex 32)
-   fly deploy --ha=false
    ```
-
-   `--ha=false` matters: two machines would be two separate stores.
+   Create a Postgres in the same region (`fly mpg create`) and set its **direct** address as
+   `MEM_DATABASE_URL` the same way. Then `deploy/ship.sh`, which deploys and gives the daily clean-up its machine.
+   Use it for every later deploy too, or the clean-up goes on with old code. `fly scale count 3` allows three servers.
 4. **Claude.** Connect the running app to the Claude API, as [below](#signing-in-to-claude). Until
    then saves work but nothing is judged.
-5. **Bring your memories** (optional). Leave out the event logs, which stay on the machine they
-   describe. The embedding cache goes along, so the server doesn't have to rebuild it:
+5. **Bring your memories** (optional), from the computer that has them, through a tunnel (`fly mpg proxy`):
 
    ```
-   tar -C ~/.local/share/agentic-memory --exclude='.events.jsonl' --exclude='.analytics-state.json' \
-     --exclude='.recent-recalls.json' --exclude='.worker*' --exclude='.hook-state.json' -czf store.tgz beliefs
-   fly ssh sftp put store.tgz /data/store.tgz
-   fly ssh console -C "sh -c 'tar -xzf /data/store.tgz -C /data && rm /data/store.tgz'"
+   MEM_DATABASE_URL='postgres://…@localhost:16380/…?sslmode=disable' mem db import ~/.local/share/agentic-memory/beliefs
    ```
 
    This is a copy. From then on the two stores drift apart, unless the laptop uses the hosted one
@@ -94,7 +96,23 @@ If the sign-in to Claude fails or the account is out of credit, saves still work
 6. **Connect Claude.** On claude.ai, Customize > Connectors > Add custom connector, with
    `https://<app>.fly.dev/mcp`. Sign in when it asks.
 
-Fly snapshots the volume daily and `fly.toml` keeps 30 days of them.
+Fly backs the database up daily and can restore any moment of the last 10 days. The nightly copy is an ordinary
+store as `<date>.tgz`, kept for 30 days: unpack it and `mem` works on it.
+
+## From files to Postgres
+
+A server that kept its store on a volume moves like this. Saves are refused for a few minutes and recalls go on.
+
+1. Deploy this version while `fly.toml` still has the volume, and set `MEM_DATABASE_URL` with `--stage`, so that the
+   server doesn't use it yet. The next steps run on the machine (`fly ssh console`), with the address in the
+   environment of that shell.
+2. `touch /data/beliefs/.paused`. From here a save is told it was not saved and to come back in 5 minutes.
+3. `mem db import /data/beliefs`, then `mem db export /data/back` and `diff -r -x '.*' /data/beliefs /data/back`: every
+   memory has to be there, byte for byte. Import with `EMBED_MODEL` set to each model that has vectors.
+4. `deploy/ship.sh` with the `[[mounts]]` part gone from `fly.toml`. It replaces the machine and leaves the volume.
+
+**Back again:** `mem db export` into an empty directory gives a store of files, with whatever was saved since. Keep
+the volume until you are sure; it still has the store as it was.
 
 ## Memories filed under another name
 
@@ -181,7 +199,7 @@ On the free plan calls then fail until midnight UTC. Claims and questions are cu
 ## Sleeping when idle
 
 The machine only runs while it is used. After 5 minutes without a request (`MEM_IDLE_EXIT_SECS` in
-`fly.toml`) the server runs the background pass if one is due, waits for it to finish, and exits.
+`fly.toml`) the server finishes the jobs that are left, and exits.
 Fly then stops the machine, and starts it again at the next request.
 
 - **Why the server decides.** Fly's own autostop
@@ -193,15 +211,14 @@ Fly then stops the machine, and starts it again at the next request.
   top. Claude allows
   [240 s for a tool call](https://claude.com/docs/connectors/building) and
   [10 s for sign-in requests](https://claude.com/docs/connectors/building/authentication).
-- **Sign-ins survive**, because they are on the volume. A sign-in left on the Google page until the
-  server sleeps has to be started again.
+- **Sign-ins survive**, a half-finished one too, because they are in the database.
 - **What counts as use.** Any request the server answers, except health checks and refused ones.
   Someone probing the address wakes it for 5 minutes. `mem stats` shows how often it slept and how
   long it was awake.
 - To keep it always on, delete `MEM_IDLE_EXIT_SECS` and set `min_machines_running = 1`.
 
-Awake, the machine costs about 1 cent an hour. Asleep, only storage is billed: about $0.30 a month
-for the volume and the image.
+Awake, a machine costs about 1 cent an hour. The database runs all the time: $38 a month for Fly's Basic plan,
+and $0.28 per GB.
 
 ## Speed and size
 
@@ -217,7 +234,8 @@ ollama and the model hold about 350 MB. Fly's shared CPUs burst to full speed an
 `shared-cpu-2x` that makes a recall's embedding about 0.7 s at worst, and it takes more than 5,000
 recalls an hour to stay there.
 
-**Many sessions at once.** A server stores a save first and embeds it afterwards, one memory at a time,
+**Many sessions at once**, with Postgres: [design/hosted.md](design/hosted.md#rehearsal). The rest of this section is a store of
+files. A server stores a save first and embeds it afterwards, one memory at a time,
 giving way to recalls; what is left to embed is whatever has no vector, so a restart picks it up. A call that
 can't get a turn within 2 s is told the server is busy and whether its save was stored. The same memory saved
 again (a retry) is answered with the one on file. A recall that waits 3 s for its query's vector matches on
@@ -257,7 +275,7 @@ Without `MEM_SERVE_TOKEN` a loopback server's `/mcp` is open, like the viewer be
 ## What is logged
 
 Calls over MCP are ordinary `recall`, `expand`, `ask`, `remember` and `rate` events with `via: mcp`,
-in the server's own `.events.jsonl`. `session` is the client's MCP session, or a stand-in made from
+in the store's log (the table `lines`, or `.events.jsonl` on files). `session` is the client's MCP session, or a stand-in made from
 the sign-in, repo and branch when the client's protocol has none. A refused call is an `mcp` event
 (`tool`, `refused`: `repo` or `no_place`); a sign-in is a `signin` event (`ok`, `why`). `mem stats`
 sums them on its `mcp` line. A call turned away because the server was busy has `busy: true`, and
