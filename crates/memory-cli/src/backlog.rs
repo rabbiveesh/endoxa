@@ -41,10 +41,15 @@ impl Gate {
 
     /// A place, or None when none came free in `patience`. Never enter a gate while holding a place in it.
     pub fn enter(&'static self, patience: Duration) -> Option<Pass> {
+        self.enter_if(self.max, patience)
+    }
+
+    /// The same while fewer than `most` are inside.
+    fn enter_if(&'static self, most: usize, patience: Duration) -> Option<Pass> {
         let t = Instant::now();
         let held = self.inside.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut n, r) = self.left.wait_timeout_while(held, patience, |n| *n >= self.max).unwrap_or_else(|e| e.into_inner());
-        if r.timed_out() && *n >= self.max {
+        let (mut n, r) = self.left.wait_timeout_while(held, patience, |n| *n >= most).unwrap_or_else(|e| e.into_inner());
+        if r.timed_out() && *n >= most {
             return None;
         }
         *n += 1;
@@ -65,13 +70,16 @@ static STORE: Gate = Gate::new(2);
 /// A database hands each call only what is near its question, so there it is the connections that count:
 /// a place for each a caller may have, and a line of their own for jobs, which nobody waits for.
 static ASKED: Gate = Gate::new(6);
+/// While the database is overloaded fewer go in, because those that do then get their answer in time. With six,
+/// most ran out of time half way, and what the database had done for them was lost.
+const ASKED_STRAINED: usize = 2;
 static JOBS: Gate = Gate::new(4);
 
 /// A turn at reading the store, or None when there are too many callers already.
 pub fn turn() -> Option<Pass> {
     match (memory_store::url().is_some(), memory_store::waited_for()) {
         (false, _) => STORE.enter(PATIENCE),
-        (true, true) => ASKED.enter(PATIENCE),
+        (true, true) => ASKED.enter_if(if SLOW.load(SeqCst) { ASKED_STRAINED } else { ASKED.max }, PATIENCE),
         (true, false) => JOBS.enter(Duration::from_secs(60)),
     }
 }
@@ -188,6 +196,8 @@ pub fn start(dir: PathBuf) {
 // Work is rows in the database, so it survives this process, and any number of servers share it.
 // One thread hands jobs out; each runs in a thread of its own, so a slow judge holds up nothing else.
 
+/// The database was overloaded when last asked, at most two seconds ago.
+static SLOW: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
 
 /// What there is to do, how much of it at once, and how much while the database is overloaded: then a job that
@@ -230,6 +240,7 @@ fn work(dir: &std::path::Path) {
             Vec::new()
         });
         let strained = asked.elapsed() > STRAINED;
+        SLOW.store(strained, SeqCst);
         for (i, (kind, most, strained_most)) in LANES.iter().enumerate() {
             let most = if strained { strained_most } else { most };
             let free = most.saturating_sub(HELD[i].load(SeqCst));
@@ -286,12 +297,11 @@ fn run(q: &dyn Queue, job: &Job, dir: &std::path::Path) -> Result<(), String> {
         "embed" => {
             let store = memory_store::open(dir);
             let emb = memory_embed::Embedder::from_env();
-            let g = store.around(&[&job.target])?;
-            let Some(b) = g.by_id(&job.target) else { return q.done(job, None, &[]) };
+            let Some(claim) = store.claim(&job.target)? else { return q.done(job, None, &[]) };
             let limit = if emb.remote() { DOCS_WAIT } else { memory_embed::PATIENT };
-            match emb.docs(&[&b.claim], limit).map_err(|e| e.to_string())?.into_iter().next().flatten() {
+            match emb.docs(&[&claim], limit).map_err(|e| e.to_string())?.into_iter().next().flatten() {
                 Some(v) => {
-                    store.save_vectors(emb.model(), &[(b.id.clone(), v)].into(), &[b.id.clone()])?;
+                    store.save_vectors(emb.model(), &[(job.target.clone(), v)].into(), &[job.target.clone()])?;
                     q.done(job, None, &[("link", job.target.clone(), 0.0)])
                 }
                 // The model won't take this text. The memory is found by its words.

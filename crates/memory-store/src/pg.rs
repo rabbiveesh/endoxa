@@ -547,6 +547,10 @@ impl Store for Pg {
         })
     }
 
+    fn claim(&self, id: &str) -> Result<Option<String>> {
+        self.with(|c| Ok(c.query_opt("SELECT claim FROM beliefs WHERE id = $1 AND content", &[&id])?.map(|r| r.get(0))))
+    }
+
     fn indexed(&self) -> bool {
         true
     }
@@ -642,6 +646,9 @@ impl Store for Pg {
                 let rows = t.query(&nearest, &args)?;
                 cut |= rows.len() as i64 == k;
                 cosine.extend(rows.iter().map(|r| (r.get(0), 1.0 - r.get::<_, f32>(1))));
+            }
+            if q.over.is_some_and(|bar| !cosine.values().any(|c| *c > bar)) {
+                return Ok(Neighborhood { graph: graph(std::iter::empty()), cosine: HashMap::new(), bm25: HashMap::new(), window, in_scope: in_scope as usize, cut: false });
             }
 
             // BM25 (k1 1.2, b 0.75), the formula in memory_core::keyword, with its corpus being

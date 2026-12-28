@@ -75,11 +75,14 @@ and Cloudflare (0.33 s). "Here" is a container that holds each server, and Postg
 | here, 3 servers, 440 sessions, about ten times Dec 27, every trouble below | 2.8 / 4.0 / 4.1 s | 0.4 / 0.6 / 3.1 s | 1,777 saves, each stored once; 101 calls turned away and 20 cut off, all saves of which went through on retry |
 | Fly, 3 servers and Basic Postgres, 44 sessions, 1.3 saves/s | 3.1 / 4.1 / 4.2 s | 0.9 / 1.1 / 2.5 s | 589 saves, each stored once, none turned away |
 | Fly, 3 servers, 440 sessions, every trouble below, first try: **failed** | 4.1 / 8.8 / 17.5 s | 4.4 / 9.1 / 60 s | 1,652 saves stored once, 51 never accepted; most recalls turned away, 50 hung; Postgres restarted by itself |
-| here, 2 servers, a database with no CPU to spare from the first second, about ten times Dec 27 (after the fixes) | 5.0 / 6.8 / 8.2 s | 5.9 / 8.5 / 10.9 s | 242 saves, each stored once; 64 calls turned away |
+| here, 3 servers, 440 sessions, every trouble below, a database with almost no CPU saved up, after the first fixes | 5.6 / 8.4 / 10.1 s | 5.5 / 11.4 / 16.5 s | 1,768 saves, each stored once; 705 recalls answered but 3,589 turned away |
+| here, 3 servers, 130 sessions at the same rate for 5 minutes, a database with none saved up, after all fixes | 4.3 / 5.9 / 8.5 s | 5.3 / 8.1 / 11.1 s | 502 saves, each stored once; 268 recalls answered, 73 calls turned away and served later |
 
 What the failed run taught: jobs and callers shared the database's connections, and two places for reading the store
 that dated from files, so background work starved recalls. Now jobs have 4 connections and callers 6, a read gives up
-after about 5 s, jobs run few at a time while the database is slow, and links wait. Fly doesn't show Postgres's log, so
+after about 5 s, jobs run few at a time while the database is slow, and links wait. Fewer recalls go in at once then, too:
+with six a server most ran out of time half way, with two they finish. A recall's second search, over other repos, ends
+after its first query when nothing there beats the best hit. Fly doesn't show Postgres's log, so
 why it restarted isn't proven. Its settings allowed each sort 64 MB on a machine with 1 GB; ours now take 8 MB.
 
 The troubles: a clean-up beside the traffic, every server killed in turn, then 40 s each without Claude, without

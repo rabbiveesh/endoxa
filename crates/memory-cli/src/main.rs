@@ -929,7 +929,8 @@ fn elsewhere_hits(
     keyword: f32,
     clearance: Option<u8>,
 ) -> Vec<Hit> {
-    let Ok((away, ranks)) = reader.outside(g, max) else { return Vec::new() };
+    let bar = hits.iter().filter_map(|h| raw.get(&h.0).copied()).fold(floor, f32::max);
+    let Ok((away, ranks)) = reader.outside(g, max, bar) else { return Vec::new() };
     let all = audience_filter(away, clearance);
     let defeated = all.defeated();
     // A belief its author said only holds on its own branch stays there.
@@ -942,12 +943,11 @@ fn elsewhere_hits(
         return Vec::new();
     }
     let Ok((ranked, away_raw)) = reader.rank(ranks.as_ref(), &outside, keyword) else { return Vec::new() };
-    let bar = hits.iter().filter_map(|h| raw.get(&h.0).copied()).fold(floor, f32::max);
     let mut seen: std::collections::HashSet<String> = hits.iter().map(|h| h.2.clone()).collect();
     // The bar is on plain cosine, the same measure as the floor; keywords only order what clears it.
     ranked
         .into_iter()
-        .filter(|h| away_raw.get(&h.0).is_some_and(|&s| s >= floor && s > bar))
+        .filter(|h| away_raw.get(&h.0).is_some_and(|&s| s > bar))
         .filter(|h| seen.insert(h.2.clone()))
         .take(max)
         .collect()

@@ -56,6 +56,9 @@ pub struct Query<'a> {
     pub vector: Option<(&'a str, &'a [f32])>,
     /// Candidates to take from each of the two rankings.
     pub k: usize,
+    /// The caller only wants beliefs with a plain cosine over this. When there is none, nothing is returned,
+    /// and nothing more is read.
+    pub over: Option<f32>,
 }
 
 /// The part of the store one query needs.
@@ -91,6 +94,10 @@ pub trait Store {
     /// standing. A store without an index returns everything.
     fn around(&self, _refs: &[&str]) -> Result<Graph> {
         self.load()
+    }
+    /// The claim of one content belief.
+    fn claim(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.load()?.by_id(id).filter(|b| b.relation.is_none()).map(|b| b.claim.clone()))
     }
     /// Can answer `gather`. When false, read with `load` and rank in memory.
     fn indexed(&self) -> bool {

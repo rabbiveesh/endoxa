@@ -151,7 +151,7 @@ fn beliefs_are_append_only_and_the_index_can_be_rebuilt() {
         assert!(db.sql(q).unwrap_err().as_db_error().unwrap().message().contains("append-only"), "{q}");
     }
 
-    let find = || db.pg.gather(&Query { scope: &everything(), outside: false, clearance: 2, text: "search_v2", vector: None, k: 5 }).unwrap().bm25.len();
+    let find = || db.pg.gather(&Query { scope: &everything(), outside: false, clearance: 2, text: "search_v2", vector: None, k: 5, over: None }).unwrap().bm25.len();
     assert_eq!(find(), 1, "identifiers split as they do in memory");
     db.sql("TRUNCATE beliefs, edges, terms; UPDATE meta SET value = '0' WHERE key = 'derived'").unwrap();
     assert_eq!(find(), 0);
@@ -169,7 +169,7 @@ fn keyword_scores_match_the_in_memory_bm25() {
     db.pg.put_all(&items).unwrap();
     let index = keyword::Bm25::new(claims.iter().copied());
     for q in ["SOF-2367 auto-block", "pool search", "booking pools", "zzz", ""] {
-        let n = db.pg.gather(&Query { scope: &everything(), outside: false, clearance: 2, text: q, vector: None, k: 5 }).unwrap();
+        let n = db.pg.gather(&Query { scope: &everything(), outside: false, clearance: 2, text: q, vector: None, k: 5, over: None }).unwrap();
         for (i, want) in index.scores(q).into_iter().enumerate() {
             let got = n.bm25.get(&format!("b_{i}")).copied().unwrap_or(0.0);
             assert!((got - want).abs() < 1e-4, "{q} / {}: {got} vs {want}", claims[i]);
@@ -193,7 +193,7 @@ fn a_read_sees_only_its_scope_and_audience() {
         .unwrap();
     let scope = Scope { home: vec!["repo:a".into()], tags: vec!["product:p".into()], soft: vec!["repo:a@x".into()], canon: Some("repo:a".into()) };
     let see = |outside, clearance| -> HashSet<String> {
-        db.pg.gather(&Query { scope: &scope, outside, clearance, text: "pool", vector: None, k: 50 }).unwrap().bm25.into_keys().collect()
+        db.pg.gather(&Query { scope: &scope, outside, clearance, text: "pool", vector: None, k: 50, over: None }).unwrap().bm25.into_keys().collect()
     };
     let set = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<HashSet<_>>();
     assert_eq!(see(false, 1), set(&["b_home", "b_tag", "b_soft"]));
