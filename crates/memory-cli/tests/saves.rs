@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 struct Model {
     url: String,
     down: Arc<AtomicBool>,
+    /// The next question about something stale gets no answer.
+    lose: Arc<AtomicBool>,
     /// What was uploaded: it is the bucket too.
     put: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
 }
@@ -26,11 +28,13 @@ fn model() -> Model {
     let url = format!("http://{}", l.local_addr().unwrap());
     let down = Arc::new(AtomicBool::new(false));
     let off = Arc::clone(&down);
+    let lose = Arc::new(AtomicBool::new(false));
+    let lost = Arc::clone(&lose);
     let put: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Arc::default();
     let kept = Arc::clone(&put);
     std::thread::spawn(move || {
         for mut s in l.incoming().flatten() {
-            let (off, kept) = (Arc::clone(&off), Arc::clone(&kept));
+            let (off, kept, lost) = (Arc::clone(&off), Arc::clone(&kept), Arc::clone(&lost));
             std::thread::spawn(move || {
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let (mut path, mut len) = (String::new(), 0);
@@ -64,6 +68,9 @@ fn model() -> Model {
                         std::thread::sleep(Duration::from_secs(3));
                     }
                     let sys = v["messages"][0]["content"].as_str().unwrap_or("");
+                    if sys.contains("OLDER belief stale") && lost.swap(false, SeqCst) {
+                        return;
+                    }
                     let verdict = if sys.contains("OLDER belief stale") {
                         json!({ "verdict": if said.contains("Lyon") && said.contains("moved") { "SUPERSEDES" } else { "INDEPENDENT" }, "why": "it moved" })
                     } else if sys.contains("REFUTE") {
@@ -85,7 +92,7 @@ fn model() -> Model {
             });
         }
     });
-    Model { url, down, put }
+    Model { url, down, lose, put }
 }
 
 /// A way to the database that can be cut.
@@ -398,7 +405,9 @@ fn the_daily_clean_up_finds_what_went_stale_and_what_was_never_checked() {
     drop(srv);
     c.batch_execute("DELETE FROM jobs; UPDATE saves SET state = 'filed', result = '{\"prejudge\":\"unavailable\"}' WHERE state = 'split'").unwrap();
     w.age();
+    w.model.lose.store(true, SeqCst);
     let out = w.run(&["__worker", "--cleanup"]);
+    assert!(!w.model.lose.load(SeqCst), "nothing was asked: {out}");
     assert!(out.contains("1 found stale") && out.contains("1 saves checked late, 1 of them split"), "{out}");
     assert_eq!(w.sql("SELECT count(*) FROM edges WHERE kind = 'supersedes'"), 1);
     assert!(w.sql("SELECT count(*) FROM edges WHERE kind = 'analogous'") > 0, "{out}");

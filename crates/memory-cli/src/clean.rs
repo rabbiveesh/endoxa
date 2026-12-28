@@ -27,6 +27,8 @@ const WEEK: u64 = 7 * 86_400;
 const DAYS: i32 = 30;
 /// It stops by itself after this long, and goes on the next day.
 const LONGEST: Duration = Duration::from_secs(2 * 3600);
+/// Pauses before the judge is asked again. One that stays away longer than these is left until the next day.
+const JUDGE_WAITS: [u64; 4] = [2, 10, 60, 300];
 /// A lookup slower than this means the database has better things to do.
 const SLOW: Duration = Duration::from_secs(1);
 
@@ -154,8 +156,11 @@ fn clean(q: &dyn Queue, dir: &Path, did: &mut Did) -> Result<(), String> {
             if did.pairs >= PAIRS || start.elapsed() > LONGEST {
                 break 'sweep;
             }
-            if !sweep(&*store, &*side, dir, &id, did)? {
-                return Err("the judge didn't answer".into());
+            // A call can get lost. What was judged is on record, so only the rest is asked again.
+            let mut waits = JUDGE_WAITS.iter();
+            while !sweep(&*store, &*side, dir, &id, did)? {
+                let Some(secs) = waits.next() else { return Err("the judge didn't answer".into()) };
+                std::thread::sleep(Duration::from_secs(*secs));
             }
             did.swept += 1;
             at["swept"] = json!(seq);
