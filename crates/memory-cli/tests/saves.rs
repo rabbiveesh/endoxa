@@ -380,7 +380,7 @@ fn a_new_machine_knows_what_the_last_one_did() {
     std::thread::sleep(Duration::from_millis(1500));
     assert!(w.run(&["world", "list"]).contains("brass"));
     let stats = w.run(&["stats"]);
-    assert!(stats.contains("answered") && stats.contains("the database"), "{stats}");
+    assert!(stats.contains("answered") && stats.contains("the database") && stats.contains("for the query's vector p50"), "{stats}");
 }
 
 #[test]

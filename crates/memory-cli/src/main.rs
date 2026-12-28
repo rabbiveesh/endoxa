@@ -546,7 +546,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     hooks::end::surface_loose_ends(); // what the last session on this branch left open
     worker::maybe_kick_promote(&dir); // merged branches → canon, in the background
     let scopes = active_scopes();
-    let RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine, no_vector } =
+    let RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine, no_vector, spent } =
         match recall_core(&dir, scopes.clone(), &query, limit, None) {
             Ok(r) => r,
             Err(RecallMiss::NoStore | RecallMiss::Busy) => {
@@ -573,7 +573,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
         };
     ev.set("mode", if lexical { "lexical" } else { "semantic" });
     ev.set("dropped", dropped);
-    note_embedder(&mut ev, no_vector);
+    note_embedder(&mut ev, no_vector, spent);
     note_floor(&mut ev, floor, floored, best_below, &hits, &elsewhere);
     note_keyword(&mut ev, keyword, &lifted);
     let adj = sg.adjacency(&defeated);
@@ -727,8 +727,13 @@ fn keyword_share() -> f32 {
     load_settings().recall.keyword.unwrap_or_else(|| memory_embed::Embedder::from_env().tuning().keyword).max(0.0)
 }
 
-/// Which model placed the query, or why none did.
-pub(crate) fn note_embedder(ev: &mut analytics::Event, no_vector: Option<&'static str>) {
+/// Which model placed the query, or why none did, and where the time went: `vector_ms` waiting for
+/// the model, `store_ms` reading the store. Zero on files, where the two aren't told apart.
+pub(crate) fn note_embedder(ev: &mut analytics::Event, no_vector: Option<&'static str>, spent: [u64; 2]) {
+    if spent[1] > 0 {
+        ev.set("vector_ms", spent[0]);
+        ev.set("store_ms", spent[1]);
+    }
     ev.set("embedder", memory_embed::Embedder::from_env().model());
     if let Some(why) = no_vector {
         ev.set("no_vector", why);
@@ -778,6 +783,8 @@ pub(crate) struct RecallOut {
     pub top_cosine: Option<f32>,
     /// Why the query has no vector, when it was matched on words alone.
     pub no_vector: Option<&'static str>,
+    /// Milliseconds spent on the query's vector and on reading an indexed store.
+    pub spent: [u64; 2],
     /// The floor in force (0 = off); when the whole list fell under it, how many hits that was
     /// and the best raw score among them.
     pub floor: f32,
@@ -818,6 +825,7 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
     let dropped = sg.content().filter(|b| defeated.contains(&b.id)).count();
     let settings = load_settings().recall;
     let keyword = keyword_share();
+    let indexed = ranks.is_some();
     // `raw` is each belief's plain cosine: the floor judges it, before the keyword share and the
     // confidence and branch weights below.
     let mut no_vector = None;
@@ -918,10 +926,11 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
     } else {
         elsewhere_hits(&mut reader, &g, &sg, &hits, &raw, floor, settings.elsewhere, keyword, clearance)
     };
+    let spent = if indexed { [reader.vector_time, reader.store_time].map(|t| (t.as_millis() as u64).max(1)) } else { [0, 0] };
     let lifted = if lexical || keyword == 0.0 { Vec::new() } else { hits.iter().filter(|h| !by_cosine.contains(&h.0)).map(|h| h.0.clone()).collect() };
     let keyword = if lexical { 0.0 } else { keyword };
     let top_cosine = hits.first().and_then(|h| raw.get(&h.0).copied());
-    Ok(RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine, no_vector })
+    Ok(RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine, no_vector, spent })
 }
 
 /// Beliefs outside the active scopes that answer this query better than anything in them:

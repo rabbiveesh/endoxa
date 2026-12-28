@@ -481,6 +481,8 @@ struct Group {
     first: Option<String>,
     last: Option<String>,
     recall_ms: Vec<u64>,
+    vector_ms: Vec<u64>, // of a recall from an indexed store: waiting for the query's vector
+    store_ms: Vec<u64>,  // ... and reading the store
     recalls: usize,
     zero: usize,
     lexical: usize,
@@ -731,6 +733,8 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
             "recall" => {
                 g.recalls += 1;
                 g.recall_ms.push(e["ms"].as_u64().unwrap_or(0));
+                g.vector_ms.extend(e["vector_ms"].as_u64());
+                g.store_ms.extend(e["store_ms"].as_u64());
                 if e["hits"].as_array().map(|a| a.is_empty()).unwrap_or(true) {
                     g.zero += 1;
                 }
@@ -851,6 +855,15 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
             pct(g.lexical, g.recalls),
             pct(g.requery, g.recalls)
         );
+        if !g.store_ms.is_empty() {
+            println!(
+                "  waiting   for the query's vector p50 {}ms p90 {}ms · for the store p50 {}ms p90 {}ms",
+                quantile(&mut g.vector_ms, 0.5),
+                quantile(&mut g.vector_ms, 0.9),
+                quantile(&mut g.store_ms, 0.5),
+                quantile(&mut g.store_ms, 0.9)
+            );
+        }
         let mean_rank = if g.from_hit == 0 { "–".into() } else { format!("{:.1}", g.rank_sum as f64 / g.from_hit as f64) };
         println!(
             "  drill     expanded after recall {} · {} expand(s): {} from a hit, {} deeper, {} cold · mean hit rank {mean_rank} · max depth {}",
