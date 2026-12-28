@@ -24,7 +24,9 @@ pub fn check(q: &dyn Queue, side: &dyn Side) -> Result<Value, String> {
         problems.push(format!("{unchecked} save(s) were filed unchecked, because Claude didn't answer. The clean-up checks them again."));
     }
 
-    let events: Vec<Value> = side.since(".events.jsonl", HOURS * 3600)?.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    // By each line's own time: an imported log's lines are all stored at the moment of the import.
+    let from = clean::now().saturating_sub(HOURS as u64 * 3600);
+    let events: Vec<Value> = side.since(".events.jsonl", HOURS * 3600)?.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter(|e| e["t"].as_u64().is_some_and(|t| t >= from)).collect();
     let of = |cmds: &[&str]| events.iter().filter(|e| e["via"] == "mcp" && cmds.iter().any(|c| e["cmd"] == *c)).collect::<Vec<_>>();
     let calls = of(&["recall", "accept", "expand", "ask", "rate"]);
     let away = calls.iter().filter(|e| e["busy"] == true).count();

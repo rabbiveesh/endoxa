@@ -392,7 +392,7 @@ fn the_daily_clean_up_finds_what_went_stale_and_what_was_never_checked() {
     for (day, claim) in [("01", "The unrelated shop is in Lyon."), ("02", "The unrelated shop moved to Paris."), ("03", "The unrelated garden is green.")] {
         std::fs::write(w.sb.store().join(format!("b_{day}.md")), format!("---\nid: b_{day}\nslug: shop-{day}\nscope: repo:widgets\nclaim:\n  kind: text\n  text: >-\n    {claim}\nprovenance:\n  txn_time: 2026-01-{day}T00:00:00Z\n---\n")).unwrap();
     }
-    std::fs::write(w.sb.store().join(".events.jsonl"), "{\"cmd\":\"recall\",\"t\":1}\n").unwrap();
+    std::fs::write(w.sb.store().join(".events.jsonl"), "{\"cmd\":\"recall\",\"via\":\"mcp\",\"ms\":343000,\"t\":1}\n").unwrap();
     let store = w.sb.store().display().to_string();
     assert!(w.run(&["db", "import", &store]).contains("imported 3 belief(s)"));
     assert!(w.run(&["db", "import", &store]).contains("imported 0 belief(s)"));
@@ -423,6 +423,7 @@ fn the_daily_clean_up_finds_what_went_stale_and_what_was_never_checked() {
     assert!(g.by_id("b_01").is_some() && g.content().count() == 3, "{}", g.content().count());
     let srv = w.start(&[]);
     let (out, err) = tool(srv.1, "status", json!({}));
+    assert!(out.contains("\"recalls\":0"), "an old recall that came with the import counts as recent: {out}");
     assert!(!err && out.starts_with("All is well."), "{out}");
     drop(srv);
     w.age();
