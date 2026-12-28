@@ -309,4 +309,29 @@
     display: flex;
     gap: 8px;
   }
+  @media (max-width: 820px) {
+    .scrim {
+      padding-top: 3vh;
+    }
+    .dlg {
+      padding: 12px 14px 14px;
+    }
+    .grid {
+      grid-template-columns: 1fr 1fr;
+    }
+    .neg {
+      padding-top: 12px;
+    }
+    .row,
+    footer {
+      flex-wrap: wrap;
+    }
+    footer .small {
+      flex-basis: 100%;
+    }
+    footer .btn {
+      flex: 1;
+      padding: 9px;
+    }
+  }
 </style>

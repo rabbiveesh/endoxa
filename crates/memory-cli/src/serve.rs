@@ -574,6 +574,8 @@ struct Lens {
     view: context::View,
     defeated: HashSet<String>,
     scopes: Vec<String>,
+    /// The live attacks on each belief that has any, by its id.
+    attacks: HashMap<String, Vec<String>>,
     all: bool,
     /// When reading in a world or at a past time: who is defeated in the normal reading (the
     /// default world, now), and which beliefs exist now. Rows whose status differs say so.
@@ -618,7 +620,9 @@ fn lens(r: &Req) -> Result<Lens, Resp> {
         Some(w) => view.graph.defeated_in(w),
         None => view.graph.defeated(),
     };
-    Ok(Lens { g, view, defeated, scopes, all, baseline, world, as_of })
+    let mut l = Lens { g, view, defeated, scopes, attacks: HashMap::new(), all, baseline, world, as_of };
+    l.attacks = attacks(&l);
+    Ok(l)
 }
 
 /// One edge, reified (its own edge-belief) or inline (in the source's frontmatter, as the corpora
@@ -672,15 +676,17 @@ fn slug_of(l: &Lens, id: &str) -> String {
     l.view.graph.by_id(id).or_else(|| l.g.by_id(id)).map(|b| b.slug.clone()).unwrap_or_else(|| id.to_string())
 }
 
-/// Live attacks on a current belief (an `attacks` edge whose source and edge are both current).
-fn attackers(l: &Lens, id: &str) -> Vec<String> {
-    let all = edges(l);
-    let verdict_on = |x: &str| all.iter().any(|e| e.object == x && e.kind == EdgeKind::Adjudicates && e.live(l) && !l.defeated.contains(e.subject));
-    all.iter()
-        .filter(|e| e.object == id && e.subject != id && e.kind == EdgeKind::Attacks && e.live(l) && !l.defeated.contains(e.subject))
-        .filter(|_| !verdict_on(id)) // an attack with a standing verdict is settled, not contested
-        .map(|e| e.subject.to_string())
-        .collect()
+/// Live attacks (an `attacks` edge whose source and edge are both current), by what they attack.
+/// Worked out once for a whole read: a list asks about every belief in the store.
+fn attacks(l: &Lens) -> HashMap<String, Vec<String>> {
+    let live: Vec<E> = edges(l).into_iter().filter(|e| e.live(l) && !l.defeated.contains(e.subject)).collect();
+    // an attack with a standing verdict is settled, not contested
+    let ruled: HashSet<&str> = live.iter().filter(|e| e.kind == EdgeKind::Adjudicates).map(|e| e.object.as_str()).collect();
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for e in live.iter().filter(|e| e.kind == EdgeKind::Attacks && e.subject != e.object && !ruled.contains(e.object.as_str())) {
+        out.entry(e.object.clone()).or_default().push(e.subject.to_string());
+    }
+    out
 }
 
 fn row(l: &Lens, b: &Belief, branch_info: &HashMap<String, (f32, &'static str)>) -> Value {
@@ -695,7 +701,7 @@ fn row(l: &Lens, b: &Belief, branch_info: &HashMap<String, (f32, &'static str)>)
         .get(&b.id)
         .map(|cs| cs.iter().map(|c| json!({ "branch": c.branch, "by": c.by, "by_slug": slug_of(l, &c.by), "kind": c.kind.as_str() })).collect())
         .unwrap_or_default();
-    let attacked = !defeated && !attackers(l, &b.id).is_empty();
+    let attacked = !defeated && l.attacks.contains_key(&b.id);
     json!({
         "id": b.id, "slug": b.slug, "claim": b.claim,
         "scope": crate::belief_scope(b), "also_in": b.also_in,
@@ -777,6 +783,8 @@ fn api_context(s: &Server, r: &Req) -> Resp {
 }
 
 fn api_beliefs(r: &Req) -> Resp {
+    memory_store::within(READ_WITHIN);
+    let Some(_turn) = crate::backlog::turn() else { return busy(None, NOT_READ) };
     let l = match lens(r) {
         Ok(l) => l,
         Err(e) => return e,
@@ -914,8 +922,7 @@ fn why(l: &Lens, b: &Belief) -> String {
             parts.push(format!("Changed on ⎇ {} by {}; it holds here until that branch merges.", c.branch, slug_of(l, &c.by)));
         }
     }
-    let att = attackers(l, &b.id);
-    if !att.is_empty() {
+    if let Some(att) = l.attacks.get(&b.id) {
         parts.push(format!("Contested: attacked by {} with no verdict yet.", att.iter().map(|a| slug_of(l, a)).collect::<Vec<_>>().join(", ")));
     }
     let beaten: Vec<String> = defeaters.iter().filter(|(_, s)| l.defeated.contains(s)).map(|(_, s)| slug_of(l, s)).collect();

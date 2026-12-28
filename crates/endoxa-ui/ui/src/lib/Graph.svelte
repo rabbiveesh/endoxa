@@ -8,9 +8,12 @@
 
   let width = $state(640);
   // Drawn at the panel's own width, so text stays at reading size instead of scaling down.
-  let W = $derived(Math.max(560, width - 28));
-  let NW = $derived(Math.min(220, Math.round(W * 0.27))); // side node width
-  let CW = $derived(Math.min(250, Math.round(W * 0.3))); // center node width
+  // Too narrow for three columns (a phone), it reads downwards: what points at it above, what it
+  // points at below.
+  let tall = $derived(width < 480);
+  let W = $derived(Math.max(280, width - 28));
+  let NW = $derived(tall ? Math.floor((W - 44) / 2) : Math.min(220, Math.round(W * 0.27))); // side node width
+  let CW = $derived(tall ? Math.min(300, W - 40) : Math.min(250, Math.round(W * 0.3))); // center node width
   let chars = $derived(Math.floor((NW - 20) / 6.3));
   const ROW = 82;
   const COLOR = {
@@ -75,27 +78,36 @@
   let mainH = $derived(Math.max(side.in.length + side.out.length ? 200 : 150, Math.max(side.in.length, side.out.length) * ROW + 40));
   let perRow = $derived(Math.max(1, Math.floor((W - 16) / (NW + 14))));
   const ROWB = 92;
-  let H = $derived(mainH + (side.both.length ? Math.ceil(side.both.length / perRow) * ROWB + 30 : 0));
-  const y = (i, len) => mainH / 2 + (i - (len - 1) / 2) * ROW;
+  const rows = (list) => (list.length ? Math.ceil(list.length / perRow) * ROWB + 30 : 0);
+  const y = (i, len) => cy + (i - (len - 1) / 2) * ROW;
 
   let centerLines = $derived(wrap(b.claim, Math.floor((CW - 24) / 7), 5));
   let cH = $derived(centerLines.length * 16 + 34);
   let cx = $derived(W / 2 - CW / 2);
+  let cy = $derived(tall ? rows(side.in) + cH / 2 + 10 : mainH / 2); // the center node's middle
+  let outTop = $derived(cy + cH / 2); // where the rows of `out` start, when tall
+  let bothTop = $derived(tall ? outTop + rows(side.out) : mainH);
+  let H = $derived(bothTop + rows(side.both) + (tall ? 10 : 0));
 
   // Position of a node: [x, y-center].
   function pos(n, i, list) {
-    if (n.dir === 'both') {
+    if (tall || n.dir === 'both') {
+      const top = n.dir === 'both' ? bothTop + 30 : n.dir === 'in' ? 0 : outTop + 30;
       const row = Math.floor(i / perRow);
       const inRow = Math.min(perRow, list.length - row * perRow);
       const span = inRow * NW + (inRow - 1) * 14;
-      return [W / 2 - span / 2 + (i % perRow) * (NW + 14), mainH + 30 + row * ROWB + ROWB / 2 - 10];
+      return [W / 2 - span / 2 + (i % perRow) * (NW + 14), top + row * ROWB + ROWB / 2 - 10];
     }
     return [n.dir === 'in' ? 8 : W - 8 - NW, y(i, list.length)];
   }
 
   function path(n, i, list) {
     const [nx, ny] = pos(n, i, list);
-    const cy = mainH / 2;
+    if (tall && n.dir !== 'both') {
+      const x = nx + NW / 2, half = (wrap(n.other.claim, chars).length * 15 + 26) / 2;
+      const [x1, y1, x2, y2] = n.dir === 'in' ? [x, ny + half, W / 2, cy - cH / 2] : [W / 2, cy + cH / 2, x, ny - half];
+      return `M${x1},${y1} C${x1},${y1 + 25} ${x2},${y2 - 25} ${x2},${y2}`;
+    }
     if (n.dir === 'in') {
       const x1 = nx + NW, x2 = cx;
       return `M${x1},${ny} C${x1 + 50},${ny} ${x2 - 50},${cy} ${x2},${cy}`;
@@ -150,11 +162,11 @@
     {/each}
 
     <g class={['center', { defeated: b.status === 'defeated' }]}>
-      <rect x={cx} y={mainH / 2 - cH / 2} width={CW} height={cH} rx="10" />
-      <circle cx={cx + 13} cy={mainH / 2 - cH / 2 + 14} r="4" class={`dot ${b.status}`} />
-      <text x={cx + 23} y={mainH / 2 - cH / 2 + 18} class="slug">{b.status}</text>
+      <rect x={cx} y={cy - cH / 2} width={CW} height={cH} rx="10" />
+      <circle cx={cx + 13} cy={cy - cH / 2 + 14} r="4" class={`dot ${b.status}`} />
+      <text x={cx + 23} y={cy - cH / 2 + 18} class="slug">{b.status}</text>
       {#each centerLines as l, j (j)}
-        <text x={cx + 12} y={mainH / 2 - cH / 2 + 36 + j * 16} class="ctext">{l}</text>
+        <text x={cx + 12} y={cy - cH / 2 + 36 + j * 16} class="ctext">{l}</text>
       {/each}
     </g>
   </svg>

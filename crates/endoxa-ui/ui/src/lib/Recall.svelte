@@ -480,4 +480,46 @@
     margin-top: 14px;
     font-size: 13px;
   }
+  @media (max-width: 820px) {
+    /* The recent recalls go under the search, and the page scrolls as one. */
+    .rc {
+      display: flex;
+      flex-direction: column-reverse;
+      justify-content: flex-end;
+      overflow: auto;
+    }
+    aside {
+      border-right: 0;
+      border-top: 1px solid var(--line);
+      overflow: visible;
+    }
+    .main {
+      overflow: visible;
+      padding: 14px 14px 24px;
+    }
+    .search,
+    .summary,
+    .worldpick,
+    .rate {
+      flex-wrap: wrap;
+    }
+    .search .btn {
+      flex: 1;
+      padding: 9px;
+    }
+    .hit {
+      grid-template-columns: 20px minmax(0, 1fr);
+    }
+    .labels {
+      grid-column: 2;
+      max-width: none;
+      justify-content: flex-start;
+    }
+    .lb {
+      padding: 5px 11px;
+    }
+    .claim {
+      overflow-wrap: anywhere;
+    }
+  }
 </style>

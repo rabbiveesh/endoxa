@@ -20,6 +20,15 @@
   let grounding = $state('');
   let ruledOut = $state('any'); // any | only | hide
   let text = $state('');
+  let filters = $state(false); // on a narrow screen: the sidebar, in the list's place
+
+  // A store can hold thousands, so the list is drawn as it is scrolled.
+  const PAGE = 200;
+  let drawn = $state(PAGE);
+  function onScroll(e) {
+    const el = e.currentTarget;
+    if (drawn < shown.length && el.scrollTop + el.clientHeight > el.scrollHeight - 800) drawn += PAGE;
+  }
 
   $effect(() => {
     const o = lens();
@@ -144,6 +153,7 @@
     untrack(() => {
       const changed = lastSig && sig !== lastSig;
       lastSig = sig;
+      if (changed) drawn = PAGE;
       if (changed && app.sel && !shown.some((b) => b.slug === app.sel || b.id === app.sel)) go('library', {});
     });
   });
@@ -152,15 +162,17 @@
     if (!['ArrowDown', 'ArrowUp', 'j', 'k'].includes(e.key) || e.target.closest('input, select, textarea')) return;
     e.preventDefault();
     const i = shown.findIndex((b) => b.slug === app.sel || b.id === app.sel);
-    const next = shown[Math.max(0, Math.min(shown.length - 1, i + (e.key === 'ArrowDown' || e.key === 'j' ? 1 : -1)))];
-    if (next) pick(next);
+    const at = Math.max(0, Math.min(shown.length - 1, i + (e.key === 'ArrowDown' || e.key === 'j' ? 1 : -1)));
+    if (at >= drawn) drawn = at + PAGE;
+    if (shown[at]) pick(shown[at]);
   }
 </script>
 
 <svelte:window onkeydown={onListKey} />
 
-<div class="lib">
+<div class={['lib', { filters, open: !!app.sel }]}>
   <aside>
+    <button class="btn primary narrow done" onclick={() => (filters = false)}>Show {shown.length} {shown.length === 1 ? 'memory' : 'memories'}</button>
     <div class="group">
       <h4 class="section-h">Reading</h4>
       <div class="seg">
@@ -257,6 +269,7 @@
 
   <section class="list">
     <div class="tabs">
+      <button class="narrow" onclick={() => (filters = true)}>☰ Filters</button>
       <button class={{ on: tab === 'beliefs' }} onclick={() => (tab = 'beliefs')}>Beliefs</button>
       <button onclick={() => (tab = 'leads')}>Open leads <span class={['n', { on: tab === 'leads' }]}>{counts.leads}</span></button>
       <button onclick={() => (tab = 'recent')}>Recent <span class={['n', { on: tab === 'recent' }]}>{counts.recent}</span></button>
@@ -281,7 +294,7 @@
         <div class="muted">{counts.differs} {counts.differs === 1 ? 'memory reads' : 'memories read'} differently than {app.asOf ? 'now' : `in ${defaultWorld}`}.{#if counts.differs && tab !== 'differs'} <button class="link" onclick={() => (tab = 'differs')}>Show them</button>{/if}</div>
       </div>
     {/if}
-    <div class="items">
+    <div class="items" onscroll={onScroll}>
       {#if loading && !rows.length}
         <div class="empty">Loading…</div>
       {:else if err}
@@ -291,7 +304,7 @@
           {#if tab === 'leads' && !active.length}No open leads. Leads come from plans (<span class="mono">mem plan</span>) or from memories marked lead or hypothesis.{:else if active.length}Nothing matches {active.map((a) => a.label).join(' + ')}. <button class="link" onclick={clearAll}>Clear filters</button>{:else}Nothing matches.{/if}
         </div>
       {:else}
-        {#each shown as b (b.id)}
+        {#each shown.slice(0, drawn) as b (b.id)}
           <button class={['item', { sel: app.sel === b.slug || app.sel === b.id, dim: b.status === 'defeated' }]} onclick={() => pick(b)}>
             <div class="top">
               <span class="status {b.status}" title={b.status}></span>
@@ -533,5 +546,57 @@
     min-height: 0;
     overflow: auto;
     background: var(--panel);
+  }
+  .narrow {
+    display: none;
+  }
+  @media (max-width: 1040px) {
+    .lib {
+      grid-template-columns: 210px minmax(0, 1fr) minmax(0, 1.1fr);
+    }
+  }
+  /* One thing at a time: the list, or its filters, or the open memory. */
+  @media (max-width: 820px) {
+    .lib {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: minmax(0, 1fr);
+    }
+    .lib > aside,
+    .lib > .insp,
+    .lib.filters > .list,
+    .lib.open > .list {
+      display: none;
+    }
+    .lib.filters:not(.open) > aside,
+    .lib.open > .insp {
+      display: block;
+    }
+    aside,
+    .list {
+      border-right: 0;
+    }
+    .narrow {
+      display: block;
+    }
+    .done {
+      width: 100%;
+      margin-bottom: 14px;
+      padding: 9px;
+    }
+    .tabs {
+      flex-wrap: wrap;
+    }
+    .tabs .spacer {
+      display: none;
+    }
+    .filter {
+      width: 100%;
+      margin-top: 6px;
+    }
+    .row,
+    .check {
+      padding-top: 8px;
+      padding-bottom: 8px;
+    }
   }
 </style>

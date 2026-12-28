@@ -230,6 +230,25 @@
     display: flex;
     gap: 6px;
   }
+  @media (max-width: 820px) {
+    .head {
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .statusline {
+      flex-wrap: wrap;
+    }
+    .statusline .mono,
+    .eclaim {
+      overflow-wrap: anywhere;
+    }
+    .edge {
+      flex-wrap: wrap;
+    }
+    .eclaim {
+      flex-basis: 80%;
+    }
+  }
   .actions .btn {
     font-size: 12.5px;
     padding: 4px 9px;
