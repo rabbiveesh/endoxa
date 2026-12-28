@@ -335,6 +335,10 @@ pub struct Belief {
     /// ISO-8601 transaction time (when recorded). Lexically ordered. Lets the judge only
     /// propose supersedes from the genuinely-newer belief.
     pub txn_time: String,
+    /// What it was made from (`derived_from`, the first). For a promoted memory, its branch original.
+    pub derived_from: Option<Id>,
+    /// When the original of a copy was recorded, once looked up ([`Graph::date_copies`]); else empty.
+    pub first_said: String,
     /// Bitemporal validity window: when the claim was true IN THE WORLD, as opposed to when
     /// we recorded it (`txn_time`). ISO dates, lexically ordered; either bound may be absent
     /// (`valid_time: null` → both None = "no dated validity claimed"). A belief with
@@ -354,6 +358,12 @@ pub struct Belief {
 }
 
 impl Belief {
+    /// When this was first claimed. Compare two beliefs' ages by this, never by `txn_time`: promoting a
+    /// June memory in December records a copy dated December, which looked newer than its own correction.
+    pub fn said(&self) -> &str {
+        if self.first_said.is_empty() { &self.txn_time } else { &self.first_said }
+    }
+
     /// Was this claim — per its declared validity window — true of the world at `date`?
     /// (ISO date or datetime; only date parts are compared.) A belief with no window claims
     /// no dated validity → true. This is the bitemporal second axis: `as_of` answers "did we
@@ -397,6 +407,7 @@ impl Belief {
         let mut section = String::new();
         let mut collecting_claim = false;
         let mut pending_edge_kind: Option<EdgeKind> = None;
+        let mut in_derived = false; // inside provenance's `derived_from:` list
         let (mut rel_kind, mut rel_subj, mut rel_obj) =
             (None::<EdgeKind>, String::new(), String::new());
         let (mut def_sev, mut def_fc, mut def_rw) =
@@ -502,6 +513,13 @@ impl Belief {
                     // `valid_time` nests one level deeper (start:/end: at indent 4); those two
                     // key names appear nowhere else under provenance, so flat matching is safe.
                     "provenance" => {
+                        if let Some(v) = trimmed.strip_prefix("- ") {
+                            if in_derived && b.derived_from.is_none() {
+                                b.derived_from = v.split_whitespace().next().map(String::from);
+                            }
+                        } else {
+                            in_derived = trimmed == "derived_from:";
+                        }
                         if let Some(v) = trimmed.strip_prefix("txn_time:") {
                             b.txn_time = v.trim().to_string();
                         } else if let Some(v) = trimmed.strip_prefix("start:") {
@@ -725,6 +743,22 @@ impl Graph {
             slug_index.insert(b.slug.clone(), i);
         }
         Graph { beliefs, id_index, slug_index }
+    }
+
+    /// Copies (promoted memories) whose original's date isn't known yet, with that original.
+    pub fn undated_copies(&self) -> Vec<Id> {
+        self.beliefs.iter().filter(|b| b.relation.is_none() && b.first_said.is_empty()).filter_map(|b| b.derived_from.clone()).collect()
+    }
+
+    /// Give each copy the date of its original, found in `from`. Only a belief with the very same claim
+    /// is a copy: one that was worked out from another is as new as it says.
+    pub fn date_copies(&mut self, from: &Graph) {
+        for b in &mut self.beliefs {
+            let of = b.derived_from.as_ref().and_then(|id| from.by_id(id));
+            if let Some(o) = of.filter(|o| o.claim == b.claim && !o.said().is_empty() && o.said() < b.said()) {
+                b.first_said = o.said().to_string();
+            }
+        }
     }
 
     pub fn load_dir(dir: &Path) -> std::io::Result<Graph> {
@@ -1025,6 +1059,24 @@ mod tests {
 
     fn content(id: &str, slug: &str) -> Belief {
         Belief { id: id.into(), slug: slug.into(), claim: format!("claim {slug}"), ..Belief::default() }
+    }
+
+    #[test]
+    fn a_promoted_copy_is_as_old_as_its_original() {
+        let md = |id: &str, claim: &str, txn: &str, from: &str| {
+            Belief::parse(&format!("---\nid: {id}\nslug: {id}\nclaim:\n  kind: text\n  text: >-\n    {claim}\nprovenance:\n  txn_time: {txn}\n  refs:\n    - hinted_by:b_x\n  derived_from:{from}\n---\n")).unwrap()
+        };
+        let mut g = Graph::from_beliefs(vec![
+            md("b_june", "It is open.", "2026-06-01T00:00:00Z", " []"),
+            md("b_copy", "It is open.", "2026-12-01T00:00:00Z", "\n    - b_june"),
+            md("b_drawn", "So it needs work.", "2026-12-02T00:00:00Z", "\n    - b_june"),
+        ]);
+        assert_eq!(g.undated_copies(), ["b_june", "b_june"]);
+        assert_eq!(g.by_id("b_copy").unwrap().said(), "2026-12-01T00:00:00Z");
+        g.date_copies(&Graph::from_beliefs(g.iter().cloned().collect()));
+        assert_eq!(g.by_id("b_copy").unwrap().said(), "2026-06-01T00:00:00Z");
+        assert_eq!(g.by_id("b_copy").unwrap().txn_time, "2026-12-01T00:00:00Z");
+        assert_eq!(g.by_id("b_drawn").unwrap().said(), "2026-12-02T00:00:00Z", "a conclusion is as new as it says");
     }
 
     #[test]

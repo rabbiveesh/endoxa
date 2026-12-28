@@ -1776,10 +1776,11 @@ fn cmd_consolidate(limit: usize, fg: bool) {
 /// commit what they propose. `Ok((targets, new_edges, review_candidates))`; `Err` only on a hard
 /// failure (the embedding backend is down). Progress goes to stderr — the worker's log.
 fn consolidate_pass(dir: &PathBuf, scopes: &[String], limit: usize) -> Result<(usize, usize, usize), String> {
-    let g = match memory_store::load(dir) {
+    let mut g = match memory_store::load(dir) {
         Ok(g) => g,
         Err(_) => return Ok((0, 0, 0)),
     };
+    memory_store::date_copies(&*memory_store::open(dir), &mut g)?;
     let sg = strict_graph(&g, scopes);
     let content: Vec<&Belief> = sg.content().collect();
     if content.is_empty() {
@@ -1830,7 +1831,8 @@ pub(crate) fn link_one(dir: &std::path::Path, id: &str) -> Result<usize, String>
     let Some(new) = own.by_id(id) else { return Ok(0) };
     let scopes = worker::place_of(dir, new);
     let scope = context::stored_scope(store.scopes()?, &scopes);
-    let (g, vectors) = store.near(&scope, emb.model(), id, 24)?;
+    let (mut g, vectors) = store.near(&scope, emb.model(), id, 24)?;
+    memory_store::date_copies(&*store, &mut g)?;
     if !vectors.contains_key(id) {
         return Err("not embedded yet".into());
     }
@@ -1904,7 +1906,7 @@ will be handled without saying it was delivered or dropped, or if the newer one 
 {\"main_point\":\"<one sentence>\",\"verdict\":\"KEEP\"|\"MISLEADING\",\"why\":\"<12 words>\"}";
 
 fn sweep_ask(model: &str, sys: &str, older: &Belief, newer: &Belief, stale_word: &str) -> Option<SweepVerdict> {
-    let day = |b: &Belief| if b.txn_time.len() >= 10 { b.txn_time[..10].to_string() } else { "?".into() };
+    let day = |b: &Belief| if b.said().len() >= 10 { b.said()[..10].to_string() } else { "?".into() };
     let u = format!("OLDER ({}): {}\n\nNEWER ({}): {}", day(older), older.claim, day(newer), newer.claim);
     match memory_embed::chat_json(&memory_embed::Ollama::from_env().url, model, sys, &u) {
         Ok(v) => Some(SweepVerdict {
@@ -1948,7 +1950,8 @@ pub(crate) fn sweep_models() -> (String, String) {
 pub fn sweep_pass(dir: &PathBuf, scopes: &[String], limit: usize, threshold: Option<f32>, dry: bool, replay_ledger: bool) -> Result<SweepPassResult, String> {
     // The embedding model's own bar, unless one is given.
     let threshold = threshold.unwrap_or(memory_embed::Embedder::from_env().tuning().near);
-    let g = memory_store::load(dir).map_err(|_| "No memories yet.".to_string())?;
+    let mut g = memory_store::load(dir).map_err(|_| "No memories yet.".to_string())?;
+    memory_store::date_copies(&*memory_store::open(dir), &mut g)?;
     let sg = strict_graph(&g, scopes);
     let defeated = sg.defeated();
     let content: Vec<&Belief> = sg.content().collect();
@@ -1980,6 +1983,7 @@ pub fn sweep_pass(dir: &PathBuf, scopes: &[String], limit: usize, threshold: Opt
     // still skipped via the ledger, so no LLM cost is re-paid.)
     let watermark_key = format!("__scan_watermark__|{}", scopes.join("+"));
     let watermark = ledger.get(&watermark_key)
+        .filter(|v| v["rule"] == memory_consolidate::SWEEP_RULE)
         .filter(|v| {
             v.get("threshold").and_then(|x| x.as_f64()).map(|t| t as f32 <= threshold).unwrap_or(false)
         })
@@ -2094,7 +2098,7 @@ pub fn sweep_pass(dir: &PathBuf, scopes: &[String], limit: usize, threshold: Opt
         // only enumerate pairs involving beliefs newer than this moment.
         let newest = sg.content().map(|b| b.txn_time.clone()).max().unwrap_or_default();
         if !newest.is_empty() {
-            ledger.insert(watermark_key.clone(), serde_json::json!({"at": newest, "threshold": threshold}));
+            ledger.insert(watermark_key.clone(), serde_json::json!({"at": newest, "threshold": threshold, "rule": memory_consolidate::SWEEP_RULE}));
             persist(&ledger);
         }
     }
