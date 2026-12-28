@@ -33,7 +33,7 @@ primary_region = "iad"
   [http_service.concurrency]
     type = "requests"
     # Calls at once before Fly wakes another server. A server runs out of CPU long before it runs out of room:
-    # 20 sessions saving non-stop (Dec 28) were only 6 to 8 calls at once, and used twice what one server may.
+    # 20 sessions saving non-stop (Dec 28) were only 6 to 8 calls at once, and used three to four times what one server may.
     soft_limit = 4
     hard_limit = 400
 

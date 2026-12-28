@@ -23,6 +23,11 @@ struct Model {
     put: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
 }
 
+/// The parts of one no longer do.
+fn packs(claim: &str) -> bool {
+    claim.contains("bundle") && !claim.ends_with("One.")
+}
+
 fn model() -> Model {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
@@ -82,7 +87,7 @@ fn model() -> Model {
                     } else if said.starts_with("A: ") {
                         json!({ "relation": "supports", "confidence": "strong", "rationale": "same thing" })
                     } else {
-                        json!({ "single_claim": !claim.contains("bundle"), "claims": if claim.contains("bundle") { json!([format!("{claim} One."), format!("{claim} Two.")]) } else { json!([]) },
+                        json!({ "single_claim": !packs(&claim), "claims": if packs(&claim) { json!([format!("{claim} One."), format!("{claim} Two.")]) } else { json!([]) },
                                 "reason": "two things", "scopes": ["repo"], "aspects": { "kind": "finding" } })
                     };
                     json!({ "message": { "content": verdict.to_string() } })
@@ -288,9 +293,13 @@ fn a_bundle_is_filed_in_parts_when_nobody_returns_to_it() {
     let id = out.split('"').nth(1).unwrap().to_string();
     let (out, err) = tool(srv.1, "remember", json!({ "claim": "The right half is red.", "repo": "dana/widgets", "split_of": id }));
     assert!(!err, "{out}");
-    w.until("parts", CLAIMS, 3);
+    // This one's does too, but doesn't say what it belongs to.
+    assert!(save(srv.1, "The upper bundle.").1);
+    let (out, err) = tool(srv.1, "remember", json!({ "claim": "The upper bundle. One.", "repo": "dana/widgets", "evidence": "Seen today." }));
+    assert!(!err, "{out}");
+    w.until("parts", CLAIMS, 5);
     w.until("jobs", "SELECT count(*) FROM jobs", 0);
-    assert_eq!(w.sql(CLAIMS), 3, "two parts of the left one, and what the author sent of the right one");
+    assert_eq!(w.sql(CLAIMS), 5, "two parts of the left one, what the author sent of the right one, and each part of the upper one once");
     assert!(save(srv.1, "The left bundle.").0.contains("Stored, but not filed yet"));
 }
 

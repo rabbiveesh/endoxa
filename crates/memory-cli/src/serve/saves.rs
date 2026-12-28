@@ -67,6 +67,7 @@ pub fn request(v: &Value, author: Author, ctx: Option<crate::context::Context>) 
         ctx,
         at: None,
         must_judge: false,
+        part: false,
     })
 }
 
@@ -274,6 +275,7 @@ fn file_parts(save: &Save, verdict: &Value, whole_id: Option<&str>, must_judge: 
         // What it replaced, it replaced as a whole. Which part does so now is a guess, so all do.
         req.keep_bundle = true;
         req.must_judge = must_judge;
+        req.part = true;
         let mut ev = event(&sent);
         ev.set("save", save.id);
         ev.set("part", true);

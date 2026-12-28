@@ -239,6 +239,7 @@ fn cmd_remember(
         ctx: None,
         at: None,
         must_judge: false,
+        part: false,
     };
     match remember_core(req, &mut ev) {
         Ok(out) => {
@@ -327,6 +328,9 @@ pub(crate) struct RememberReq {
     pub at: Option<String>,
     /// Without a verdict from the judge, don't store it (`Unjudged`). Otherwise it goes in unchecked.
     pub must_judge: bool,
+    /// One claim of a save that packed several, filed for its author. The same claim on file, whatever stands
+    /// under it, means the author came back with it after all.
+    pub part: bool,
 }
 
 #[derive(Debug)]
@@ -379,7 +383,7 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     // WHERE IT HOLDS: the author's --scope/--global tags, else the prejudge's pick, else here.
     let ctx = req.ctx.clone().unwrap_or_else(context::Context::detect);
     let mut tags = author_tags(&req, &ctx)?;
-    let RememberReq { claim, supersedes, refs, body, mut aspects, no_prejudge, keep_bundle, author, link, at, must_judge, .. } = req;
+    let RememberReq { claim, supersedes, refs, body, mut aspects, no_prejudge, keep_bundle, author, link, at, must_judge, part, .. } = req;
     let claim = claim.trim().to_string();
     if claim.is_empty() {
         return Err(RememberErr::Usage("remember needs a claim".into()));
@@ -417,7 +421,7 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     let txn = at.unwrap_or_else(iso_now);
     let id = content_id(&format!("{claim}|{txn}"));
     // A resumed save that finds its own id was cut off before it was finished: go through with it.
-    if let Some((id, slug, tags)) = on_file(&dir, &claim, &body, &tags, &ctx.tags())?.filter(|(had, ..)| !resumed || *had != id) {
+    if let Some((id, slug, tags)) = on_file(&dir, &claim, if part { "" } else { &body }, &tags, &ctx.tags())?.filter(|(had, ..)| !resumed || *had != id) {
         ev.set("again", true);
         ev.set("id", id.clone());
         let linked = if hints.is_empty() { 0 } else { consolidate(&dir, &id, &tags[0], ctx.tags(), &hints) };
