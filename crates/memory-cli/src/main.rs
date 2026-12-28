@@ -800,7 +800,7 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
     let _turn = backlog::STORE.enter(backlog::PATIENCE).ok_or(RecallMiss::Busy)?;
     let gather::Read { g, ranks, in_scope } = reader.read(limit).map_err(|e| {
         eprintln!("couldn't read the store: {e}");
-        RecallMiss::NoStore
+        if memory_store::url().is_some() { RecallMiss::Busy } else { RecallMiss::NoStore }
     })?;
     // scope-filter BEFORE resolving the frontier (gives branch divergence for free); other
     // branches come along softly, their defeats held back as contests
@@ -1130,7 +1130,7 @@ pub(crate) fn ask_core(dir: &std::path::Path, scopes: &[String], question: &str,
     let turn = backlog::STORE.enter(backlog::PATIENCE).ok_or(AskMiss::Busy)?;
     let gather::Read { g, ranks, in_scope } = reader.read(limit).map_err(|e| {
         eprintln!("couldn't read the store: {e}");
-        AskMiss::NoStore
+        if memory_store::url().is_some() { AskMiss::Busy } else { AskMiss::NoStore }
     })?;
     let sg = audience_filter(scoped_graph(&g, scopes), clearance);
 

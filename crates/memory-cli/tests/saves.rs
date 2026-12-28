@@ -341,7 +341,7 @@ fn a_lost_database_is_said_quickly() {
     let (out, err) = save(srv.1, "The widget is light.");
     assert!(err && (out.contains("NOT saved") || out.contains("may or may not")), "{out}");
     let (out, err) = tool(srv.1, "recall", json!({ "query": "widget", "repo": "dana/widgets" }));
-    assert!(err && !out.contains("Nothing on file"), "{out}");
+    assert!(err && out.contains("didn't look"), "{out}");
     assert!(t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
     line.mend();
     let (out, err) = save(srv.1, "The widget is light.");

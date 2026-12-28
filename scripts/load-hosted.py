@@ -308,6 +308,7 @@ def main():
         r = random.Random(n)
         time.sleep(r.uniform(0, a.pace))
         for i in range(r.randint(6, 20) // (3 if a.quick else 1)):
+            if time.time() > t0 + a.minutes * 60: return
             claim = f"Session{n} step{i} found that rule{r.randrange(10**6)} of the parser needs node{r.randrange(10**6)}."
             with lock: claims.append(claim)
             if not tell("save", "remember", {"claim": claim, "evidence": f"Seen in run {n}.{i}.", "repo": REPO}):

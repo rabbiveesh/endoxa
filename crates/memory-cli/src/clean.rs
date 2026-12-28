@@ -131,8 +131,9 @@ fn clean(q: &dyn Queue, dir: &Path, did: &mut Did) -> Result<(), String> {
     while q.backlog()?.open > 0 && start.elapsed() < Duration::from_secs(600) {
         std::thread::sleep(Duration::from_millis(500));
     }
+    // Without the embedding model the rest still has the vectors there are. The jobs that wait for it stay.
     if let Some(why) = backlog::embed_missing(dir) {
-        return Err(format!("embedding stopped: {why}"));
+        eprintln!("some memories have no vector yet: {why}");
     }
 
     let mut at: Value = side.read(NOTE)?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));

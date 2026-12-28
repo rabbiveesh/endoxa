@@ -569,7 +569,7 @@ struct Lens {
 
 fn lens(r: &Req) -> Result<Lens, Resp> {
     let dir = crate::store_dir();
-    let g = memory_store::load(&dir).map_err(|_| Resp::err(404, "no store yet"))?;
+    let g = memory_store::load(&dir).map_err(|_| no_store())?;
     let ctx = ctx_of(r);
     let world = world_of(r)?;
     let as_of = as_of(r);
@@ -789,7 +789,12 @@ fn api_beliefs(r: &Req) -> Resp {
     )
 }
 
-const NOT_READ: &str = "The memory server is busy and didn't look. This says nothing about what is on file. Try again in a minute.";
+const NOT_READ: &str = "The memory server is busy or its database is down, so it didn't look. This says nothing about what is on file. Try again in a minute.";
+
+/// The store couldn't be read: there is none yet, or its database isn't answering.
+fn no_store() -> Resp {
+    if memory_store::url().is_some() { busy(None, NOT_READ) } else { Resp::err(404, "no store yet") }
+}
 
 /// Too many calls at once: say so while the caller is still listening, and in the log.
 fn busy(ev: Option<&mut analytics::Event>, say: &str) -> Resp {
@@ -1100,7 +1105,7 @@ fn api_worlds(r: &Req) -> Resp {
     let Some(wf) = crate::worlds::load(&dir) else { return Resp::json(200, json!({ "worlds": [] })) };
     let g = match memory_store::load(&dir) {
         Ok(g) => g,
-        Err(_) => return Resp::err(404, "no store yet"),
+        Err(_) => return no_store(),
     };
     let ctx = ctx_of(r);
     let all = match r.query.get("reach").map(String::as_str) {
