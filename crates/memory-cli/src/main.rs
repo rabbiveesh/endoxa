@@ -1888,7 +1888,8 @@ fixed, a plan done or dropped, a state of things changed, a mistake corrected). 
 (test names, versions, causes, side remarks) don't keep it alive. \
 PARTLY if the main point still holds and only a detail, a step, a name or one item changed. A belief \
 that explains how something is built, how it works or how to do it, in several parts, is PARTLY when \
-one part changed. \
+one part changed. Deciding how, where or by whom something will be done doesn't do it: a belief that \
+something is missing, broken or wanted holds until the newer one says it was delivered or dropped. \
 INDEPENDENT if both can be true at once, if they merely overlap in topic, or if the newer one just adds \
 detail. When unsure, do not answer SUPERSEDES. Reply JSON: \
 {\"main_point\":\"<one sentence>\",\"verdict\":\"SUPERSEDES\"|\"PARTLY\"|\"INDEPENDENT\",\"why\":\"<12 words>\"}";
@@ -1898,7 +1899,8 @@ because retracting a still-true belief destroys information. Put the OLDER belie
 sentence: what it was saved to tell someone. Answer MISLEADING if the newer one says outright, or it \
 follows directly, that this main point is false today, even if side details of the older one still hold. \
 Answer KEEP if the main point still holds, if the older one describes several parts, steps or rules and \
-most of them still hold, or if the newer one is about something else. Reply JSON: \
+most of them still hold, if the newer one only decides how, where or by whom an open problem or wish \
+will be handled without saying it was delivered or dropped, or if the newer one is about something else. Reply JSON: \
 {\"main_point\":\"<one sentence>\",\"verdict\":\"KEEP\"|\"MISLEADING\",\"why\":\"<12 words>\"}";
 
 fn sweep_ask(model: &str, sys: &str, older: &Belief, newer: &Belief, stale_word: &str) -> Option<SweepVerdict> {
@@ -1924,11 +1926,15 @@ pub(crate) fn sweep_refute(model: &str, older: &Belief, newer: &Belief) -> Optio
     sweep_ask(model, REFUTE_SYS, older, newer, "MISLEADING")
 }
 
-/// The sweep's two judges. Independent refuter seam (V8 open item): proposer and refuter share one
-/// model's blind spots by default; `REFUTE_MODEL` (any provider ref) breaks the correlation.
+/// The sweep's two judges. A wrong verdict hides a live memory, so a stronger model than the proposer
+/// checks each one (few are proposed). Whoever picks a judge of their own gets it for both, unless
+/// `REFUTE_MODEL` says otherwise.
 pub(crate) fn sweep_models() -> (String, String) {
     let model = std::env::var("SWEEP_MODEL").unwrap_or_else(|_| memory_embed::background_judge());
-    let refute = std::env::var("REFUTE_MODEL").unwrap_or_else(|_| model.clone());
+    let refute = std::env::var("REFUTE_MODEL").unwrap_or_else(|_| {
+        let own = ["SWEEP_MODEL", "JUDGE_MODEL"].iter().any(|k| std::env::var_os(k).is_some());
+        if own { model.clone() } else { "claude:sonnet".into() }
+    });
     (model, refute)
 }
 
