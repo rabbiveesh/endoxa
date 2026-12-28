@@ -1,5 +1,7 @@
 // The viewer's only door to the store: the JSON API `mem serve` exposes. Same calls locally
-// and against a hosted store; a token (if any) rides in a cookie set by `/?token=`.
+// and against a hosted store; the sign-in there, or a token, rides in a cookie the page can't read.
+
+import { app } from './state.svelte.js';
 
 async function call(method, path, body) {
   const res = await fetch(`./api/${path}`, {
@@ -8,6 +10,7 @@ async function call(method, path, body) {
     body: body ? JSON.stringify(body) : undefined,
     credentials: 'same-origin',
   });
+  app.signedOut = res.status === 401;
   let data = null;
   try {
     data = await res.json();
@@ -39,5 +42,6 @@ export const api = {
   worlds: (o) => call('GET', `worlds?${qs(o)}`),
   saveWorld: (body) => call('POST', 'worlds', body),
   remember: (body) => call('POST', 'remember', body),
+  signOut: () => call('POST', 'signout'),
   rate: (body) => call('POST', 'rate', body),
 };

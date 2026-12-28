@@ -90,13 +90,16 @@ a hosted `mem serve` (`src/client.rs`): `remember`, `recall`, `expand`, `ask`, `
 ## MCP
 
 `/mcp` offers the same reads and writes to Claude as tools, and with `MEM_PUBLIC_URL` set it takes
-sign-ins with Google. See [hosting.md](../hosting.md).
+sign-ins with Google, for `/mcp` and for the viewer. See [hosting.md](../hosting.md).
 
 ## Safety
 
 - It binds to 127.0.0.1 by default. Any other host needs `MEM_SERVE_TOKEN`, sent as
   `Authorization: Bearer <token>`, or once as `/?token=…`, which sets an HttpOnly cookie.
   Tokens are compared in constant time.
+- On a hosted server a browser signs in with Google instead. Its session cookie is `SameSite=Lax`, because the way back
+  from Google is a cross-site navigation, so API calls that another site makes the browser send are refused
+  (`Sec-Fetch-Site`).
 - A POST whose `Origin` doesn't match `Host` is refused, so another site can't write into a
   local store through the browser.
 - Static paths never escape the bundle (`..` is refused).
@@ -120,7 +123,7 @@ sign-ins with Google. See [hosting.md](../hosting.md).
 
 `serve` (loopback?, which UI), `view` (list or detail, count, reach), and recall, remember and
 rate with `via: viewer`. A remember also logs the author kind, source, view and edge kind.
-`mem stats` prints a `viewer` line: page reads, recalls, memories written (with an edge), ratings.
+`mem stats` prints a `viewer` line: page reads, recalls, memories written (with an edge), ratings, sign-ins.
 
 ## Not yet
 

@@ -83,8 +83,8 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   cloud sessions. Six tools (recall, expand, ask, remember, rate, status; no delete), each a synthesized
   request to the viewer API's own handler with `X-Mem-Via: mcp`, so nothing about storage or ranking
   lives there. The caller names `repo` (`owner/name`) and
-  `branch`. `MEM_PUBLIC_URL` = hosted: Google sign-in for `MEM_ALLOWED_EMAILS`, our own OAuth server
-  (grants hashed in `.oauth.json`), and the worker consolidates each repo recently written to
+  `branch`. `MEM_PUBLIC_URL` = hosted: Google sign-in for `MEM_ALLOWED_EMAILS`, for the viewer (a session cookie) and for `/mcp` (our own OAuth
+  server), both hashed in `.oauth.json`, and the worker consolidates each repo recently written to
   (`worker::hosted_places`), since a server has no "here". With `MEM_IDLE_EXIT_SECS`
   it finishes due background work and exits when idle; the host wakes it on the next request. `Dockerfile` + `fly.toml` package it.
 - **A hosted store in Postgres** (`docs/design/hosted.md`): a save is committed to `saves` with a job, answered, and checked,
@@ -208,7 +208,8 @@ better instead of guessing, so **anything a change does that could matter must b
   - ask, forget.
   - scope (`mem scope rename|unrename`): `action`, `changed`, `memories` (how many moved), `replaced`.
   - mcp: any of the above from `/mcp` has `via: mcp`. A call refused before its tool ran is `mcp`
-    (`tool`, `refused`: repo|no_place). `signin` has `ok` and `why` (expired|declined|google|not_allowed).
+    (`tool`, `refused`: repo|no_place). `signin` has `ok` and `why` (expired|declined|google|not_allowed|store);
+    a browser's has `via: viewer`, and so has its `signout` (`ok`).
   - sleep (a hosted server stopping itself when idle): `up` (seconds it ran), `served` (requests that kept it up).
   - claude_signin (a hosted server signing in to the Claude API as its Fly machine, at startup): `ok`.
 - **Sessions and arms.** The session id comes from `MEM_SESSION`, else `CLAUDE_SESSION_ID`, else
@@ -231,6 +232,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - plan: leads filed, closings that asked for an outcome, resolutions by outcome
   - remember: count, prejudge rejected/unavailable %
   - mcp: calls by tool, refused calls, sign-ins
+  - viewer: page reads, recalls, asks, memories written, ratings, sign-ins
   - server: times it slept, hours awake
   - load: calls turned away busy, repeated saves, recalls by words only, memories embedded afterwards, model failures
   - embedder: recalls whose query got no vector, by why

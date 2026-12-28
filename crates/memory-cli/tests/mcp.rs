@@ -504,6 +504,68 @@ fn signing_in_with_google() {
 }
 
 #[test]
+fn a_browser_signs_in_to_the_viewer() {
+    let sb = Sandbox::new("mcp-viewer");
+    let h = hosted(&sb, &[]);
+    let p = h.srv.1;
+    let page = |path: &str, cookie: &str| http(p, "GET", path, &[("Accept", "text/html,*/*"), ("Cookie", cookie)], "");
+    let api = |cookie: &str, site: &str| http(p, "GET", "/api/beliefs?reach=all", &[("Cookie", cookie), ("Sec-Fetch-Site", site)], "").status;
+    let kv = |r: &Reply| r.headers["set-cookie"].split(';').next().unwrap().to_string();
+    let google = |email: &str| {
+        let go = http(p, "POST", "/signin", &[], "");
+        let (url, cookie) = (go.headers["location"].clone(), kv(&go));
+        assert!(go.status == 303 && url.starts_with("https://accounts.google.com/") && url.contains("oauth%2Fcallback"), "{url}");
+        let back = format!("/oauth/callback?state={}&code={email}%7C{}", param(&url, "state"), param(&url, "nonce"));
+        assert_eq!(page(&back, "").status, 400, "another browser can't finish it");
+        let end = page(&back, &cookie);
+        assert_eq!(page(&back, &cookie).status, 400, "or twice");
+        end
+    };
+
+    // Signed out: a page to sign in on, and a plain refusal for everything else.
+    let out = page("/", "");
+    assert!(out.status == 401 && out.text.contains("action=\"/signin\""), "{}", out.text);
+    assert_eq!((api("", "same-origin"), api("mem_session=nope", "same-origin")), (401, 401));
+
+    let eve = google("eve@example.com");
+    assert_eq!((eve.status, eve.headers.get("set-cookie")), (403, None));
+
+    let end = google("dana@example.com");
+    assert_eq!((end.status, end.headers["location"].as_str()), (303, "/"));
+    let set = &end.headers["set-cookie"];
+    assert!(set.contains("HttpOnly") && set.contains("SameSite=Lax"), "{set}");
+    let dana = kv(&end);
+    assert_eq!(page("/", &dana).status, 200);
+    assert_eq!((api(&dana, "same-origin"), api(&dana, "none")), (200, 200));
+    assert_eq!((api(&dana, "cross-site"), api(&dana, "same-site")), (401, 401), "another site can't use it");
+    assert_eq!(http(p, "GET", "/api/context", &[("Cookie", &dana)], "").json["signed_in"], true);
+    let evil = http(p, "POST", "/api/remember", &[("Cookie", &dana), ("Origin", "https://evil.example")], r#"{"claim":"x"}"#);
+    assert_eq!(evil.status, 401);
+    let secret = dana.split_once('=').unwrap().1;
+    assert_eq!(rpc(p, secret, "tools/list", json!({})).status, 401, "it doesn't open /mcp");
+    let saved = std::fs::read_to_string(sb.store().join(".oauth.json")).unwrap();
+    assert!(!saved.contains(secret) && !saved.contains("dana"), "{saved}");
+
+    // Signing out ends this browser's session and no other.
+    let phone = kv(&google("dana@example.com"));
+    assert_eq!(http(p, "POST", "/api/signout", &[("Cookie", &dana)], "").status, 200);
+    assert_eq!((api(&dana, "same-origin"), api(&phone, "same-origin")), (401, 200));
+
+    // A restart keeps sessions, and taking the address off the list ends them.
+    drop(h);
+    let h = hosted(&sb, &[]);
+    let status = |h: &Hosted| http(h.srv.1, "GET", "/api/beliefs?reach=all", &[("Cookie", &phone)], "").status;
+    assert_eq!(status(&h), 200);
+    drop(h);
+    assert_eq!(status(&hosted(&sb, &[("MEM_ALLOWED_EMAILS", "someone@example.com")])), 401);
+
+    let ok: Vec<bool> = events(&sb).iter().filter(|e| e["cmd"] == "signin" && e["via"] == "viewer").map(|e| e["ok"] == true).collect();
+    assert_eq!(ok, [false, true, true]);
+    let stats = sb.mem(&sb.root, &["stats"]);
+    assert!(stats.contains("2 sign-ins"), "{stats}");
+}
+
+#[test]
 fn a_replayed_refresh_token_or_a_dropped_address_ends_the_sign_in() {
     let sb = Sandbox::new("mcp-revoke");
     let file = sb.store().join(".oauth.json");
