@@ -91,10 +91,10 @@ pub struct Tuning {
 /// Calibrated on real recalls and sessions; the numbers are beside their uses.
 const NOMIC: Tuning = Tuning { floor: 0.62, keyword: 0.15, near: 0.80, same: 0.88, dup: 0.94, related: 0.55, prompt_bar: 0.70, failure_bar: 0.72, hook_bonus: 0.04, margin: 0.05 };
 
-/// Measured on made-up questions and sample memories (evals/embedding-models), not yet on real use: the
-/// floor is the best split of answerable from unanswerable questions, and the rest are the points that let
+/// Measured on made-up questions (evals/embedding-models), not yet on real use. The floor is from 59 mostly
+/// one- and two-word questions put to a real store; the rest, on sample memories, are the points that let
 /// through as much as nomic's do. `related` is extrapolated; nomic's lets 98 pairs in 100 through.
-const QWEN3: Tuning = Tuning { floor: 0.42, keyword: 0.15, near: 0.68, same: 0.83, dup: 0.92, related: 0.25, prompt_bar: 0.56, failure_bar: 0.60, hook_bonus: 0.06, margin: 0.10 };
+const QWEN3: Tuning = Tuning { floor: 0.40, keyword: 0.15, near: 0.68, same: 0.83, dup: 0.92, related: 0.25, prompt_bar: 0.56, failure_bar: 0.60, hook_bonus: 0.06, margin: 0.10 };
 
 const QWEN3_06B: &str = "@cf/qwen/qwen3-embedding-0.6b";
 

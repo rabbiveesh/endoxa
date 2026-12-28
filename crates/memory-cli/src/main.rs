@@ -547,7 +547,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     ev.set("mode", if lexical { "lexical" } else { "semantic" });
     ev.set("dropped", dropped);
     note_embedder(&mut ev, no_vector);
-    note_floor(&mut ev, floor, floored, best_below, &elsewhere);
+    note_floor(&mut ev, floor, floored, best_below, &hits, &elsewhere);
     note_keyword(&mut ev, keyword, &lifted);
     let adj = sg.adjacency(&defeated);
     let conf = StructuralConfidence::build(&sg, &defeated);
@@ -709,12 +709,14 @@ pub(crate) fn note_embedder(ev: &mut analytics::Event, no_vector: Option<&'stati
 }
 
 /// Log what the floor and the elsewhere pass did (ids and numbers only).
-pub(crate) fn note_floor(ev: &mut analytics::Event, floor: f32, floored: usize, best_below: Option<f32>, elsewhere: &[Hit]) {
+pub(crate) fn note_floor(ev: &mut analytics::Event, floor: f32, floored: usize, best_below: Option<f32>, hits: &[Hit], elsewhere: &[Hit]) {
     let r3 = |x: f32| (x as f64 * 1000.0).round() / 1000.0;
     ev.set("floor", r3(floor));
     ev.set("floored", floored);
     if let Some(b) = best_below {
         ev.set("below", r3(b));
+        // What stayed under the floor for holding every word asked for.
+        ev.set("worded", hits.iter().map(|h| h.0.clone()).collect::<Vec<_>>());
     }
     ev.set("elsewhere", elsewhere.iter().map(|h| h.0.clone()).collect::<Vec<_>>());
 }
@@ -753,6 +755,7 @@ pub(crate) struct RecallOut {
     /// and the best raw score among them.
     pub floor: f32,
     pub floored: usize,
+    /// The best cosine when it was under the floor. With hits, those were kept for holding every word asked for.
     pub best_below: Option<f32>,
 }
 
@@ -866,12 +869,20 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
     // hits one by one: with nomic, on 48 rated recalls, used and irrelevant hits sit at the same similarity
     // (a per-hit 0.62 cut dropped 30% of the useful hits along with 39% of the filler), while a
     // top under 0.62 was a miss 4 times in 5.
+    // Under it, a belief that holds every word asked for is still an answer: a one-word question sits far
+    // from any sentence ("physics" came to 0.26 with Qwen3, from a memory about just that). Those stay, alone.
+    let worded = |h: &Hit| keyword > 0.0 && memory_core::keyword::holds_all(&h.2, query);
+    let by_words: Vec<Hit> = hits.iter().filter(|h| worded(h)).take(limit).cloned().collect();
     hits.truncate(limit);
     let top = hits.iter().filter_map(|h| raw.get(&h.0).copied()).fold(None, |m: Option<f32>, s| Some(m.map_or(s, |m| m.max(s))));
     // A hit without a vector yet got here on its words. How near it is isn't known, so it can't be ruled out.
     let unknown = hits.iter().any(|h| !raw.contains_key(&h.0));
     let (floored, best_below) = match top {
-        Some(t) if t < floor && !unknown => (std::mem::take(&mut hits).len(), Some(t)),
+        Some(t) if t < floor && !unknown => {
+            let shown = hits.len();
+            hits = by_words;
+            (shown.saturating_sub(hits.len()), Some(t))
+        }
         _ => (0, None),
     };
 

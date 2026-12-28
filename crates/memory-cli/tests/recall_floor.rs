@@ -42,6 +42,12 @@ fn the_floor_leaves_out_filler_says_nothing_on_file_and_reaches_other_scopes() {
     assert!(none.contains("Nothing on file here"), "{none}");
     assert!(none.contains("under the 0.62 floor"), "{none}");
 
+    // Under the floor, what holds every word asked for stays, without the filler around it.
+    let word = sb.mem(&a, &["recall", "lint", "rules"]);
+    assert!(word.contains("[b_alpha_lint]") && !word.contains("[b_alpha_deploy]"), "{word}");
+    let half = sb.mem(&a, &["recall", "lint", "invoices"]);
+    assert!(half.contains("Nothing on file here"), "one word of two isn't enough: {half}");
+
     // The floor can be turned off.
     sb.env.push(("MEM_RECALL_FLOOR".into(), "0".into()));
     sb.env.push(("MEM_RECALL_ELSEWHERE".into(), "0".into()));
@@ -58,13 +64,17 @@ fn the_floor_leaves_out_filler_says_nothing_on_file_and_reaches_other_scopes() {
     assert_eq!(ev[1]["hits"], json!([]));
     assert_eq!(ev[1]["floored"], 2);
     assert!(ev[1]["below"].is_number());
-    assert_eq!(ev[2]["floor"], json!(0.0));
+    assert_eq!(ev[1]["worded"], json!([]));
+    assert_eq!(ev[2]["worded"], json!(["b_alpha_lint"]));
+    assert_eq!(ev[2]["floored"], 1);
+    assert_eq!(ev[4]["floor"], json!(0.0));
 
     // A rating of the elsewhere hit is counted apart.
     let id = ev[0]["recall"].as_str().unwrap().to_string();
     sb.mem(&a, &["rate", &id, "1:used", "2:irrelevant", "3:used", "--verdict", "answered"]);
     let stats = sb.mem(&a, &["stats"]);
-    assert!(stats.contains("nothing on file 50%"), "two of three recalls ran with the floor; one came back empty:\n{stats}");
+    assert!(stats.contains("nothing on file 50%"), "four of five recalls ran with the floor; two came back empty:\n{stats}");
+    assert!(stats.contains("1 recall(s) kept on their words"), "{stats}");
     assert!(stats.contains("from elsewhere: 1 recall(s), 1 hit(s), 1 of 1 rated used/relevant"), "{stats}");
 }
 

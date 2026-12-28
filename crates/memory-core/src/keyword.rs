@@ -81,6 +81,13 @@ pub fn tokens(text: &str) -> Vec<String> {
     out
 }
 
+/// Whether `text` holds every term of `query`. A query of stopwords alone matches nothing.
+pub fn holds_all(text: &str, query: &str) -> bool {
+    let q = tokens(query);
+    let t: std::collections::HashSet<String> = tokens(text).into_iter().collect();
+    !q.is_empty() && q.iter().all(|w| t.contains(w))
+}
+
 /// BM25 (k1 1.2, b 0.75) over a fixed set of documents.
 pub struct Bm25 {
     docs: Vec<HashMap<String, usize>>,
@@ -143,6 +150,13 @@ pub fn scaled(texts: &[&str], query: &str) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn holding_every_word_asked_for() {
+        assert!(holds_all("the lint rules live in lint.toml", "what are the linting rules"));
+        assert!(!holds_all("the lint rules live in lint.toml", "lint invoices"));
+        assert!(!holds_all("how to do it", "how do we"), "stopwords ask for nothing");
+    }
 
     #[test]
     fn identifiers_match_their_spelled_out_forms() {

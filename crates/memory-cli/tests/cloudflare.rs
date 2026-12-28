@@ -110,10 +110,10 @@ fn a_store_can_be_embedded_again_before_the_switch_and_switched_back() {
     assert!(out.contains("semantic") && out.find("[b_lint]") < out.find("[b_rel]"), "{out}");
     assert_eq!(cf.seen.lock().unwrap().last().unwrap(), &json!({ "queries": ["where is the lint config"] }));
     let out = sb.mem(&a, &["recall", "what do penguins eat"]);
-    assert!(out.contains("under the 0.42 floor"), "Qwen3's floor, not nomic's: {out}");
+    assert!(out.contains("under the 0.40 floor"), "Qwen3's floor, not nomic's: {out}");
 
     let ev = events(&sb, "recall");
-    assert_eq!((&ev[0]["embedder"], &ev[0]["floor"]), (&json!(MODEL), &json!(0.42)));
+    assert_eq!((&ev[0]["embedder"], &ev[0]["floor"]), (&json!(MODEL), &json!(0.4)));
     let em = events(&sb, "embed");
     assert_eq!((&em[0]["embedded"], &em[0]["embedder"], &em[0]["failed"]), (&json!(3), &json!(MODEL), &json!(false)));
 
