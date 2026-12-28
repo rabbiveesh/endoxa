@@ -151,7 +151,7 @@ fn beliefs_are_append_only_and_the_index_can_be_rebuilt() {
         assert!(db.sql(q).unwrap_err().as_db_error().unwrap().message().contains("append-only"), "{q}");
     }
 
-    let find = || db.pg.gather(&Query { scope: &everything(), outside: false, clearance: 2, text: "search_v2", vector: None, k: 5, over: None }).unwrap().bm25.len();
+    let find = || db.pg.gather(&Query { scope: &everything(), outside: false, clearance: 2, text: "search_v2", vector: None, k: 5, most: 100, keyword: 0.15, over: None }).unwrap().bm25.len();
     assert_eq!(find(), 1, "identifiers split as they do in memory");
     db.sql("TRUNCATE beliefs, edges, terms; UPDATE meta SET value = '0' WHERE key = 'derived'").unwrap();
     assert_eq!(find(), 0);
@@ -169,12 +169,32 @@ fn keyword_scores_match_the_in_memory_bm25() {
     db.pg.put_all(&items).unwrap();
     let index = keyword::Bm25::new(claims.iter().copied());
     for q in ["SOF-2367 auto-block", "pool search", "booking pools", "zzz", ""] {
-        let n = db.pg.gather(&Query { scope: &everything(), outside: false, clearance: 2, text: q, vector: None, k: 5, over: None }).unwrap();
+        let n = db.pg.gather(&Query { scope: &everything(), outside: false, clearance: 2, text: q, vector: None, k: 5, most: 100, keyword: 0.15, over: None }).unwrap();
         for (i, want) in index.scores(q).into_iter().enumerate() {
             let got = n.bm25.get(&format!("b_{i}")).copied().unwrap_or(0.0);
             assert!((got - want).abs() < 1e-4, "{q} / {}: {got} vs {want}", claims[i]);
         }
     }
+}
+
+/// Of the candidates only the likeliest are read; the best by words alone stays whatever its cosine.
+#[test]
+fn a_read_leaves_unlikely_candidates_out() {
+    let Some(db) = Db::new("most") else { return };
+    let items: Vec<_> = (0..40).map(|i| md(&format!("b_{i:02}"), "global", if i == 39 { "the zebra note" } else { "a note" }, "")).collect();
+    db.pg.put_all(&items).unwrap();
+    let vectors: Vec<(String, [f32; 2])> = (0..40).map(|i| (format!("b_{i:02}"), [1.0, i as f32 / 40.0])).collect();
+    db.pg.put_vectors("m", &vectors.iter().map(|(id, v)| (id.as_str(), &v[..])).collect::<Vec<_>>()).unwrap();
+    let ask = |most, over| {
+        let n = db.pg.gather(&Query { scope: &everything(), outside: false, clearance: 2, text: "zebra", vector: Some(("m", &[1.0, 0.0])), k: 50, most, keyword: 0.15, over }).unwrap();
+        let mut ids: Vec<String> = n.graph.iter().map(|b| b.id.clone()).collect();
+        ids.sort();
+        assert!(n.cosine.len() == ids.len(), "scores only for what was read");
+        (ids, n.cut)
+    };
+    assert_eq!(ask(40, None).0.len(), 40);
+    assert_eq!(ask(4, None), (["b_00", "b_01", "b_02", "b_03", "b_39"].map(String::from).to_vec(), true));
+    assert_eq!(ask(40, Some(0.9985)), (["b_00", "b_01", "b_02"].map(String::from).to_vec(), false), "an outside read wants only what is over the bar");
 }
 
 #[test]
@@ -193,7 +213,7 @@ fn a_read_sees_only_its_scope_and_audience() {
         .unwrap();
     let scope = Scope { home: vec!["repo:a".into()], tags: vec!["product:p".into()], soft: vec!["repo:a@x".into()], canon: Some("repo:a".into()) };
     let see = |outside, clearance| -> HashSet<String> {
-        db.pg.gather(&Query { scope: &scope, outside, clearance, text: "pool", vector: None, k: 50, over: None }).unwrap().bm25.into_keys().collect()
+        db.pg.gather(&Query { scope: &scope, outside, clearance, text: "pool", vector: None, k: 50, most: 100, keyword: 0.15, over: None }).unwrap().bm25.into_keys().collect()
     };
     let set = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<HashSet<_>>();
     assert_eq!(see(false, 1), set(&["b_home", "b_tag", "b_soft"]));

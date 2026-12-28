@@ -110,3 +110,7 @@ Dec 28, 20 perl-lsp sessions, 110 saves a minute, all to one server. Nothing was
   at 25. Now it does at 4.
 - **Each model call started curl with a new TLS connection**, several for each save. A server now keeps them open
   (`memory-embed`'s `kept` feature). The rehearsal's stand-ins spoke plain HTTP, so it never showed this cost.
+- **Then recalls ran the database out of CPU.** 99 in a minute, in a repo with 1,640 memories, used 8.5 s of the 7.5 s a minute
+  the plan sustains. More than half went into reading up to 400 candidates, each with everything that decides its standing (some
+  1,800 memories), to show 8. Now all are still scored, and the 96 likeliest are read; of other repos' memories, only
+  those that beat the best hit. The reading for 96 took 12 ms on the live database where 300 took 33.
