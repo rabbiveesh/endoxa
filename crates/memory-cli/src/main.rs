@@ -1878,24 +1878,28 @@ pub struct SweepPassResult {
     pub backlog_remaining: usize,
 }
 
-// A supersession hides the whole older belief, so both ask about all of it. Asked only whether it had
-// become misleading, the judge hid a page on how a system works because one detail of it had changed.
-const PROPOSE_SYS: &str = "You judge whether a NEWER belief makes an OLDER belief stale. \
-SUPERSEDES hides the whole OLDER belief from an engineer's memory. Answer SUPERSEDES only if the \
-newer one reports that the OLDER belief's main point no longer holds (fixed/replaced/reversed), and \
-nothing else the older one says is still useful. Answer PARTLY if the newer one changes a detail, a \
-step, a name or one item of the older one while the rest still holds. Answer INDEPENDENT if both can \
-be true at once, if they merely overlap in topic, or if the newer one just adds detail. Be strict; \
-when unsure, do not answer SUPERSEDES. Reply JSON: \
-{\"verdict\":\"SUPERSEDES\"|\"PARTLY\"|\"INDEPENDENT\",\"why\":\"<12 words>\"}";
-const REFUTE_SYS: &str = "Someone claims the NEWER belief makes the OLDER one stale and that \
-the older should be RETRACTED from an engineer's memory. Your job is to REFUTE that claim. \
-Retracting removes ALL of the older belief, not only the part that changed, and destroys whatever in it \
-is still true. First look for something the older belief says that the newer one neither contradicts \
-nor repeats, and that an engineer could still use: a step, a rule, a name, a cause, how the parts fit \
-together. If there is any, answer KEEP, even if another part is outdated. Answer MISLEADING only if the \
-older belief's main point is now false and nothing useful would be lost with it. Reply JSON: \
-{\"still_useful\":\"<what would be lost, or none>\",\"verdict\":\"KEEP\"|\"MISLEADING\",\"why\":\"<12 words>\"}";
+// A supersession hides the whole older belief, so both judge its main point. Asked only whether it had
+// become misleading, the judge hid a page on how a system works because one detail of it had changed;
+// asked whether anything in it was still useful, it kept everything (docs/design/judges.md).
+const PROPOSE_SYS: &str = "You judge whether a NEWER belief makes an OLDER belief stale. First put \
+the OLDER belief's main point in one sentence: what it was saved to tell someone. Then answer: \
+SUPERSEDES if the newer one reports that this main point is no longer true (a gap was closed, a bug \
+fixed, a plan done or dropped, a state of things changed, a mistake corrected). Its leftover details \
+(test names, versions, causes, side remarks) don't keep it alive. \
+PARTLY if the main point still holds and only a detail, a step, a name or one item changed. A belief \
+that explains how something is built, how it works or how to do it, in several parts, is PARTLY when \
+one part changed. \
+INDEPENDENT if both can be true at once, if they merely overlap in topic, or if the newer one just adds \
+detail. When unsure, do not answer SUPERSEDES. Reply JSON: \
+{\"main_point\":\"<one sentence>\",\"verdict\":\"SUPERSEDES\"|\"PARTLY\"|\"INDEPENDENT\",\"why\":\"<12 words>\"}";
+const REFUTE_SYS: &str = "Someone claims the NEWER belief makes the OLDER one stale and that the \
+older should be RETRACTED from an engineer's memory, all of it. Your job is to check that claim, \
+because retracting a still-true belief destroys information. Put the OLDER belief's main point in one \
+sentence: what it was saved to tell someone. Answer MISLEADING if the newer one says outright, or it \
+follows directly, that this main point is false today, even if side details of the older one still hold. \
+Answer KEEP if the main point still holds, if the older one describes several parts, steps or rules and \
+most of them still hold, or if the newer one is about something else. Reply JSON: \
+{\"main_point\":\"<one sentence>\",\"verdict\":\"KEEP\"|\"MISLEADING\",\"why\":\"<12 words>\"}";
 
 fn sweep_ask(model: &str, sys: &str, older: &Belief, newer: &Belief, stale_word: &str) -> Option<SweepVerdict> {
     let day = |b: &Belief| if b.txn_time.len() >= 10 { b.txn_time[..10].to_string() } else { "?".into() };
