@@ -249,9 +249,11 @@ impl Store for Files {
     }
 }
 
-/// The configured database URL, if any.
+/// The configured database URL, if any. `fly mpg attach` hands out the pooler's address and never shows it,
+/// so nobody can correct it; the direct one is the same but for that word. We pool for ourselves, and a
+/// pooler that shares connections between transactions would mix up their settings.
 pub fn url() -> Option<String> {
-    std::env::var(URL_ENV).ok().filter(|u| !u.trim().is_empty())
+    std::env::var(URL_ENV).ok().filter(|u| !u.trim().is_empty()).map(|u| if u.contains(".flympg.net") { u.replacen("@pgbouncer.", "@direct.", 1) } else { u })
 }
 
 /// The store for `dir`: Postgres when `MEM_DATABASE_URL` is set, else the files in `dir`. What
