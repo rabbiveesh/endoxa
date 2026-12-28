@@ -40,5 +40,21 @@ The hooks' bars were set the same way on the questions: at nomic's 0.70 with a m
 shown a memory and 45 of those were right; at Qwen's 0.56 with 0.10 it is 44 and 42. These are sample memories
 and made-up questions, so check all of it against rated recalls once Qwen is in use.
 
+**The floor on a real store, 2026-12-28.** 59 questions, most of one or two words, put to a store of 1,462
+memories: 25 with a relevant memory near the top (judged from titles by one reader), 21 about things it doesn't
+hold, 13 unclear and left out.
+
+| | kept, of 25 | let in, of 21 |
+|---|---|---|
+| nomic, floor 0.62 | 23 | 4 |
+| Qwen3, 0.42 (from the sample questions) | 20 | 1 |
+| Qwen3, 0.40 (now) | 22 | 4 |
+| Qwen3, 0.38 | 24 | 7 |
+
+Short questions sit further from a sentence than full ones: "release process" reached 0.38, "how do we release a
+new version" 0.73 on the same subject. So under the floor, a memory that holds every word asked for is kept too. That
+should bring back "physics" (0.26). "release process" stays a miss: those memories say "release" and never
+"process". The floor was picked on the questions it is scored on.
+
 `build.py` writes `calls/`, the code run in the tool; `scores/` holds what came back, `nomic.py` the
 local run.

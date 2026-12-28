@@ -924,7 +924,7 @@ fn api_recall(r: &Req) -> Resp {
     ev.set("mode", if lexical { "lexical" } else { "semantic" });
     ev.set("dropped", dropped);
     crate::note_embedder(&mut ev, no_vector);
-    crate::note_floor(&mut ev, floor, floored, best_below, &elsewhere);
+    crate::note_floor(&mut ev, floor, floored, best_below, &hits, &elsewhere);
     crate::note_keyword(&mut ev, keyword, &lifted);
     let rows: Vec<Value> = hits
         .iter()

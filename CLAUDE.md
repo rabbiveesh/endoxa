@@ -176,7 +176,7 @@ better instead of guessing, so **anything a change does that could matter must b
     `mode` (semantic|lexical), `top`, `dropped`, `words`, `asked`, `floor` (0 = off), `floored`
     (hits cut because even the top was under the floor), `below` (that top's score), `elsewhere`
     (ids shown from scopes not active here), `keyword` (the BM25 share the ranking ran with, 0 = off
-    or lexical), `lifted` (shown in-scope ids that embeddings alone would have left out of the list).
+    or lexical), `worded` (with `below`: ids kept under the floor for holding every word asked for), `lifted` (shown in-scope ids that embeddings alone would have left out of the list).
     `top` is the first hit's plain cosine. `embedder` = the embedding model; `no_vector` = why the query got none
     (busy|spent|down|refused|setup).
   - expand: `id`, `neighbors`, `from` (hit|neighbor|cold), `rank`, `depth`, `recall`.
@@ -212,7 +212,7 @@ better instead of guessing, so **anything a change does that could matter must b
     120 s in the same session)
   - drill-downs: expanded-after-recall %, expands from a hit / deeper / cold, mean hit rank, max depth
   - rating: rated precision ((used+relevant)/labeled), used %, stale/wrong, verdicts
-  - floor: % of recalls that came back "nothing on file", hits left out, recalls/hits from
+  - floor: % of recalls that came back "nothing on file", hits left out, recalls that kept hits on their words, recalls/hits from
     elsewhere and how those were rated
   - keywords: % of recalls where keywords lifted a hit into the list, and the rated precision of
     lifted hits vs the rest
