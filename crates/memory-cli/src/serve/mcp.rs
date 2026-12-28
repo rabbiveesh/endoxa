@@ -463,6 +463,9 @@ fn recalled(query: &str, v: &Value) -> String {
     }
     if v["rate"] == true {
         out.push(format!("\nOnce you've used these, please rate them: `rate` with recall \"{}\", a label per rank and a verdict.", s(v, "recall")));
+    } else if !s(v, "recall").is_empty() {
+        // Some rate every recall, also one that found nothing, and can't without its name.
+        out.push(format!("\n(recall {})", s(v, "recall")));
     }
     out.join("\n")
 }

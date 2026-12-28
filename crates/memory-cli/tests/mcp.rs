@@ -220,6 +220,13 @@ fn a_cloud_session_saves_and_recalls() {
     assert_eq!(ev.iter().filter(|e| e["cmd"] == "mcp").map(|e| e["refused"].as_str().unwrap()).collect::<Vec<_>>(), ["no_place", "repo"]);
     let stats = sb.mem(&sb.root, &["stats"]);
     assert!(stats.contains("mcp       1 recalls · 2 expands · 0 asks · 3 memories written · 1 ratings · 2 refused"), "{stats}");
+
+    // It asks for a rating now and then, and says the name of every recall for those who always rate.
+    let (out, _) = tool(p, t, "recall", json!({ "query": "widget cache expiry", "repo": "dana/widgets" }));
+    assert!(!out.contains("please rate"), "{out}");
+    let recall = out.rsplit("(recall ").next().unwrap().trim_end_matches(')').to_string();
+    let (out, err) = tool(p, t, "rate", json!({ "recall": recall, "labels": [{ "rank": 1, "label": "relevant" }], "verdict": "partial" }));
+    assert!(!err && out.starts_with("Rated r"), "{out}");
 }
 
 /// How many vectors the store holds, by the count in the sidecar's header.
