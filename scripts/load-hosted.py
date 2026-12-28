@@ -223,6 +223,7 @@ def main():
     p.add_argument("--cleanup", action="store_true", help="run the daily clean-up on a machine of its own, a third of the way in")
     p.add_argument("--step", type=float, help="seconds between those troubles (default: the pace)")
     p.add_argument("--outages", action="store_true", help="cut off Claude, then the embeddings, then the database, for 40 s each")
+    p.add_argument("--seed", type=int, default=0, help="other memories than the last run, on a --remote store that still has those")
     p.add_argument("--quick", action="store_true")
     a = p.parse_args()
     a.step = a.step or a.pace
@@ -303,6 +304,7 @@ def main():
     lost = []
 
     def session(n):
+        n += 1000 * a.seed
         r = random.Random(n)
         time.sleep(r.uniform(0, a.pace))
         for i in range(r.randint(6, 20) // (3 if a.quick else 1)):

@@ -119,7 +119,8 @@ pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<Stri
     ev.set("loopback", loopback);
     ev.set("ui", if server.ui_dir.is_some() { "dir" } else if endoxa_ui::built() { "embedded" } else { "missing" });
     ev.finish();
-    println!("mem viewer on {url}  (store: {}){}", crate::store_dir().display(), world.as_deref().map(|w| format!("  world: {w}")).unwrap_or_default());
+    let store = if memory_store::url().is_some() { "Postgres".to_string() } else { crate::store_dir().display().to_string() };
+    println!("mem viewer on {url}  (store: {store}){}", world.as_deref().map(|w| format!("  world: {w}")).unwrap_or_default());
     if server.ui_dir.is_none() && !endoxa_ui::built() {
         println!("note: this binary was built without the UI (no Node at build time). The API works;");
         println!("      for the pages, run `npm ci` in crates/endoxa-ui/ui and rebuild, or set MEM_UI_DIR=<built dist>.");
