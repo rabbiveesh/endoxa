@@ -185,7 +185,8 @@ better instead of guessing, so **anything a change does that could matter must b
     (ids shown from scopes not active here), `keyword` (the BM25 share the ranking ran with, 0 = off
     or lexical), `worded` (with `below`: ids kept under the floor for holding every word asked for), `lifted` (shown in-scope ids that embeddings alone would have left out of the list).
     `top` is the first hit's plain cosine. `embedder` = the embedding model; `no_vector` = why the query got none
-    (busy|spent|down|refused|setup).
+    (busy|spent|down|refused|setup). `vector_ms`/`store_ms` = the part of `ms` spent waiting for the query's vector and
+    reading an indexed store (absent on files).
   - expand: `id`, `neighbors`, `from` (hit|neighbor|cold), `rank`, `depth`, `recall`.
     These chain into drill-downs.
   - remember: `scope`, `kind`, `prejudge` (accepted|rejected|unavailable), `linked`, `supersedes`,

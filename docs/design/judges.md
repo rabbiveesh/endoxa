@@ -4,7 +4,8 @@
 |---|---|---|
 | The check on every save (`prejudge.rs`) | `claude:sonnet` | `PREJUDGE_MODEL`, `remember.prejudge_model` |
 | Background: consolidate, dream | `claude:haiku` | `JUDGE_MODEL` |
-| Background: sweep | `claude:haiku` | `SWEEP_MODEL`, then `JUDGE_MODEL` |
+| Background: sweep, first answer | `claude:haiku` | `SWEEP_MODEL`, then `JUDGE_MODEL` |
+| Background: sweep, check of each "stale" | `claude:sonnet` | `REFUTE_MODEL`, then the two above |
 | `mem ask`, `mem onboard --escalate` | `qwen2.5:7b` | `ASK_MODEL` / `TIER2_MODEL`, then `JUDGE_MODEL` |
 
 `mem ask` and `mem onboard` were not part of the test below, so their defaults did not move.
@@ -28,6 +29,26 @@ extra ones serious, because a wrong `supersedes` hides a live memory. Dream was 
 Limits: the newer memories in the sample had already passed a Sonnet check when they were saved,
 which favours Sonnet on those. On the older, unchecked ones Haiku still rejected 57 of 80 and Sonnet
 20 of 80.
+
+## The sweep's rule (2026-12-28)
+
+The first clean-up of the live store judged 305 pairs and hid 21 memories. Read by hand, 11 were wrong:
+the newer memory changed one detail of a longer one that explained how something works. The prompts
+asked only whether the older memory had become misleading. They now ask about its main point.
+
+Replayed twice through `claude -p`, Haiku answering and Sonnet checking:
+
+| Pairs | Before | After (two runs) |
+|---|---|---|
+| The 21: 10 rightly hidden, 11 wrongly | 10 right, 11 wrong | 8 right, 0 wrong, both times |
+| 24 from earlier sweeps: 18 rightly, 6 wrongly | 18 right, 6 wrong | 12 right, 0 and 1 wrong |
+| 12 the old check had refuted, 60 judged independent | none hidden | none hidden |
+
+A rule that kept a memory if anything in it was still useful hid none at all, the 10 right ones
+included. With Haiku checking its own answers there were 2 wrong hides over the two runs instead of 1.
+
+Limits: the 21 and the 24 were seen while the wording was tuned, so they are no blind test. `mem forget
+<edge>` brings a memory back, and the pair is never judged again.
 
 ## Cost
 

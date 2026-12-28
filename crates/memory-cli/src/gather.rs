@@ -7,6 +7,7 @@ use memory_embed::{EmbedError, Embedder, PATIENT};
 use memory_store::{Query, Scope, Store};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Candidates per ranking on the first try. Far more than a recall shows, so that hits lost to the
 /// frontier, the duplicate fold or a boost have replacements.
@@ -37,6 +38,9 @@ pub struct Reader<'a> {
     scope: Scope,
     /// The query's vector or why there is none, once asked for.
     vector: Option<Result<Vec<f32>, EmbedError>>,
+    /// Spent waiting for the query's vector, and reading an indexed store.
+    pub vector_time: Duration,
+    pub store_time: Duration,
 }
 
 impl<'a> Reader<'a> {
@@ -50,6 +54,8 @@ impl<'a> Reader<'a> {
             clearance: clearance.map_or(configured, |c| c.min(configured)),
             scope: Scope::default(),
             vector: None,
+            vector_time: Duration::ZERO,
+            store_time: Duration::ZERO,
         }
     }
 
@@ -57,7 +63,9 @@ impl<'a> Reader<'a> {
     /// model is the slow part, and it needs no memory of ours.
     pub fn embed_first(&mut self) {
         if crate::backlog::on() {
+            let t = Instant::now();
             self.vector = Some(crate::embed_query(self.query));
+            self.vector_time += t.elapsed();
         }
     }
 
@@ -67,6 +75,13 @@ impl<'a> Reader<'a> {
 
     /// The beliefs in scope that could answer the query.
     pub fn read(&mut self, limit: usize) -> Result<Read, String> {
+        let t = Instant::now();
+        let r = self.read_near(limit);
+        self.store_time += t.elapsed();
+        r
+    }
+
+    fn read_near(&mut self, limit: usize) -> Result<Read, String> {
         if !self.store.indexed() {
             return Ok(Read { g: self.store.load()?, ranks: None, in_scope: None });
         }
@@ -92,8 +107,10 @@ impl<'a> Reader<'a> {
         if !self.store.indexed() {
             return Ok((Graph::from_beliefs(g.iter().cloned().collect()), None));
         }
+        let t = Instant::now();
         self.embed_missing(true)?;
         let n = self.gather(true, K.max(limit * 4), Some(bar))?;
+        self.store_time += t.elapsed();
         Ok((n.graph, Some(Ranks { cosine: n.cosine, bm25: n.bm25, window: n.window })))
     }
 

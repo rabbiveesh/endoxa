@@ -546,7 +546,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     hooks::end::surface_loose_ends(); // what the last session on this branch left open
     worker::maybe_kick_promote(&dir); // merged branches → canon, in the background
     let scopes = active_scopes();
-    let RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine, no_vector } =
+    let RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine, no_vector, spent } =
         match recall_core(&dir, scopes.clone(), &query, limit, None) {
             Ok(r) => r,
             Err(RecallMiss::NoStore | RecallMiss::Busy) => {
@@ -573,7 +573,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
         };
     ev.set("mode", if lexical { "lexical" } else { "semantic" });
     ev.set("dropped", dropped);
-    note_embedder(&mut ev, no_vector);
+    note_embedder(&mut ev, no_vector, spent);
     note_floor(&mut ev, floor, floored, best_below, &hits, &elsewhere);
     note_keyword(&mut ev, keyword, &lifted);
     let adj = sg.adjacency(&defeated);
@@ -727,8 +727,13 @@ fn keyword_share() -> f32 {
     load_settings().recall.keyword.unwrap_or_else(|| memory_embed::Embedder::from_env().tuning().keyword).max(0.0)
 }
 
-/// Which model placed the query, or why none did.
-pub(crate) fn note_embedder(ev: &mut analytics::Event, no_vector: Option<&'static str>) {
+/// Which model placed the query, or why none did, and where the time went: `vector_ms` waiting for
+/// the model, `store_ms` reading the store. Zero on files, where the two aren't told apart.
+pub(crate) fn note_embedder(ev: &mut analytics::Event, no_vector: Option<&'static str>, spent: [u64; 2]) {
+    if spent[1] > 0 {
+        ev.set("vector_ms", spent[0]);
+        ev.set("store_ms", spent[1]);
+    }
     ev.set("embedder", memory_embed::Embedder::from_env().model());
     if let Some(why) = no_vector {
         ev.set("no_vector", why);
@@ -778,6 +783,8 @@ pub(crate) struct RecallOut {
     pub top_cosine: Option<f32>,
     /// Why the query has no vector, when it was matched on words alone.
     pub no_vector: Option<&'static str>,
+    /// Milliseconds spent on the query's vector and on reading an indexed store.
+    pub spent: [u64; 2],
     /// The floor in force (0 = off); when the whole list fell under it, how many hits that was
     /// and the best raw score among them.
     pub floor: f32,
@@ -818,6 +825,7 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
     let dropped = sg.content().filter(|b| defeated.contains(&b.id)).count();
     let settings = load_settings().recall;
     let keyword = keyword_share();
+    let indexed = ranks.is_some();
     // `raw` is each belief's plain cosine: the floor judges it, before the keyword share and the
     // confidence and branch weights below.
     let mut no_vector = None;
@@ -918,10 +926,11 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
     } else {
         elsewhere_hits(&mut reader, &g, &sg, &hits, &raw, floor, settings.elsewhere, keyword, clearance)
     };
+    let spent = if indexed { [reader.vector_time, reader.store_time].map(|t| (t.as_millis() as u64).max(1)) } else { [0, 0] };
     let lifted = if lexical || keyword == 0.0 { Vec::new() } else { hits.iter().filter(|h| !by_cosine.contains(&h.0)).map(|h| h.0.clone()).collect() };
     let keyword = if lexical { 0.0 } else { keyword };
     let top_cosine = hits.first().and_then(|h| raw.get(&h.0).copied());
-    Ok(RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine, no_vector })
+    Ok(RecallOut { g, sg, defeated, off_branch, contests, branch_info, absorbed, hits, mode, lexical, dropped, elsewhere, floor, floored, best_below, keyword, lifted, top_cosine, no_vector, spent })
 }
 
 /// Beliefs outside the active scopes that answer this query better than anything in them:
@@ -1869,16 +1878,30 @@ pub struct SweepPassResult {
     pub backlog_remaining: usize,
 }
 
-const PROPOSE_SYS: &str = "You judge whether a NEWER belief makes an OLDER belief stale. \
-Answer SUPERSEDES only if a reader acting on the OLDER belief today would be MISLED because the \
-newer one reports the situation changed (fixed/replaced/reversed). Answer INDEPENDENT if both can \
-be true at once, if they merely overlap in topic, or if the newer one just adds detail. Be strict; \
-default to INDEPENDENT when unsure. Reply JSON: {\"verdict\":\"SUPERSEDES\"|\"INDEPENDENT\",\"why\":\"<12 words>\"}";
-const REFUTE_SYS: &str = "Someone claims the NEWER belief makes the OLDER one stale and that \
-the older should be RETRACTED from an engineer's memory. Your job is to REFUTE that claim. \
-Retracting a still-true belief destroys information, so argue for keeping it. Answer KEEP unless \
-the older belief is now positively MISLEADING (it asserts a state of the world that the newer \
-belief says has changed). Reply JSON: {\"verdict\":\"KEEP\"|\"MISLEADING\",\"why\":\"<12 words>\"}";
+// A supersession hides the whole older belief, so both judge its main point. Asked only whether it had
+// become misleading, the judge hid a page on how a system works because one detail of it had changed;
+// asked whether anything in it was still useful, it kept everything (docs/design/judges.md).
+const PROPOSE_SYS: &str = "You judge whether a NEWER belief makes an OLDER belief stale. First put \
+the OLDER belief's main point in one sentence: what it was saved to tell someone. Then answer: \
+SUPERSEDES if the newer one reports that this main point is no longer true (a gap was closed, a bug \
+fixed, a plan done or dropped, a state of things changed, a mistake corrected). Its leftover details \
+(test names, versions, causes, side remarks) don't keep it alive. \
+PARTLY if the main point still holds and only a detail, a step, a name or one item changed. A belief \
+that explains how something is built, how it works or how to do it, in several parts, is PARTLY when \
+one part changed. Deciding how, where or by whom something will be done doesn't do it: a belief that \
+something is missing, broken or wanted holds until the newer one says it was delivered or dropped. \
+INDEPENDENT if both can be true at once, if they merely overlap in topic, or if the newer one just adds \
+detail. When unsure, do not answer SUPERSEDES. Reply JSON: \
+{\"main_point\":\"<one sentence>\",\"verdict\":\"SUPERSEDES\"|\"PARTLY\"|\"INDEPENDENT\",\"why\":\"<12 words>\"}";
+const REFUTE_SYS: &str = "Someone claims the NEWER belief makes the OLDER one stale and that the \
+older should be RETRACTED from an engineer's memory, all of it. Your job is to check that claim, \
+because retracting a still-true belief destroys information. Put the OLDER belief's main point in one \
+sentence: what it was saved to tell someone. Answer MISLEADING if the newer one says outright, or it \
+follows directly, that this main point is false today, even if side details of the older one still hold. \
+Answer KEEP if the main point still holds, if the older one describes several parts, steps or rules and \
+most of them still hold, if the newer one only decides how, where or by whom an open problem or wish \
+will be handled without saying it was delivered or dropped, or if the newer one is about something else. Reply JSON: \
+{\"main_point\":\"<one sentence>\",\"verdict\":\"KEEP\"|\"MISLEADING\",\"why\":\"<12 words>\"}";
 
 fn sweep_ask(model: &str, sys: &str, older: &Belief, newer: &Belief, stale_word: &str) -> Option<SweepVerdict> {
     let day = |b: &Belief| if b.txn_time.len() >= 10 { b.txn_time[..10].to_string() } else { "?".into() };
@@ -1903,11 +1926,15 @@ pub(crate) fn sweep_refute(model: &str, older: &Belief, newer: &Belief) -> Optio
     sweep_ask(model, REFUTE_SYS, older, newer, "MISLEADING")
 }
 
-/// The sweep's two judges. Independent refuter seam (V8 open item): proposer and refuter share one
-/// model's blind spots by default; `REFUTE_MODEL` (any provider ref) breaks the correlation.
+/// The sweep's two judges. A wrong verdict hides a live memory, so a stronger model than the proposer
+/// checks each one (few are proposed). Whoever picks a judge of their own gets it for both, unless
+/// `REFUTE_MODEL` says otherwise.
 pub(crate) fn sweep_models() -> (String, String) {
     let model = std::env::var("SWEEP_MODEL").unwrap_or_else(|_| memory_embed::background_judge());
-    let refute = std::env::var("REFUTE_MODEL").unwrap_or_else(|_| model.clone());
+    let refute = std::env::var("REFUTE_MODEL").unwrap_or_else(|_| {
+        let own = ["SWEEP_MODEL", "JUDGE_MODEL"].iter().any(|k| std::env::var_os(k).is_some());
+        if own { model.clone() } else { "claude:sonnet".into() }
+    });
     (model, refute)
 }
 
