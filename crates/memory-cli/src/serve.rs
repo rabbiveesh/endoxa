@@ -11,7 +11,7 @@
 //! a cookie for the browser).
 //!
 //! Set `MEM_PUBLIC_URL` and it is a hosted store: `/mcp` (`serve/mcp.rs`) takes Claude's cloud
-//! sessions, which sign in with Google (`serve/oauth.rs`). See docs/hosting.md.
+//! sessions, and both they and the viewer sign in with Google (`serve/oauth.rs`). See docs/hosting.md.
 
 use crate::{analytics, context, AskMiss, Author, RecallMiss, RecallOut, RememberErr};
 use memory_core::{Aspects, Belief, EdgeKind, Graph};
@@ -35,7 +35,7 @@ struct Server {
     token: Option<String>,
     ui_dir: Option<PathBuf>,
     author: String,
-    /// Sign-in for `/mcp`, when hosted.
+    /// Sign-in for the viewer and `/mcp`, when hosted.
     oauth: Option<oauth::OAuth>,
     traffic: Mutex<Traffic>,
 }
@@ -68,7 +68,7 @@ pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<Stri
     if oauth.is_some() {
         // A public URL can sit in front of a loopback bind (a tunnel, a proxy), so ask here too.
         if token.is_none() {
-            eprintln!("MEM_PUBLIC_URL is set, so the viewer and API need MEM_SERVE_TOKEN=<a long random string>: sign-in only covers /mcp.");
+            eprintln!("MEM_PUBLIC_URL is set, so `mem` clients need MEM_SERVE_TOKEN=<a long random string>: they can't sign in with Google.");
             std::process::exit(2);
         }
     }
@@ -125,7 +125,9 @@ pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<Stri
         println!("note: this binary was built without the UI (no Node at build time). The API works;");
         println!("      for the pages, run `npm ci` in crates/endoxa-ui/ui and rebuild, or set MEM_UI_DIR=<built dist>.");
     }
-    if server.token.is_some() {
+    if let Some(o) = &server.oauth {
+        println!("auth: sign in with Google at {}, or send the bearer token", o.base);
+    } else if server.token.is_some() {
         println!("auth: bearer token required (open {url}?token=… once in a browser)");
     }
     if let Some(o) = &server.oauth {
@@ -390,11 +392,14 @@ fn percent_decode(s: &str) -> String {
 fn authorized(s: &Server, r: &Req) -> bool {
     let Some(t) = &s.token else { return true };
     let bearer = r.headers.get("authorization").and_then(|v| v.strip_prefix("Bearer ")).map(str::trim);
-    let cookie = r.headers.get("cookie").and_then(|c| {
-        c.split(';').filter_map(|kv| kv.trim().split_once('=')).find(|(k, _)| *k == "mem_token").map(|(_, v)| v)
-    });
-    let given = bearer.or(cookie).unwrap_or("");
-    same(t, given)
+    let given = bearer.or(oauth::cookie(r, "mem_token")).unwrap_or("");
+    same(t, given) || (from_here(r) && s.oauth.as_ref().is_some_and(|o| o.signed_in(r)))
+}
+
+/// Not a call another site had the browser make. The sign-in's cookie is `Lax`, so it rides along
+/// when another site opens a link here, and `/api/ask` costs money. Pages may still be linked to.
+fn from_here(r: &Req) -> bool {
+    !r.path.starts_with("/api/") || r.headers.get("sec-fetch-site").is_none_or(|f| f == "same-origin" || f == "none")
 }
 
 /// Constant-time compare.
@@ -427,6 +432,10 @@ fn route(s: &Server, r: &Req) -> Resp {
         }
     }
     if !authorized(s, r) {
+        if let Some(o) = &s.oauth {
+            let wants_page = r.method == "GET" && r.headers.get("accept").is_some_and(|a| a.contains("text/html"));
+            return if wants_page && !r.path.starts_with("/api/") { o.sign_in_page() } else { Resp::err(401, "not signed in (a program sends Authorization: Bearer instead)") };
+        }
         return Resp::err(401, "a token is required: open /?token=… once, or send Authorization: Bearer");
     }
     if let Some(api) = r.path.strip_prefix("/api/") {
@@ -451,6 +460,7 @@ fn route(s: &Server, r: &Req) -> Resp {
             ("GET", "recalls") => api_recalls(),
             ("POST", "remember") => api_remember(s, r),
             ("POST", "rate") => api_rate(r),
+            ("POST", "signout") => s.oauth.as_ref().map_or_else(|| Resp::err(404, "no such endpoint"), |o| o.sign_out(r)),
             ("GET" | "POST", _) => Resp::err(404, "no such endpoint"),
             _ => Resp::err(405, "method not allowed"),
         };
@@ -760,6 +770,8 @@ fn api_context(s: &Server, r: &Req) -> Resp {
             "ask_model": std::env::var("ASK_MODEL").or_else(|_| std::env::var("JUDGE_MODEL")).unwrap_or_else(|_| "qwen2.5:7b".into()),
             "version": env!("CARGO_PKG_VERSION"),
             "start_world": s.world,
+            // Whether there is a sign-in to end: not with the token's cookie.
+            "signed_in": s.oauth.as_ref().is_some_and(|o| o.signed_in(r)),
         }),
     )
 }

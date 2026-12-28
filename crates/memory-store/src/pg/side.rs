@@ -3,6 +3,19 @@
 use super::Pg;
 use crate::{Result, Side};
 
+/// What a session was shown last: nobody should wait for the disk to have it. A recall that does stands still
+/// whenever the disk does, and so do the callers behind it.
+fn passing(name: &str) -> bool {
+    name.starts_with("session/") || name.starts_with("recall/")
+}
+
+/// For the rest of the transaction, commit without waiting for the disk if $n is true.
+macro_rules! unwaited {
+    ($n:literal) => {
+        concat!("set_config('synchronous_commit', CASE WHEN ", $n, " THEN 'off' ELSE current_setting('synchronous_commit') END, true)")
+    };
+}
+
 impl Side for Pg {
     fn read(&self, name: &str) -> Result<Option<String>> {
         self.with(|c| Ok(c.query_opt("SELECT body FROM notes WHERE name = $1", &[&name])?.map(|r| r.get(0))))
@@ -11,7 +24,7 @@ impl Side for Pg {
         self.with(|c| {
             let mut t = c.transaction()?;
             // A lock on the name, not the row: the first writer has no row to lock.
-            t.execute("SELECT pg_advisory_xact_lock(hashtextextended('note/' || $1, 0))", &[&name])?;
+            t.execute(concat!("SELECT pg_advisory_xact_lock(hashtextextended('note/' || $1, 0)), ", unwaited!("$2")), &[&name, &passing(name)])?;
             let now: Option<String> = t.query_opt("SELECT body FROM notes WHERE name = $1", &[&name])?.map(|r| r.get(0));
             if let Some(text) = f(now.as_deref()) {
                 t.execute("INSERT INTO notes (name, body) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET body = excluded.body, at = now()", &[&name, &text])?;
@@ -20,7 +33,12 @@ impl Side for Pg {
         })
     }
     fn write(&self, name: &str, text: &str) -> Result<()> {
-        self.with(|c| c.execute("INSERT INTO notes (name, body) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET body = excluded.body, at = now()", &[&name, &text]).map(|_| ()))
+        let sql = concat!(
+            "WITH w AS MATERIALIZED (SELECT ",
+            unwaited!("$3"),
+            ") INSERT INTO notes (name, body) SELECT $1, $2 FROM w ON CONFLICT (name) DO UPDATE SET body = excluded.body, at = now()"
+        );
+        self.with(|c| c.execute(sql, &[&name, &text, &passing(name)]).map(|_| ()))
     }
     fn append(&self, name: &str, lines: &str) -> Result<()> {
         let all: Vec<&str> = lines.lines().filter(|l| !l.is_empty()).collect();

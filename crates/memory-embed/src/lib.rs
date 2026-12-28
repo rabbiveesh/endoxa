@@ -298,6 +298,56 @@ struct Answer {
     retry_after: Option<u64>,
 }
 
+/// A model call. A server makes several for each memory saved, and starting curl for each, with a new TLS
+/// connection, cost it more CPU than all the rest of a save. So a server keeps its connections open.
+fn model_call(url: &str, headers: &[(&str, &str)], body: &str, limit: Duration) -> Result<Answer, String> {
+    #[cfg(feature = "kept")]
+    {
+        let start = Instant::now();
+        match kept::post(url, headers, body, limit) {
+            Err(e) => {
+                // The other side may close a connection just as we use it. Asking a model twice does no harm.
+                let left = limit.saturating_sub(start.elapsed());
+                if left < Duration::from_millis(100) {
+                    return Err(e);
+                }
+                curl(None, "POST", url, headers, Some(body), left)
+            }
+            answer => answer,
+        }
+    }
+    #[cfg(not(feature = "kept"))]
+    curl(None, "POST", url, headers, Some(body), limit)
+}
+
+#[cfg(feature = "kept")]
+mod kept {
+    use super::{Answer, Duration};
+    use std::sync::OnceLock;
+
+    pub fn post(url: &str, headers: &[(&str, &str)], body: &str, limit: Duration) -> Result<Answer, String> {
+        static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+        let agent = AGENT.get_or_init(|| {
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .max_redirects(0)
+                .max_redirects_will_error(false)
+                .max_idle_connections(64)
+                .max_idle_connections_per_host(32)
+                .max_idle_age(Duration::from_secs(90))
+                .build()
+                .into()
+        });
+        let mut r = agent.post(url).config().timeout_global(Some(limit)).build();
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        let mut a = r.send(body).map_err(|e| e.to_string())?;
+        let retry_after = a.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse().ok());
+        Ok(Answer { status: a.status().as_u16(), body: a.body_mut().read_to_string().map_err(|e| e.to_string())?, retry_after })
+    }
+}
+
 /// [`http_request`], over a unix socket when one is given.
 fn curl(socket: Option<&str>, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>, limit: Duration) -> Result<Answer, String> {
     let mut cfg = format!("url = {}\nrequest = {}\nsilent\nshow-error\nmax-time = {:.3}\n", curl_quote(url), curl_quote(method), limit.as_secs_f64());
@@ -451,7 +501,7 @@ fn anthropic_chat_json(model: &str, system: &str, user: &str) -> Result<Value, S
     }
     let mut headers = vec![("Content-Type", "application/json"), ("anthropic-version", "2026-10-21")];
     headers.extend(auth.iter().map(|(k, v)| (*k, v.as_str())));
-    let (status, text) = http_request("POST", &anthropic_url("/v1/messages"), &headers, Some(&body.to_string()), chat_secs())?;
+    let Answer { status, body: text, .. } = model_call(&anthropic_url("/v1/messages"), &headers, &body.to_string(), Duration::from_secs(chat_secs().into()))?;
     if status == 401 {
         // Revoked early, or the rule changed: the next call signs in again.
         *ACCESS.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -820,4 +870,70 @@ fn load_bin(path: &Path, model: &str) -> Option<HashMap<String, Vec<f32>>> {
         map.insert(id, vec);
     }
     Some(map)
+}
+
+#[cfg(all(test, feature = "kept"))]
+mod kept_tests {
+    use super::{model_call, Duration};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::Arc;
+
+    /// Answers `per` requests on each connection, the one after that by hanging up. Counts connections.
+    fn model(per: usize) -> (String, Arc<AtomicUsize>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", l.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                seen.fetch_add(1, SeqCst);
+                std::thread::spawn(move || {
+                    let mut s = s.unwrap();
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    for n in 0.. {
+                        let mut len = 0;
+                        loop {
+                            let mut line = String::new();
+                            if r.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                                len = v.trim().parse().unwrap();
+                            }
+                            if line == "\r\n" {
+                                break;
+                            }
+                        }
+                        let mut body = vec![0; len];
+                        r.read_exact(&mut body).unwrap();
+                        if n == per {
+                            return;
+                        }
+                        write!(s, "HTTP/1.1 429 Slow\r\nRetry-After: 7\r\nContent-Length: {len}\r\n\r\n{}", String::from_utf8(body).unwrap()).unwrap();
+                    }
+                });
+            }
+        });
+        (url, count)
+    }
+
+    #[test]
+    fn calls_share_a_connection_and_survive_its_end() {
+        let (url, count) = model(3);
+        for i in 0..4 {
+            let a = model_call(&url, &[("X-A", "b")], &format!("hello {i}"), Duration::from_secs(5)).unwrap();
+            assert_eq!((a.status, a.body, a.retry_after), (429, format!("hello {i}"), Some(7)));
+            assert_eq!(count.load(SeqCst), if i < 3 { 1 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn a_call_ends_at_its_limit() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap(); // takes the connection and never answers
+        let start = std::time::Instant::now();
+        assert!(model_call(&format!("http://{}/", l.local_addr().unwrap()), &[], "x", Duration::from_millis(400)).is_err());
+        assert!(start.elapsed() < Duration::from_millis(900));
+    }
 }

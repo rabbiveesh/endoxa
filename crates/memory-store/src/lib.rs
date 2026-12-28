@@ -56,6 +56,10 @@ pub struct Query<'a> {
     pub vector: Option<(&'a str, &'a [f32])>,
     /// Candidates to take from each of the two rankings.
     pub k: usize,
+    /// How many of those to read, the best by cosine plus `keyword` × BM25 scaled to the best match. Reading a
+    /// candidate, with what decides its standing, costs far more than scoring it.
+    pub most: usize,
+    pub keyword: f32,
     /// The caller only wants beliefs with a plain cosine over this. When there is none, nothing is returned,
     /// and nothing more is read.
     pub over: Option<f32>,
@@ -72,7 +76,7 @@ pub struct Neighborhood {
     pub window: Option<(String, String)>,
     /// Content beliefs in scope.
     pub in_scope: usize,
-    /// At least one ranking was cut off at `k`: asking for more could find more.
+    /// A ranking was cut off at `k`, or the candidates at `most`: asking for more could find more.
     pub cut: bool,
 }
 
@@ -115,7 +119,7 @@ pub trait Store {
     fn indexed(&self) -> bool {
         false
     }
-    /// Distinct home scopes, as written in the beliefs.
+    /// Distinct home scopes of the content beliefs, as written there.
     fn scopes(&self) -> Result<Vec<String>> {
         Err("this store has no index".into())
     }

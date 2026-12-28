@@ -1,4 +1,4 @@
-//! Sign-in for the hosted MCP endpoint: a small OAuth 2.1 authorization server whose only way to
+//! Sign-in for the hosted server, for the viewer and for `/mcp`. For `/mcp` it is a small OAuth 2.1 authorization server whose only way to
 //! prove who you are is Google.
 //!
 //! Claude (the client) is identified by a Client ID Metadata Document: its `client_id` is an
@@ -13,7 +13,11 @@
 //! rotating refresh token. A cookie ties the consent page to the callback, so nobody can finish a
 //! sign-in someone else started.
 //!
-//! Grants and sign-ins in progress live in the store's side note `.oauth.json` (a file of mode 0600, or
+//! The viewer's sign-in is the short way round: the page anyone signed out gets posts to `/signin`, and
+//! the same `/oauth/callback` gives the browser a session cookie instead of sending a client a code.
+//! A session opens the viewer and its API, never `/mcp`; a client's token opens `/mcp` and nothing else.
+//!
+//! Grants, sessions and sign-ins in progress live in the store's side note `.oauth.json` (a file of mode 0600, or
 //! a row in Postgres, where any server can finish what another started). It holds only SHA-256 hashes
 //! of tokens, cookies and the account's address. Deleting it signs everyone out.
 
@@ -34,6 +38,10 @@ const IDLE_SECS: u64 = 60 * 86400;
 /// A refresh token just swapped still works this long: its answer may have been lost on the way.
 const GRACE_SECS: u64 = 60;
 const MAX_PENDING: usize = 200;
+/// How long a browser stays signed in to the viewer.
+const SESSION_SECS: u64 = 30 * 86400;
+/// The `client` of a sign-in to the viewer. `/authorize` can't make one: its clients are https URLs.
+const VIEWER: &str = "viewer";
 
 pub struct OAuth {
     /// The public origin, no trailing slash: the issuer, and `{base}/mcp` the resource.
@@ -69,6 +77,16 @@ struct Kept {
     pending: Vec<Pending>,
     codes: Vec<Code>,
     grants: Vec<Grant>,
+    sessions: Vec<Session>,
+}
+
+/// A browser signed in to the viewer.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Session {
+    /// SHA-256 of the cookie.
+    hash: String,
+    who: String,
+    until: u64,
 }
 
 impl Kept {
@@ -226,12 +244,22 @@ fn problem(msg: &str) -> Resp {
     page(400, "Can't sign in", &format!("<p>{}</p>", html(msg)))
 }
 
+/// A viewer sign-in that didn't work, with the way back to its start.
+fn retry(msg: &str) -> Resp {
+    page(400, "Can't sign in", &format!("<p>{}</p><p><a href=\"/\">Sign in to the viewer</a></p>", html(msg)))
+}
+
 fn see_other(url: String) -> Resp {
     Resp { status: 303, ctype: "text/plain", body: vec![], extra: vec![("Location".into(), url), ("Referrer-Policy".into(), "no-referrer".into())] }
 }
 
 fn oauth_err(code: &str, msg: &str) -> Resp {
     Resp::json(400, json!({ "error": code, "error_description": msg }))
+}
+
+/// A cookie the browser sent.
+pub fn cookie<'a>(r: &'a Req, name: &str) -> Option<&'a str> {
+    r.headers.get("cookie")?.split(';').filter_map(|kv| kv.trim().split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| v)
 }
 
 fn form(r: &Req) -> HashMap<String, String> {
@@ -316,7 +344,18 @@ impl OAuth {
     /// The grant an access token belongs to, if it is live and its account still allowed.
     pub fn grant_of(&self, token: &str) -> Option<String> {
         let (h, t) = (hash(token), now());
-        let find = |k: &Kept| k.grants.iter().find(|g| g.access.iter().any(|(a, until)| *a == h && *until > t) && self.allowed.contains(&g.who)).map(|g| g.id.clone());
+        self.look_up(|k| k.grants.iter().find(|g| g.access.iter().any(|(a, until)| *a == h && *until > t) && self.allowed.contains(&g.who)).map(|g| g.id.clone()))
+    }
+
+    /// Whether this browser is signed in to the viewer.
+    pub fn signed_in(&self, r: &Req) -> bool {
+        let Some(given) = cookie(r, self.session_cookie()) else { return false };
+        let (h, t) = (hash(given), now());
+        self.look_up(|k| k.sessions.iter().any(|x| x.hash == h && x.until > t && self.allowed.contains(&x.who)).then_some(())).is_some()
+    }
+
+    /// What `find` finds in what is kept, reading it again when that isn't fresh or has no answer.
+    fn look_up<T>(&self, find: impl Fn(&Kept) -> Option<T>) -> Option<T> {
         let (known, fresh) = {
             let st = self.lock();
             (find(&st.seen), st.at.is_some_and(|a| a.elapsed() < SEEN_FOR))
@@ -360,7 +399,10 @@ impl OAuth {
             ("POST", "/oauth/google") => self.to_google(r),
             ("GET", "/oauth/callback") => self.callback(r),
             ("POST", "/token") => self.token(r),
-            (_, "/authorize" | "/oauth/google" | "/oauth/callback" | "/token") => Resp::err(405, "method not allowed"),
+            ("POST", "/signin") => self.start_viewer(),
+            // A link here, or a reload of it, is after the page with the button.
+            ("GET", "/signin") => see_other("/".into()),
+            (_, "/signin" | "/authorize" | "/oauth/google" | "/oauth/callback" | "/token") => Resp::err(405, "method not allowed"),
             _ => return None,
         };
         Some(resp)
@@ -425,16 +467,89 @@ impl OAuth {
                 p.id
             ),
         );
-        resp.extra.push(("Set-Cookie".into(), format!("{}={}; {}HttpOnly; SameSite=Lax; Path=/; Max-Age={PENDING_SECS}", self.cookie_name(), cookie, if self.secure() { "Secure; " } else { "" })));
+        resp.extra.push(self.set_cookie(self.cookie_name(), &cookie, PENDING_SECS));
+        if self.keep_pending(&p).is_err() { problem(AWAY) } else { resp }
+    }
+
+    fn keep_pending(&self, p: &Pending) -> Result<(), String> {
         let t = now();
-        let kept = self.edit(|k| {
+        self.edit(|k| {
             k.pending.retain(|x| t.saturating_sub(x.at) < PENDING_SECS);
             if k.pending.len() >= MAX_PENDING {
                 k.pending.remove(0);
             }
             k.pending.push(p.clone());
-        });
-        if kept.is_err() { problem(AWAY) } else { resp }
+        })
+    }
+
+    /// What a browser that isn't signed in gets instead of the viewer. A 401, so that strangers
+    /// looking at it don't keep the server awake.
+    pub fn sign_in_page(&self) -> Resp {
+        let nonce = random();
+        let mut r = page(
+            401,
+            "endoxa",
+            // The place a link points at is in its fragment, which only the browser sees; the viewer picks it up.
+            &format!(
+                "<p>Sign in to see this memory.</p><form method=\"post\" action=\"/signin\"><button>Continue with Google</button></form>\
+                 <script nonce=\"{nonce}\">if (location.hash.startsWith('#/')) sessionStorage.setItem('at', location.hash)</script>"
+            ),
+        );
+        for (k, v) in &mut r.extra {
+            if k == "Content-Security-Policy" {
+                v.push_str(&format!("; script-src 'nonce-{nonce}'"));
+            }
+        }
+        r
+    }
+
+    /// Off to Google, to come back signed in to the viewer.
+    fn start_viewer(&self) -> Resp {
+        let cookie = random();
+        let p = Pending { id: random(), cookie: hash(&cookie), nonce: random(), client: VIEWER.into(), redirect: String::new(), state: String::new(), challenge: String::new(), at: now() };
+        if self.keep_pending(&p).is_err() {
+            return retry(AWAY);
+        }
+        let mut resp = self.google(&p);
+        resp.extra.push(self.set_cookie(self.cookie_name(), &cookie, PENDING_SECS));
+        resp
+    }
+
+    /// Google vouched for `who`: a session for this browser.
+    fn open_session(&self, who: &str) -> Result<Resp, String> {
+        let (cookie, t) = (random(), now());
+        self.edit(|k| {
+            k.sessions.retain(|x| x.until > t && self.allowed.contains(&x.who));
+            k.sessions.push(Session { hash: hash(&cookie), who: who.to_string(), until: t + SESSION_SECS });
+        })?;
+        let mut resp = see_other("/".into());
+        resp.extra.push(self.set_cookie(self.session_cookie(), &cookie, SESSION_SECS));
+        Ok(resp)
+    }
+
+    /// End this browser's session. Another server may honour it for `SEEN_FOR` more.
+    pub fn sign_out(&self, r: &Req) -> Resp {
+        let mut ev = analytics::Event::start("signout");
+        ev.set("via", "viewer");
+        let h = hash(cookie(r, self.session_cookie()).unwrap_or(""));
+        if self.edit(|k| k.sessions.retain(|x| x.hash != h)).is_err() {
+            ev.set("ok", false);
+            return Resp::err(503, "couldn't sign you out: the store isn't answering; try again in a minute");
+        }
+        ev.set("ok", true);
+        let mut resp = Resp::json(200, json!({ "ok": true }));
+        resp.extra.push(self.set_cookie(self.session_cookie(), "", 0));
+        resp
+    }
+
+    /// `Lax`, not `Strict`: the way back from Google is a cross-site navigation, and a strict
+    /// cookie would be left out of the page it lands on.
+    fn set_cookie(&self, name: &str, value: &str, secs: u64) -> (String, String) {
+        ("Set-Cookie".into(), format!("{name}={value}; {}HttpOnly; SameSite=Lax; Path=/; Max-Age={secs}", if self.secure() { "Secure; " } else { "" }))
+    }
+
+    fn session_cookie(&self) -> &'static str {
+        if self.secure() { "__Host-mem_session" } else { "mem_session" }
     }
 
     fn secure(&self) -> bool {
@@ -447,16 +562,18 @@ impl OAuth {
 
     /// The sign-in `id` names, if this browser started it.
     fn pending(&self, r: &Req, id: &str) -> Option<Pending> {
-        let cookies = r.headers.get("cookie").map(String::as_str).unwrap_or("");
-        let given = cookies.split(';').filter_map(|kv| kv.trim().split_once('=')).find(|(k, _)| *k == self.cookie_name())?.1;
+        let given = hash(cookie(r, self.cookie_name())?);
         let t = now();
-        let given = hash(given);
         self.read().ok()?.pending.into_iter().find(|p| p.id == id && p.cookie == given && t.saturating_sub(p.at) < PENDING_SECS)
     }
 
     fn to_google(&self, r: &Req) -> Resp {
         let id = form(r).remove("request").unwrap_or_default();
         let Some(p) = self.pending(r, &id) else { return problem("this sign-in has expired; start again from the app") };
+        self.google(&p)
+    }
+
+    fn google(&self, p: &Pending) -> Resp {
         see_other(format!(
             "{}?client_id={}&redirect_uri={}&response_type=code&scope=openid%20email&prompt=select_account&state={}&nonce={}",
             self.google_auth,
@@ -474,8 +591,12 @@ impl OAuth {
         let q = |k: &str| r.query.get(k).cloned().unwrap_or_default();
         let Some(p) = self.pending(r, &q("state")) else {
             ev.set("why", "expired");
-            return problem("this sign-in has expired; start again from the app");
+            return retry("this sign-in has expired; start again");
         };
+        let viewer = p.client == VIEWER;
+        if viewer {
+            ev.set("via", "viewer");
+        }
         // One try each, whichever server it lands on.
         let first = self.edit(|k| {
             let n = k.pending.len();
@@ -484,10 +605,13 @@ impl OAuth {
         });
         if !first.unwrap_or(false) {
             ev.set("why", "expired");
-            return problem("this sign-in has expired; start again from the app");
+            return retry("this sign-in has expired; start again");
         }
         if q("code").is_empty() {
             ev.set("why", "declined");
+            if viewer {
+                return see_other("/".into());
+            }
             return self.back(&p.redirect, &p.state, &[("error", "access_denied")]);
         }
         let email = match self.google_email(&q("code"), &p.nonce) {
@@ -495,13 +619,24 @@ impl OAuth {
             Err(e) => {
                 eprintln!("sign-in: {e}");
                 ev.set("why", "google");
+                if viewer {
+                    return retry("Google didn't confirm who you are.");
+                }
                 return self.back(&p.redirect, &p.state, &[("error", "server_error")]);
             }
         };
         let who = hash(&email.to_lowercase());
         if !self.allowed.contains(&who) {
             ev.set("why", "not_allowed");
-            return page(403, "Not your memory", &format!("<p>{} isn't allowed on this server. Its owner can add it to <code>MEM_ALLOWED_EMAILS</code>.</p>", html(&email)));
+            return page(403, "Not your memory", &format!("<p>{} isn't allowed on this server. Its owner can add it to <code>MEM_ALLOWED_EMAILS</code>.</p>{}", html(&email), if viewer { "<p><a href=\"/\">Use another account</a></p>" } else { "" }));
+        }
+        if viewer {
+            let opened = self.open_session(&who);
+            ev.set("ok", opened.is_ok());
+            return opened.unwrap_or_else(|_| {
+                ev.set("why", "store");
+                retry(AWAY)
+            });
         }
         let code = random();
         let t = now();

@@ -1,7 +1,7 @@
 <script>
   import { onMount } from 'svelte';
   import { api } from './lib/api.js';
-  import { app, readHash, go } from './lib/state.svelte.js';
+  import { app, readHash, go, toast } from './lib/state.svelte.js';
   import Library from './lib/Library.svelte';
   import Recall from './lib/Recall.svelte';
   import Compose from './lib/Compose.svelte';
@@ -9,6 +9,10 @@
   let error = $state(null);
 
   onMount(async () => {
+    // The sign-in page keeps the place a link pointed at, because Google's answer comes back to "/".
+    const at = sessionStorage.getItem('at');
+    sessionStorage.removeItem('at');
+    if (at && !location.hash) history.replaceState(null, '', at);
     readHash();
     window.addEventListener('hashchange', readHash);
     try {
@@ -21,6 +25,15 @@
     }
     return () => window.removeEventListener('hashchange', readHash);
   });
+
+  async function signOut() {
+    try {
+      await api.signOut();
+    } catch (e) {
+      if (e.status !== 401) return toast(e.message);
+    }
+    location.assign('/');
+  }
 
   function onKey(e) {
     if (e.target.closest('input, textarea, select')) return;
@@ -80,8 +93,13 @@
         {#if app.ctx.hosted}☁ hosted store{:else}{app.ctx.repo}{#if app.ctx.branch}<span class="muted"> @ {app.ctx.branch}</span>{/if}{/if}
       </span>
     {/if}
+    {#if app.ctx?.signed_in}<button class="btn ghost" onclick={signOut}>Sign out</button>{/if}
     <button class="btn primary" onclick={() => (app.compose = { view: app.view })} title="New memory (n)">+ New memory</button>
   </header>
+
+  {#if app.signedOut && app.ctx?.signed_in}
+    <div class="signedout" role="alert">Your sign-in has ended. <a href="/" target="_blank">Sign in again</a> in a new tab, then carry on here.</div>
+  {/if}
 
   <main>
     {#if error}
@@ -182,6 +200,15 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .signedout {
+    flex: none;
+    /* above the new-memory dialog: a save there is where you find out */
+    position: relative;
+    z-index: 60;
+    padding: 9px 18px;
+    background: var(--accent-soft);
+    border-bottom: 1px solid var(--line);
   }
   main {
     flex: 1;

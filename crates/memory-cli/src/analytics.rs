@@ -514,7 +514,7 @@ struct Group {
     turns: usize,
     fired: BTreeMap<String, usize>,
     held: usize,
-    viewer: [usize; 6], // page loads, recalls, memories written, of those with an edge, ratings, asks
+    viewer: [usize; 7], // page loads, recalls, memories written, of those with an edge, ratings, asks, sign-ins
     mcp: [usize; 7], // over MCP: recalls, expands, asks, memories written, ratings, refused calls, sign-ins
     sleeps: usize,  // times a hosted server stopped itself when idle
     awake: u64,     // ... and the seconds it had been up
@@ -681,6 +681,7 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 }
                 "rate" => g.viewer[4] += 1,
                 "ask" => g.viewer[5] += 1,
+                "signin" if e["ok"] == true => g.viewer[6] += 1,
                 _ => {}
             }
         }
@@ -948,7 +949,7 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
         }
         if g.viewer.iter().any(|n| *n > 0) {
             let v = g.viewer;
-            println!("  viewer    {} page reads · {} recalls · {} asks · {} memories written ({} with an edge) · {} ratings", v[0], v[1], v[5], v[2], v[3], v[4]);
+            println!("  viewer    {} page reads · {} recalls · {} asks · {} memories written ({} with an edge) · {} ratings · {} sign-ins", v[0], v[1], v[5], v[2], v[3], v[4], v[6]);
         }
         if g.mcp.iter().any(|n| *n > 0) {
             let m = g.mcp;

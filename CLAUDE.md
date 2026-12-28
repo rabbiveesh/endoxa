@@ -83,8 +83,8 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   cloud sessions. Six tools (recall, expand, ask, remember, rate, status; no delete), each a synthesized
   request to the viewer API's own handler with `X-Mem-Via: mcp`, so nothing about storage or ranking
   lives there. The caller names `repo` (`owner/name`) and
-  `branch`. `MEM_PUBLIC_URL` = hosted: Google sign-in for `MEM_ALLOWED_EMAILS`, our own OAuth server
-  (grants hashed in `.oauth.json`), and the worker consolidates each repo recently written to
+  `branch`. `MEM_PUBLIC_URL` = hosted: Google sign-in for `MEM_ALLOWED_EMAILS`, for the viewer (a session cookie) and for `/mcp` (our own OAuth
+  server), both hashed in `.oauth.json`, and the worker consolidates each repo recently written to
   (`worker::hosted_places`), since a server has no "here". With `MEM_IDLE_EXIT_SECS`
   it finishes due background work and exits when idle; the host wakes it on the next request. `Dockerfile` + `fly.toml` package it.
 - **A hosted store in Postgres** (`docs/design/hosted.md`): a save is committed to `saves` with a job, answered, and checked,
@@ -106,10 +106,10 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
 - **`crates/memory-store`** — where beliefs live: `Files` (default) or `Pg` (`--features postgres` +
   `MEM_DATABASE_URL`, for the hosted server), chosen by `memory_store::open(dir)`. **Read and write beliefs
   and vectors only through it**, never `Graph::load_dir` or `fs::write` in `memory-cli`. `load` = whole
-  graph; `gather`/`around` = a query's or a belief's neighbourhood, on which `defeated()` gives the same answers
+  graph; `gather`/`around` = a query's likeliest answers' (`Query::most`) or a belief's neighbourhood, on which `defeated()` gives the same answers
   (`memory-cli/src/gather.rs` is the caller). `mem db status|import|export|reindex`. Changing the tokenizer
   or edge semantics means bumping `DERIVED` in `pg.rs`. See `docs/design/postgres.md`.
-- **`crates/memory-embed`** — embeddings (shells to `curl`, no HTTP crate) + on-disk
+- **`crates/memory-embed`** — embeddings (shells to `curl`; only a server, built with `postgres`, keeps connections open with `ureq` for model calls, see `model_call`) + on-disk
   vector cache (per model) + **the pluggable chat-provider seam**. `chat_json(url,model,system,user)`,
   `load_cache(dir,model)` / `save_cache`. **`Embedder::from_env()`** (`src/embed.rs`): `.docs(texts, limit)`,
   `.query(text, limit)`, `EmbedError` by what a caller can do about it, and `.tuning()`. `EMBED_MODEL` picks:
@@ -209,7 +209,8 @@ better instead of guessing, so **anything a change does that could matter must b
   - ask, forget (`copies`: how many were retracted).
   - scope (`mem scope rename|unrename`): `action`, `changed`, `memories` (how many moved), `replaced`.
   - mcp: any of the above from `/mcp` has `via: mcp`. A call refused before its tool ran is `mcp`
-    (`tool`, `refused`: repo|no_place). `signin` has `ok` and `why` (expired|declined|google|not_allowed).
+    (`tool`, `refused`: repo|no_place). `signin` has `ok` and `why` (expired|declined|google|not_allowed|store);
+    a browser's has `via: viewer`, and so has its `signout` (`ok`).
   - sleep (a hosted server stopping itself when idle): `up` (seconds it ran), `served` (requests that kept it up).
   - claude_signin (a hosted server signing in to the Claude API as its Fly machine, at startup): `ok`.
 - **Sessions and arms.** The session id comes from `MEM_SESSION`, else `CLAUDE_SESSION_ID`, else
@@ -232,6 +233,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - plan: leads filed, closings that asked for an outcome, resolutions by outcome
   - remember: count, prejudge rejected/unavailable %, told of a near copy, sent again to replace one
   - mcp: calls by tool, refused calls, sign-ins
+  - viewer: page reads, recalls, asks, memories written, ratings, sign-ins
   - server: times it slept, hours awake
   - load: calls turned away busy, repeated saves, recalls by words only, memories embedded afterwards, model failures
   - embedder: recalls whose query got no vector, by why
