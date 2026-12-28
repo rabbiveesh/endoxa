@@ -256,6 +256,37 @@ pub fn url() -> Option<String> {
     std::env::var(URL_ENV).ok().filter(|u| !u.trim().is_empty()).map(|u| if u.contains(".flympg.net") { u.replacen("@pgbouncer.", "@direct.", 1) } else { u })
 }
 
+thread_local! {
+    static CALLER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// This process is a server, so no query of its background work may hold the database for long.
+pub fn serving() {
+    SERVING.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+pub(crate) static SERVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This thread answers someone who is waiting: its queries have connections of their own, and give up sooner.
+pub fn answering() {
+    CALLER.with(|c| c.set(true));
+}
+
+/// Everything this thread asks a database after `limit` fails at once: the caller has had long enough.
+pub fn within(limit: std::time::Duration) {
+    UNTIL.with(|u| u.set(Some(std::time::Instant::now() + limit)));
+}
+
+/// Does someone wait for what this thread does?
+pub fn waited_for() -> bool {
+    CALLER.with(|c| c.get())
+}
+
+#[cfg(feature = "postgres")]
+fn too_late() -> bool {
+    UNTIL.with(|u| u.get()).is_some_and(|t| std::time::Instant::now() > t)
+}
+
 /// The store for `dir`: Postgres when `MEM_DATABASE_URL` is set, else the files in `dir`. What
 /// isn't a belief (worker state, scope map, worlds, analytics) is behind [`side`].
 ///

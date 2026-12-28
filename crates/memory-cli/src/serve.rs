@@ -157,6 +157,7 @@ pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<Stri
         std::thread::spawn(move || sleep_when_idle(&s, Duration::from_secs(secs)));
     }
     analytics::write_behind();
+    memory_store::serving();
     crate::backlog::start(crate::store_dir());
     for stream in listener.incoming().flatten() {
         let s = Arc::clone(&server);
@@ -173,6 +174,7 @@ pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<Stri
         }
         std::thread::spawn(move || {
             let _open = Open(&s);
+            memory_store::answering();
             let _ = handle(&s, stream);
         });
     }
@@ -180,6 +182,9 @@ pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<Stri
 
 /// Calls being answered at once, each in a thread of its own. Past this one is turned away at the door.
 const MOST_OPEN: usize = 500;
+
+/// A read that hasn't got what it needs from the database by now tells its caller so.
+const READ_WITHIN: Duration = Duration::from_secs(5);
 
 /// What the idle check looks at.
 struct Traffic {
@@ -815,7 +820,8 @@ fn paused() -> bool {
 }
 
 fn api_belief(r: &Req, reference: &str) -> Resp {
-    let Some(_turn) = crate::backlog::STORE.enter(crate::backlog::PATIENCE) else { return busy(None, NOT_READ) };
+    memory_store::within(READ_WITHIN);
+    let Some(_turn) = crate::backlog::turn() else { return busy(None, NOT_READ) };
     let l = match lens(r) {
         Ok(l) => l,
         Err(e) => return e,
@@ -923,6 +929,7 @@ fn past(k: &EdgeKind) -> String {
 }
 
 fn api_recall(r: &Req) -> Resp {
+    memory_store::within(READ_WITHIN);
     let q = r.query.get("q").map(|s| s.trim().to_string()).unwrap_or_default();
     if q.is_empty() {
         return Resp::err(400, "recall needs ?q=");

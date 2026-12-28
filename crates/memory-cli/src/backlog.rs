@@ -61,7 +61,20 @@ impl Drop for Pass {
 
 /// Calls that hold the store in memory: each works on its own copy of what it reads, and a hosted
 /// machine has 1 GB.
-pub static STORE: Gate = Gate::new(2);
+static STORE: Gate = Gate::new(2);
+/// A database hands each call only what is near its question, so there it is the connections that count:
+/// a place for each a caller may have, and a line of their own for jobs, which nobody waits for.
+static ASKED: Gate = Gate::new(6);
+static JOBS: Gate = Gate::new(4);
+
+/// A turn at reading the store, or None when there are too many callers already.
+pub fn turn() -> Option<Pass> {
+    match (memory_store::url().is_some(), memory_store::waited_for()) {
+        (false, _) => STORE.enter(PATIENCE),
+        (true, true) => ASKED.enter(PATIENCE),
+        (true, false) => JOBS.enter(Duration::from_secs(60)),
+    }
+}
 /// Recalls waiting for the embedding model. It does one text at a time, so more would only be work for
 /// callers who have stopped waiting for it.
 pub static MODEL: Gate = Gate::new(2);
@@ -177,8 +190,12 @@ pub fn start(dir: PathBuf) {
 
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
 
-/// What there is to do, and how much of it at once.
-const LANES: [(&str, usize); 5] = [("check", 16), ("embed", 4), ("link", 8), ("split", 1), ("embed_all", 1)];
+/// What there is to do, how much of it at once, and how much while the database is overloaded: then a job that
+/// gets its turn finishes, where many together would all run out of time and start over. Links can come an
+/// hour late, so they give way first.
+const LANES: [(&str, usize, usize); 5] = [("check", 16, 3), ("embed", 4, 1), ("link", 8, 0), ("split", 1, 0), ("embed_all", 1, 0)];
+/// Asking what is due takes a millisecond or two. A database that takes this long over it is overloaded.
+const STRAINED: Duration = Duration::from_millis(100);
 /// A job stays ours while we say so this often; a server that dies leaves its jobs to others this
 /// long after.
 const LEASE_SECS: f64 = 20.0;
@@ -207,11 +224,14 @@ fn work(dir: &std::path::Path) {
     });
     loop {
         let mut took = 0;
+        let asked = Instant::now();
         let due = q.due().unwrap_or_else(|e| {
             eprintln!("(can't read the job queue: {e})");
             Vec::new()
         });
-        for (i, (kind, most)) in LANES.iter().enumerate() {
+        let strained = asked.elapsed() > STRAINED;
+        for (i, (kind, most, strained_most)) in LANES.iter().enumerate() {
+            let most = if strained { strained_most } else { most };
             let free = most.saturating_sub(HELD[i].load(SeqCst));
             if free == 0 || !due.iter().any(|k| k == kind) {
                 continue;

@@ -319,7 +319,7 @@ def main():
                 time.sleep(r.expovariate(1 / a.pace))
 
     threading.Thread(target=watch, daemon=True).start()
-    t0 = time.time()
+    t0, spent = time.time(), d.used() if a.database_pid else 0
     ts = [threading.Thread(target=session, args=(n,)) for n in range(a.sessions)]
     for t in ts: t.start()
     clean = None
@@ -361,6 +361,9 @@ def main():
             if h == "ok" and '"waiting":0' in text: break
             time.sleep(3)
         print(f"  the last jobs were done {time.time() - t0 - took:.0f} s after the traffic; {text.strip()!r}")
+        if a.database_pid:
+            spent = d.used() - spent
+            print(f"  the database used {spent:.0f} CPU s, {spent * 1000 / max(1, len(claims) + len(secs['recall'])):.0f} ms for each save or recall; it was held back for {d.starved:.0f} s")
         if clean:
             try: clean.wait(max(1, end - time.time()))
             except subprocess.TimeoutExpired: pass

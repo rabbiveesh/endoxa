@@ -28,12 +28,20 @@ struct Inner {
     config: Config,
     tls: bool,
     schema: String,
+    lines: [Line; 2],
+}
+
+/// Connections for one kind of work, so that jobs can never hold the ones a waiting caller needs.
+#[derive(Default)]
+struct Line {
     pool: Mutex<Pool>,
     freed: Condvar,
 }
 
-/// Connections at once. A small database slows down for everyone well before it runs out of them.
-const MOST: usize = 10;
+/// Who waits for the answer: the work behind the answers (and the command line), or a caller.
+/// Connections at once, how long to wait for one, and how long a statement may take.
+/// A small database slows down for everyone well before it runs out of connections.
+const LIMITS: [(usize, Duration, &str); 2] = [(4, Duration::from_secs(30), "8s"), (6, PATIENCE, "3s")];
 /// How long a caller waits for a connection, and for a database that stopped answering.
 const PATIENCE: Duration = Duration::from_secs(2);
 
@@ -80,16 +88,16 @@ struct Pool {
     out: usize,
 }
 
-/// A place among the `MOST`, given back however its holder ends.
-struct Place<'a>(&'a Inner);
+/// A place in a line, given back however its holder ends.
+struct Place<'a>(&'a Line);
 
-impl Inner {
+impl Line {
     fn pool(&self) -> std::sync::MutexGuard<'_, Pool> {
         self.pool.lock().unwrap_or_else(|e| e.into_inner())
     }
-    fn place(&self) -> Result<(Place<'_>, Option<Conn>)> {
-        let (mut p, _) = self.freed.wait_timeout_while(self.pool(), PATIENCE, |p| p.out >= MOST).unwrap_or_else(|e| e.into_inner());
-        if p.out >= MOST {
+    fn place(&self, most: usize, patience: Duration) -> Result<(Place<'_>, Option<Conn>)> {
+        let (mut p, _) = self.freed.wait_timeout_while(self.pool(), patience, |p| p.out >= most).unwrap_or_else(|e| e.into_inner());
+        if p.out >= most {
             return Err(format!("{BUSY}: every connection to the database is in use"));
         }
         p.out += 1;
@@ -142,13 +150,27 @@ impl Pg {
         }
         let tls = config.get_ssl_mode() != postgres::config::SslMode::Disable;
         let schema = schema.to_string();
-        Pg(Arc::new(Inner { config: config.clone(), tls, schema: schema.clone(), pool: Mutex::default(), freed: Condvar::new() })).migrate()?;
+        Pg(Arc::new(Inner { config: config.clone(), tls, schema: schema.clone(), lines: Default::default() })).migrate()?;
         // It answered, so from here on a slow connection is an outage, and a caller should hear so.
         config.connect_timeout(PATIENCE);
-        Ok(Pg(Arc::new(Inner { config, tls, schema, pool: Mutex::default(), freed: Condvar::new() })))
+        // A database host that vanished says nothing. Without these a query waits minutes for it.
+        config.tcp_user_timeout(Duration::from_secs(5)).keepalives_idle(Duration::from_secs(3)).keepalives_interval(Duration::from_secs(1)).keepalives_retries(3);
+        Ok(Pg(Arc::new(Inner { config, tls, schema, lines: Default::default() })))
     }
 
-    fn client(&self) -> Result<Conn> {
+    /// A new connection. `connect_timeout` only covers reaching the host, and an overloaded database takes the
+    /// call and then says nothing, so a caller doesn't wait for it here.
+    fn client(&self, who: usize) -> Result<Conn> {
+        if who == 0 {
+            return self.dial(who);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let me = self.clone();
+        std::thread::spawn(move || tx.send(me.dial(who)));
+        rx.recv_timeout(PATIENCE).unwrap_or_else(|_| Err(format!("{BUSY}: the database takes too long to connect")))
+    }
+
+    fn dial(&self, who: usize) -> Result<Conn> {
         let mut c = if self.0.tls {
             let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
             let conf = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
@@ -160,30 +182,44 @@ impl Pg {
         } else {
             self.0.config.connect(NoTls).map_err(say)?
         };
-        c.batch_execute(&format!("SET search_path TO {}, public; SET jit TO off; SET plan_cache_mode TO force_custom_plan; SET statement_timeout TO '30s'", self.0.schema)).map_err(say)?;
+        // An import, an export or the clean-up may read everything; nobody waits for those.
+        let limit = if who == 0 && !crate::SERVING.load(std::sync::atomic::Ordering::SeqCst) { "2min" } else { LIMITS[who].2 };
+        // Little memory each and no helpers: some 30 of us share a database that has 1 GB, and its own settings
+        // would let every sort take 64 MB of it.
+        c.batch_execute(&format!(
+            "SET search_path TO {}, public; SET jit TO off; SET plan_cache_mode TO force_custom_plan; SET work_mem TO '8MB';
+             SET max_parallel_workers_per_gather TO 0; SET statement_timeout TO '{limit}'",
+            self.0.schema
+        ))
+        .map_err(say)?;
         Ok(Conn { client: c, known: HashMap::new() })
     }
 
     /// Run `f` on a pooled connection. A connection that died while idle (the server restarted, or
     /// paused) is replaced once; everything we run is safe to run twice.
     fn with<T>(&self, mut f: impl FnMut(&mut Conn) -> std::result::Result<T, postgres::Error>) -> Result<T> {
-        let (_place, pooled) = self.0.place()?;
+        let who = usize::from(crate::waited_for());
+        if crate::too_late() {
+            return Err(format!("{BUSY}: the database is too slow to answer in time"));
+        }
+        let line = &self.0.lines[who];
+        let (_place, pooled) = line.place(LIMITS[who].0, LIMITS[who].1)?;
         let reused = pooled.is_some();
         let mut c = match pooled {
             Some(c) => c,
-            None => self.client()?,
+            None => self.client(who)?,
         };
         let mut r = f(&mut c);
         if r.is_err() && reused && c.client.is_closed() {
-            self.0.pool().idle.clear();
-            c = self.client()?;
+            line.pool().idle.clear();
+            c = self.client(who)?;
             r = f(&mut c);
         }
         if r.is_err() {
             c.known.clear(); // a table that was changed meanwhile needs them prepared again
         }
         if !c.client.is_closed() {
-            self.0.pool().idle.push(c);
+            line.pool().idle.push(c);
         }
         r.map_err(say)
     }
@@ -319,9 +355,12 @@ impl Pg {
     /// decides their standing.
     fn beside(&self, scope: &Scope, model: &str, id: &str, k: usize, order: &str) -> Result<(Graph, HashMap<Id, Vec<f32>>)> {
         let sql = format!(
-            "(SELECT belief, vec::real[] FROM embeddings WHERE model = $5 AND belief = $6) UNION ALL
-             (SELECT e.belief, e.vec::real[] FROM embeddings e JOIN beliefs b ON b.id = e.belief
-              WHERE e.model = $5 AND b.id <> $6 AND {} ORDER BY e.vec <=> (SELECT vec FROM embeddings WHERE model = $5 AND belief = $6) {order} LIMIT $7)",
+            // The vectors are only fetched for those that made it: converting all of them took longer than comparing.
+            "WITH near AS MATERIALIZED (
+               SELECT e.belief FROM embeddings e JOIN beliefs b ON b.id = e.belief
+               WHERE e.model = $5 AND b.id <> $6 AND {} ORDER BY e.vec <=> (SELECT vec FROM embeddings WHERE model = $5 AND belief = $6) {order} LIMIT $7
+             )
+             SELECT belief, vec::real[] FROM embeddings WHERE model = $5 AND belief IN (SELECT belief FROM near UNION ALL SELECT $6)",
             visible(false)
         );
         let private = Aspects::audience_rank("private") as i16;
@@ -633,5 +672,44 @@ impl Store for Pg {
             t.commit()?;
             Ok(Neighborhood { graph, cosine, bm25, window, in_scope: in_scope as usize, cut })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Jobs that hold every connection they may have leave a caller's free, and a caller's slow query is cut off.
+    #[test]
+    fn jobs_dont_starve_callers() {
+        let Ok(url) = std::env::var("MEM_TEST_DATABASE_URL") else { return };
+        let schema = format!("lines_{}", std::process::id());
+        let pg = Pg::connect(&url, &schema).unwrap();
+        let jobs: Vec<_> = (0..12)
+            .map(|_| {
+                let pg = pg.clone();
+                std::thread::spawn(move || pg.with(|c| c.client.batch_execute("SELECT pg_sleep(1)")))
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(300));
+        let caller = pg.clone();
+        std::thread::spawn(move || {
+            crate::answering();
+            let t = Instant::now();
+            caller.with(|c| c.client.batch_execute("SELECT 1")).unwrap();
+            assert!(t.elapsed() < Duration::from_millis(500), "a caller waited {:?} behind jobs", t.elapsed());
+            let slow = caller.with(|c| c.client.batch_execute("SELECT pg_sleep(20)"));
+            assert!(slow.is_err() && t.elapsed() < Duration::from_secs(5), "{slow:?} after {:?}", t.elapsed());
+            crate::within(Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(5));
+            assert!(caller.with(|c| c.client.batch_execute("SELECT 1")).unwrap_err().starts_with(BUSY));
+        })
+        .join()
+        .unwrap();
+        for j in jobs {
+            j.join().unwrap().unwrap(); // they wait their turn: 12 one-second jobs on 4 connections
+        }
+        pg.with(|c| c.client.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))).unwrap();
     }
 }

@@ -80,7 +80,7 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   (+ `MEM_TOKEN`) set, `mem` is a thin client of a hosted `mem serve` (`src/client.rs`: remember, recall,
   expand, ask, rate, world; place in `X-Mem-Context`). See `docs/design/viewer.md`.
 - **`/mcp`** (`src/serve/mcp.rs`, `src/serve/oauth.rs`, `docs/hosting.md`): the hosted store for Claude's
-  cloud sessions. Five tools (recall, expand, ask, remember, rate; no delete), each a synthesized
+  cloud sessions. Six tools (recall, expand, ask, remember, rate, status; no delete), each a synthesized
   request to the viewer API's own handler with `X-Mem-Via: mcp`, so nothing about storage or ranking
   lives there. The caller names `repo` (`owner/name`) and
   `branch`. `MEM_PUBLIC_URL` = hosted: Google sign-in for `MEM_ALLOWED_EMAILS`, our own OAuth server
@@ -92,6 +92,8 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   read and write anything beside the beliefs through `memory_store::side(dir)`, never `fs`. `src/clean.rs` = the daily
   clean-up on its own machine, `src/export.rs` = the nightly copy to a bucket, `src/health.rs` = the `status` tool.
   `deploy/ship.sh` deploys. `touch .paused` in a store of files refuses saves while it is moved.
+- **Who waits** (`memory_store::answering()`/`waited_for()`): a request's thread has its own database connections and its own
+  turns at reading (`backlog::turn()`); jobs have theirs. Never let background work use a caller's.
 - **Load on a server** (`src/backlog.rs`): a call that can't get a turn in 2 s is told the server is busy and
   whether its save was stored; saves are embedded after the answer; a repeated save stores nothing new.
   `scripts/load-hosted.py <mem>` replays 44 sessions under Fly's CPU quota (needs root): run it before and after

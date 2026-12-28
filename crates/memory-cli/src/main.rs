@@ -482,7 +482,7 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
         md = md.replacen(&format!("scope: {scope}\n"), &format!("scope: {scope}\nalso_in: [{}]\n", also_in.join(", ")), 1);
     }
     // Finding what it replaces takes the store in memory; without that, saving is writing one file.
-    let turn = if hints.is_empty() && backlog::on() { None } else { Some(backlog::STORE.enter(backlog::PATIENCE).ok_or(RememberErr::Busy)?) };
+    let turn = if hints.is_empty() && backlog::on() { None } else { Some(backlog::turn().ok_or(RememberErr::Busy)?) };
     ev.set("waited", turn.as_ref().map_or(0, |t| t.waited.as_millis() as u64));
     memory_store::open(&dir).put(&id, &md).map_err(RememberErr::Io)?;
 
@@ -517,7 +517,7 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
 #[allow(clippy::type_complexity)]
 fn on_file(dir: &std::path::Path, claim: &str, body: &str, tags: &[String], active: &[String]) -> Result<Option<(String, String, Vec<String>)>, RememberErr> {
     let claim = claim.replace('\n', " ");
-    let _turn = backlog::STORE.enter(backlog::PATIENCE).ok_or(RememberErr::Busy)?;
+    let _turn = backlog::turn().ok_or(RememberErr::Busy)?;
     let Ok(g) = memory_store::open(dir).claimed(claim.trim()) else { return Ok(None) };
     let same = |b: &&Belief| b.claim == claim.trim() && (body.trim().is_empty() || b.body.trim() == body.trim());
     if !g.content().any(|b| same(&b)) {
@@ -797,7 +797,7 @@ pub(crate) enum RecallMiss {
 pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &str, limit: usize, clearance: Option<u8>) -> Result<RecallOut, RecallMiss> {
     let mut reader = gather::Reader::new(dir, &scopes, query, clearance);
     reader.embed_first();
-    let _turn = backlog::STORE.enter(backlog::PATIENCE).ok_or(RecallMiss::Busy)?;
+    let _turn = backlog::turn().ok_or(RecallMiss::Busy)?;
     let gather::Read { g, ranks, in_scope } = reader.read(limit).map_err(|e| {
         eprintln!("couldn't read the store: {e}");
         if memory_store::url().is_some() { RecallMiss::Busy } else { RecallMiss::NoStore }
@@ -1127,7 +1127,7 @@ pub(crate) enum AskMiss {
 pub(crate) fn ask_core(dir: &std::path::Path, scopes: &[String], question: &str, limit: usize, world_name: Option<&str>, clearance: Option<u8>) -> Result<AskOut, AskMiss> {
     let mut reader = gather::Reader::new(dir, scopes, question, clearance);
     reader.embed_first();
-    let turn = backlog::STORE.enter(backlog::PATIENCE).ok_or(AskMiss::Busy)?;
+    let turn = backlog::turn().ok_or(AskMiss::Busy)?;
     let gather::Read { g, ranks, in_scope } = reader.read(limit).map_err(|e| {
         eprintln!("couldn't read the store: {e}");
         if memory_store::url().is_some() { AskMiss::Busy } else { AskMiss::NoStore }

@@ -74,6 +74,13 @@ and Cloudflare (0.33 s). "Here" is a container that holds each server, and Postg
 | here, 1 server, 44 sessions, 1.4 saves/s, clean-up running | 2.8 / 3.9 / 4.0 s | 0.4 / 0.5 / 0.5 s | 589 saves, each stored once, none turned away |
 | here, 3 servers, 440 sessions, about ten times Dec 27, every trouble below | 2.8 / 4.0 / 4.1 s | 0.4 / 0.6 / 3.1 s | 1,777 saves, each stored once; 101 calls turned away and 20 cut off, all saves of which went through on retry |
 | Fly, 3 servers and Basic Postgres, 44 sessions, 1.3 saves/s | 3.1 / 4.1 / 4.2 s | 0.9 / 1.1 / 2.5 s | 589 saves, each stored once, none turned away |
+| Fly, 3 servers, 440 sessions, every trouble below, first try: **failed** | 4.1 / 8.8 / 17.5 s | 4.4 / 9.1 / 60 s | 1,652 saves stored once, 51 never accepted; most recalls turned away, 50 hung; Postgres restarted by itself |
+| here, 2 servers, a database with no CPU to spare from the first second, about ten times Dec 27 (after the fixes) | 5.0 / 6.8 / 8.2 s | 5.9 / 8.5 / 10.9 s | 242 saves, each stored once; 64 calls turned away |
+
+What the failed run taught: jobs and callers shared the database's connections, and two places for reading the store
+that dated from files, so background work starved recalls. Now jobs have 4 connections and callers 6, a read gives up
+after about 5 s, jobs run few at a time while the database is slow, and links wait. Fly doesn't show Postgres's log, so
+why it restarted isn't proven. Its settings allowed each sort 64 MB on a machine with 1 GB; ours now take 8 MB.
 
 The troubles: a clean-up beside the traffic, every server killed in turn, then 40 s each without Claude, without
 embeddings and without the database, and 3% of embedding calls hanging throughout.
