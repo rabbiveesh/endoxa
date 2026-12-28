@@ -2057,12 +2057,15 @@ most of them still hold, if the newer one only decides how, where or by whom an 
 will be handled without saying it was delivered or dropped, or if the newer one is about something else. Reply JSON: \
 {\"main_point\":\"<one sentence>\",\"verdict\":\"KEEP\"|\"MISLEADING\",\"why\":\"<12 words>\"}";
 
+/// What a memory saved without notes has in their place, from the CLI and from the viewer.
+const NO_NOTES: [&str; 2] = ["(remembered via mem CLI)", "(remembered via the mem viewer)"];
+
 /// `notes`: show what stands under each claim too. A headline can sound outdated while the page under it isn't.
 fn sweep_ask(model: &str, sys: &str, older: &Belief, newer: &Belief, stale_word: &str, notes: bool) -> Option<SweepVerdict> {
     let day = |b: &Belief| if b.said().len() >= 10 { b.said()[..10].to_string() } else { "?".into() };
-    let under = |b: &Belief, most: usize| {
-        let text: String = if notes { b.body.trim().chars().take(most).collect() } else { String::new() };
-        if text.is_empty() { text } else { format!("\nNOTES: {text}") }
+    let under = |b: &Belief, most: usize| match b.body.trim() {
+        text if notes && !text.is_empty() && !NO_NOTES.contains(&text) => format!("\nNOTES: {}", text.chars().take(most).collect::<String>()),
+        _ => String::new(),
     };
     let u = format!("OLDER ({}): {}{}\n\nNEWER ({}): {}{}", day(older), older.claim, under(older, 4000), day(newer), newer.claim, under(newer, 2000));
     match memory_embed::chat_json(&memory_embed::Ollama::from_env().url, model, sys, &u) {
@@ -3392,7 +3395,7 @@ fn belief_md(id: &str, slug: &str, scope: &str, claim: &str, refs: &[String], bo
     fm.push_str("confidence:\n  directness: stated\n  observation_count: 1\n  source_weight: 0.8\n  asserted: null\n");
     fm.push_str(&aspects.to_frontmatter());
     fm.push_str("edges: []\ncoord: null\n---\n\n");
-    fm.push_str(if !body.is_empty() { body } else if author.source == "viewer" { "(remembered via the mem viewer)" } else { "(remembered via mem CLI)" });
+    fm.push_str(if !body.is_empty() { body } else if author.source == "viewer" { NO_NOTES[1] } else { NO_NOTES[0] });
     fm.push('\n');
     fm
 }
