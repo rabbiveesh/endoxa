@@ -61,8 +61,9 @@ pub fn handle(ev: &Value, sess: &mut Session, _cfg: &HookSettings, pairs: &BTree
             let name = common_prefix(&old, &new).map(|n| format!(" (e.g. `{n}`)")).unwrap_or_default();
             format!(
                 "endoxa: you moved from {old} into {new}.{history} If they're one product, give it a name{name} and join both: \
-                 `mem scope join <name> --repo {old}` and `mem scope join <name>`. Then `mem remember --scope product` \
-                 files knowledge both repos share."
+                 `mem scope join <name> --repo {old}` and `mem scope join <name>`. Then {} \
+                 files knowledge both repos share.",
+                crate::route::say("`mem remember --scope product`", "endoxa's `remember` tool with scope product")
             )
         }
     };

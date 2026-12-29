@@ -87,6 +87,10 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   server), both hashed in `.oauth.json`, and the worker consolidates each repo recently written to
   (`worker::hosted_places`), since a server has no "here". With `MEM_IDLE_EXIT_SECS`
   it finishes due background work and exits when idle; the host wakes it on the next request. `Dockerfile` + `fly.toml` package it.
+- **`mem mcp`** (`src/local_mcp.rs`): this machine's store as MCP tools on stdin/stdout, for Claude Code here. Each call runs the
+  matching `mem` command in the session's folder, so nothing but the route differs. **The surface test** (`experiment = "surface"`,
+  `docs/design/surface-test.md`) gives a session these tools or the command. Any text that tells an agent to run `mem` must go
+  through `route::say(cli, tools)`, or the arms are told different things.
 - **A hosted store in Postgres** (`docs/design/hosted.md`): a save is committed to `saves` with a job, answered, and checked,
   embedded and linked by jobs (`serve/saves.rs`, `src/backlog.rs`, `memory_store::queue()`) that outlive a server. Servers have no disk:
   read and write anything beside the beliefs through `memory_store::side(dir)`, never `fs`. `src/clean.rs` = the daily
@@ -191,12 +195,13 @@ better instead of guessing, so **anything a change does that could matter must b
     These chain into drill-downs.
   - remember: `scope`, `kind`, `prejudge` (accepted|rejected|unavailable), `linked`, `supersedes`,
     `alike` (ids of current memories that say nearly the same, which the author was told of; absent = it didn't look), `waited` (ms in line for its turns), `again` (the same memory was already on file, so nothing was written).
+  - `via` = `mcp-local` on any of these when `mem mcp` ran it (absent = the command). mcp_local (a session's server starting): `offers`.
   - `busy` on a recall, remember or ask: a server turned it away (`backlog.rs`). `mem stats` counts it as neither
     a recall nor a memory written.
   - embed (a server's vectors for saved memories, made after the answer, or `mem embed`): `embedder`, `embedded`,
     `refused` (texts the model won't take), `failed`, `why` (as `no_vector`, or store).
   - rate: `recall`, `labels` [{rank,id,label}], `verdict`, `note`.
-  - hook: `event`, `fired`, `held`, `chars`, plus per feature; the plan hook adds `leads` (lead ids
+  - hook: `event`, `fired`, `held`, `chars`, `source` (SessionStart: startup|resume|clear|compact|fork), `worked` (Stop: it has used a tool that isn't endoxa's), plus per feature; the plan hook adds `leads` (lead ids
     filed by this call) and `asked` (lead ids whose closing asked what came of it).
   - accept (a save stored by a hosted server, before its check): `stored` (yes|already|no|unknown), `save`, `stored_ms`, `state` (checking = the verdict was late),
     `named` (an agent said which conversation it is), `named_by` (cloud|local|chat, before = the name this conversation gave on an earlier save, or app when only Claude's app said it), `app_session` (the form of what Claude's app said: cloud|local|chat|unknown|empty|absent, `object(keys)`, `untrusted` from another app), `sent` (names of the headers and `_meta` keys that came with it, never values). The `remember` it leads to
@@ -216,7 +221,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - claude_signin (a hosted server signing in to the Claude API as its Fly machine, at startup): `ok`.
 - **Sessions and arms.** The session id comes from `MEM_SESSION`, else `CLAUDE_SESSION_ID`, else
   `CLAUDE_CODE_SESSION_ID`. Set `[analytics] experiment = "<name>"` and each session gets the arm
-  "on" or "off" from a hash of its id. `MEM_ARM` forces the arm. A feature under A/B test reads
+  "on" or "off" from a hash of its id (`surface`: "mcp" or "cli"). `MEM_ARM` forces the arm. A feature under A/B test reads
   `analytics::arm()` and acts only on "on".
 - **Rating.** Recall asks for a rating on 1 recall in `[analytics] every` (default 3, 1 = every
   recall, 0 = never). It asks only where an agent is reading: a session id is set or `CLAUDECODE` is.
@@ -243,6 +248,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - saves: accepted, late, not stored; jobs that failed; clean-ups and what they found
   - names: refs that named several memories, by what was asked for
   - ask and forget counts
+  - with `--by arm`, the surface test: how many sessions are in, and once 110 are, MCP against CLI by its rule
 
 Rules when you change `mem`:
 - **New user-facing command:** start an `analytics::Event` at the top. Set fields as you go. The

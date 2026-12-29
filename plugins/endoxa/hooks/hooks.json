@@ -12,6 +12,17 @@
         ]
       }
     ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v mem >/dev/null 2>&1 && mem hook; exit 0",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "UserPromptSubmit": [
       {
         "hooks": [
@@ -59,7 +70,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Bash|TaskUpdate|TodoWrite|ExitPlanMode|mcp__.*__update_plan",
+        "matcher": "Bash|TaskUpdate|TodoWrite|ExitPlanMode|mcp__.*__update_plan|mcp__.*endoxa.*__remember",
         "hooks": [
           {
             "type": "command",

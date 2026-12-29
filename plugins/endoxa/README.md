@@ -22,7 +22,10 @@ so the next session checks X again. This plugin keeps it.
 - **Saves say where they came from.** On a save to a hosted endoxa over its connector, the session's own id is
   filled in (`hooks/session.sh`; needs node, jq or python3, not `mem`).
 
-Hooks used: `SessionStart`, `TaskCreated`, `TaskCompleted`, and `PostToolUse` on
+- **MCP or CLI.** While `[analytics] experiment = "surface"` is set, it tells each session and subagent how to reach its
+  memory, in the words of its arm ([surface-test.md](../../docs/design/surface-test.md)).
+
+Hooks used: `SessionStart`, `SubagentStart`, `TaskCreated`, `TaskCompleted`, and `PostToolUse` on
 `TaskUpdate|TodoWrite|ExitPlanMode` and the Claude desktop app's plan tool (`mcp__ccd_turn__update_plan`,
 matched as `mcp__.*__update_plan`). From an approved plan file, only lines marked `Lead:` or
 `Hypothesis:` are filed. Every hook runs `mem plan hook`, which needs no LLM call and never blocks
