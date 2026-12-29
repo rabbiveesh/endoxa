@@ -27,10 +27,12 @@ the caller signed in, the account (the first 12 hex digits of the address's SHA-
 sha256sum`), the sign-in's id and the app that asked for it. `expand` and the viewer show it first, and after it what the caller said of itself:
 the `session` it passed (its conversation), the program's name and the `refs`. `received` also has
 the conversation, as Claude's app sent it with the call (`com.anthropic/session`, which Anthropic doesn't document). The
-agent can't change that one. It is taken only from a sign-in made for an app of Claude's.
+agent can't change that one. It is taken only from a sign-in made for an app of Claude's. In practice it is an opaque
+marker (`v1.` and 32 hex digits): it tells conversations apart, but can't be opened.
 
-**A save must name its conversation**, or it is refused and told how. Where the app doesn't send one, the agent passes
-`session`: a Claude Code session's id from its environment, or `chat: ` and what it is about where there is none to read. For an app
+**A save must name its conversation**, or it is refused and told how. The agent passes
+`session` on its first save; the server keeps that name for the app's marker and puts it on the conversation's later saves.
+It is a Claude Code session's id from its environment, or `chat: ` and what it is about where there is none to read. For an app
 that doesn't send one, the endoxa plugin's `PreToolUse` hook writes the real id over whatever the model put there. To have it in cloud sessions
 and project threads, add the `rabbiveesh/endoxa` marketplace and its `endoxa` plugin to your claude.ai account at
 [claude.ai/customize/plugins](https://claude.ai/customize/plugins); new sessions load it, whatever their repository. The

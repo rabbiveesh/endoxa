@@ -199,7 +199,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - hook: `event`, `fired`, `held`, `chars`, plus per feature; the plan hook adds `leads` (lead ids
     filed by this call) and `asked` (lead ids whose closing asked what came of it).
   - accept (a save stored by a hosted server, before its check): `stored` (yes|already|no|unknown), `save`, `stored_ms`, `state` (checking = the verdict was late),
-    `named` (an agent said which conversation it is), `named_by` (cloud|local|chat, or app when only Claude's app said it), `app_session` (the form of what Claude's app said: cloud|local|chat|unknown|empty|absent, `object(keys)`, `untrusted` from another app), `sent` (names of the headers and `_meta` keys that came with it, never values). The `remember` it leads to
+    `named` (an agent said which conversation it is), `named_by` (cloud|local|chat, before = the name this conversation gave on an earlier save, or app when only Claude's app said it), `app_session` (the form of what Claude's app said: cloud|local|chat|unknown|empty|absent, `object(keys)`, `untrusted` from another app), `sent` (names of the headers and `_meta` keys that came with it, never values). The `remember` it leads to
     has `save`, `tries`, `age`, and `retry`/`part`/`recheck` when it isn't the first.
   - link (a saved memory's edges): `ok`, `edges`. job_failed: `kind`, `tries`.
   - cleanup: `swept`, `pairs`, `stale`, `dreamt`, `bridges`, `rechecked`, `split`, `errors`, `slow`, `exported` (bytes).
@@ -290,7 +290,7 @@ Rules when you change `mem`:
   new belief (non-destructive — prior worlds stay relivable).
 - Provenance is two things: `author`/`source`/`refs` are the writer's word; `received` is what this `mem` saw for itself
   (`Req.seen`, `Author.received`) and is never filled from what an agent writes. Its `conversation` is what Claude's app sent (`app_session()`).
-  `/mcp` refuses a save when neither the app nor the agent (`conversation()` in mcp.rs) says which conversation it is; the plugin's PreToolUse hook (`hooks/session.sh`) fills it in. Every value in a belief file goes through `one_line`.
+  `/mcp` refuses a conversation's first save unless the agent names it (`conversation()` in mcp.rs); `whose()` puts that name on its later ones. The plugin's PreToolUse hook (`hooks/session.sh`) fills it in. Every value in a belief file goes through `one_line`.
 - A verdict on a belief also stops what it superseded from being hidden (`defeated_with`); being superseded doesn't.
 - Edges reify: an assertional edge is its own defeasible belief authored by a *Linker* (not the
   proposition's author). Only `derived_from` (self-provenance) stays inline.
