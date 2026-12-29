@@ -23,6 +23,7 @@
 
 use super::{first_error_line, quick_recall, HookSettings, Hit, Session};
 use crate::plan::s;
+use crate::route::say;
 use serde_json::Value;
 
 /// The share of words a hit needs when embeddings didn't answer (their bar is `Tuning::failure_bar`),
@@ -57,9 +58,11 @@ pub fn handle(ev: &Value, sess: &mut Session, cfg: &HookSettings) -> Option<Stri
                 return Some(render("Auto mode blocked this. endoxa remembers:", &hits));
             }
             sess.try_nudge("denial-workaround", cfg.cap).then(|| {
-                "Auto mode blocked this, and endoxa has nothing on it. If you find another way to get it done, \
-                 `mem remember` the workaround (one claim, --kind procedure) so the next session doesn't hit the same block."
-                    .to_string()
+                format!(
+                    "Auto mode blocked this, and endoxa has nothing on it. If you find another way to get it done, \
+                     {} so the next session doesn't hit the same block.",
+                    say("`mem remember` the workaround (one claim, --kind procedure)", "save the workaround with endoxa's `remember` tool (one claim, kind procedure)")
+                )
             })
         }
         _ => None,
@@ -89,7 +92,7 @@ fn render(head: &str, hits: &[Hit]) -> String {
         let tag = if kind.is_empty() || kind == "finding" { String::new() } else { format!(" ({kind})") };
         out.push_str(&format!("\n- [{slug}]{tag} {}", crate::truncate(claim, 220)));
     }
-    out.push_str("\n(mem expand <slug> for its context)");
+    out.push_str(say("\n(mem expand <slug> for its context)", "\n(endoxa's `expand` tool shows its context)"));
     out
 }
 

@@ -74,6 +74,9 @@ pub enum Cmd {
         #[arg(long)]
         open: bool,
     },
+    /// This store as MCP tools on stdin/stdout, for a Claude Code session on this machine
+    #[command(after_help = "Add it to Claude Code:  claude mcp add-json --scope user endoxa '{\"type\":\"stdio\",\"command\":\"mem\",\"args\":[\"mcp\"],\"alwaysLoad\":true}'")]
+    Mcp,
     /// Rate the last recall's hits (local analytics; see `mem stats`)
     Rate {
         /// [rXXXXXX] then N:label for each hit (used, relevant, irrelevant, stale, wrong); `*:label` for the rest

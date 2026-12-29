@@ -119,6 +119,16 @@ pub struct Session {
     /// Belief ids already put in front of Claude this session (shown once).
     pub shown: BTreeSet<String>,
     pub ended: Option<String>,
+    /// How it began: startup, resume, clear, compact or fork, as its first SessionStart said.
+    pub source: String,
+    /// `/clear` ended it, and the session that took its place hasn't started yet.
+    pub cleared: bool,
+    /// The session `/clear` ended to start this one. The same Claude Code goes on, with the same
+    /// local server, so it keeps that one's arm.
+    pub follows: Option<String>,
+    pub arm: Option<String>,
+    /// It has called a tool other than endoxa's own.
+    pub worked: bool,
 }
 
 impl Session {
@@ -499,6 +509,49 @@ pub fn quick_recall_in(scopes: &[String], query: &str, kinds: &[&str], limit: us
     (hits, semantic.map(|_| emb.tuning()))
 }
 
+/// The session a local server started for `session` speaks to now (another one after a `/clear`), and the
+/// folder it is in.
+pub fn whereabouts(dir: &Path, session: &str) -> (String, Option<String>) {
+    let st = load_state(dir);
+    let mut now = session.to_string();
+    for _ in 0..st.sessions.len() {
+        match st.sessions.values().find(|x| !now.is_empty() && x.follows.as_deref() == Some(now.as_str())) {
+            Some(next) => now = next.id.clone(),
+            None => break,
+        }
+    }
+    let cwd = st.sessions.get(&now).map(|x| x.cwd.clone()).filter(|c| !c.is_empty());
+    (now, cwd)
+}
+
+/// A `/clear` gives the conversation a new id: tie it to the one it replaced, whose arm it keeps.
+fn follow(st: &mut HookState, id: &str, cwd: &str, experiment: &str) {
+    let Some(old) = st.sessions.values_mut().filter(|x| x.cleared && x.id != id && x.cwd == cwd).max_by(|a, b| a.ended.cmp(&b.ended)) else { return };
+    old.cleared = false;
+    let (was, arm) = (old.id.clone(), old.arm.clone().unwrap_or_else(|| crate::analytics::arm_for(&old.id, experiment)));
+    let new = st.sessions.entry(id.to_string()).or_insert_with(|| Session { id: id.to_string(), ..Session::default() });
+    new.follows = Some(was);
+    new.arm = Some(arm).filter(|a| !a.is_empty());
+}
+
+/// Whether the transcript shows a tool call that isn't about endoxa itself. A session that only talked
+/// says nothing about how memory is used, and one that only recalled mustn't count for having recalled.
+fn did_work(transcript: &str) -> bool {
+    use std::io::BufRead;
+    let Ok(f) = std::fs::File::open(transcript) else { return false };
+    std::io::BufReader::new(f).lines().map_while(Result::ok).filter(|l| l.contains("\"tool_use\"")).any(|l| {
+        let v: Value = serde_json::from_str(&l).unwrap_or_default();
+        v["message"]["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "tool_use").any(|c| {
+            let name = s(c, "name");
+            match name {
+                "ToolSearch" => false,
+                "Bash" => segments(s(&c["input"], "command")).iter().any(|seg| program(seg).rsplit('/').next() != Some("mem")),
+                _ => !(name.starts_with("mcp__") && name.contains("endoxa")),
+            }
+        })
+    })
+}
+
 /// Bookkeeping every event gets, before any feature looks at it.
 fn record(ev: &Value, sess: &mut Session, st_pairs: &mut BTreeMap<String, u32>) {
     let now = iso_now();
@@ -566,7 +619,17 @@ fn record(ev: &Value, sess: &mut Session, st_pairs: &mut BTreeMap<String, u32>) 
             let what = ["command", "file_path", "url"].iter().map(|k| s(&input, k)).find(|v| !v.is_empty()).unwrap_or("").to_string();
             sess.denials.push(Denial { tool: tool.into(), what: what.chars().take(300).collect(), reason: s(ev, "reason").into(), at: now, at_call: sess.tool_calls });
         }
-        ("SessionEnd", _) => sess.ended = Some(now),
+        ("PostToolUse", t) if t.contains("endoxa") && t.ends_with("__remember") => {
+            sess.tool_calls += 1;
+            sess.last_mem_write = sess.tool_calls;
+            sess.mem_writes += 1;
+        }
+        ("SessionStart", _) if sess.source.is_empty() => sess.source = s(ev, "source").to_string(),
+        ("Stop", _) if !sess.worked => sess.worked = did_work(s(ev, "transcript_path")),
+        ("SessionEnd", _) => {
+            sess.cleared = s(ev, "reason") == "clear";
+            sess.ended = Some(now);
+        }
         _ => {}
     }
 }
@@ -595,13 +658,27 @@ pub fn handle(ev: &Value) -> Option<String> {
     // compares like with like. Plan leads are a write, not a nudge: they run in both arms.
     // `mem hook replay` runs past transcripts: no arm, and nothing goes in the real event log.
     let replaying = std::env::var("MEM_HOOK_REPLAY").is_ok();
+    let mut st = load_state(&dir);
+    if event == "SessionStart" && s(ev, "source") == "clear" {
+        follow(&mut st, &session_id, s(ev, "cwd"), &crate::load_settings().analytics.experiment);
+    }
+    if let Some(a) = st.sessions.get(&session_id).and_then(|x| x.arm.clone()) {
+        std::env::set_var("MEM_ARM", a); // this process's own: the log line, and the wording below
+    }
     let arm = if replaying { String::new() } else { crate::analytics::arm() };
+    let surface = !replaying && crate::route::testing();
+    crate::route::hook_speaks_tools(surface && arm == "mcp");
     let mut aev = crate::analytics::Event::start("hook");
     aev.set("event", event.clone());
 
     let mut contexts: Vec<String> = Vec::new();
     let mut block: Option<String> = None;
     let mut fired: Vec<&'static str> = Vec::new();
+    // Under the surface test the instructions come from here instead of CLAUDE.md, in the arm's words.
+    if surface && !arm.is_empty() && matches!(event.as_str(), "SessionStart" | "SubagentStart") {
+        fired.push("instructions");
+        contexts.push(crate::route::instructions());
+    }
     match plan::handle(ev) {
         Some(Reply::Context(c)) => {
             fired.push("plan");
@@ -614,7 +691,6 @@ pub fn handle(ev: &Value) -> Option<String> {
         None => {}
     }
 
-    let mut st = load_state(&dir);
     let mut pairs = std::mem::take(&mut st.repo_pairs);
     let sess = st.sessions.entry(session_id.clone()).or_insert_with(|| Session { id: session_id.clone(), ..Session::default() });
     record(ev, sess, &mut pairs);
@@ -637,6 +713,11 @@ pub fn handle(ev: &Value) -> Option<String> {
     if cfg.recall {
         nudges.extend(recall::handle(ev, sess, &cfg).map(|c| ("recall", c)));
     }
+    match event.as_str() {
+        "SessionStart" => note("source", s(ev, "source")),
+        "Stop" => note("worked", sess.worked),
+        _ => {}
+    }
     st.repo_pairs = pairs;
     save_state(&dir, &mut st);
 
@@ -656,7 +737,7 @@ pub fn handle(ev: &Value) -> Option<String> {
     aev.set("held", held && fired.iter().any(|f| !f.starts_with("plan")));
     aev.set("chars", contexts.iter().map(|c| c.len()).sum::<usize>());
     if event == "SessionStart" && !replaying {
-        export_session(&session_id);
+        export_session(&session_id, st.sessions.get(&session_id).and_then(|x| x.arm.as_deref()));
         memory_embed::Embedder::from_env().warm();
     }
     // Log hook calls that did or considered something, plus session starts (the denominator).
@@ -674,7 +755,7 @@ pub fn handle(ev: &Value) -> Option<String> {
     }
     let ctx = contexts.join("\n\n");
     match event.as_str() {
-        "SessionStart" | "PostToolUse" | "PostToolUseFailure" | "UserPromptSubmit" | "Stop" | "PermissionDenied" | "CwdChanged" => {
+        "SessionStart" | "SubagentStart" | "PostToolUse" | "PostToolUseFailure" | "UserPromptSubmit" | "Stop" | "PermissionDenied" | "CwdChanged" => {
             Some(json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": ctx}}).to_string())
         }
         _ => None,
@@ -683,7 +764,7 @@ pub fn handle(ev: &Value) -> Option<String> {
 
 /// SessionStart: hand the session id to every later `mem` call in this session, through the env
 /// file Claude Code sources before each Bash command. Analytics groups and arms by it.
-fn export_session(id: &str) {
+fn export_session(id: &str, arm: Option<&str>) {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return;
     }
@@ -691,6 +772,9 @@ fn export_session(id: &str) {
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             use std::io::Write;
             let _ = writeln!(f, "export MEM_SESSION={id}");
+            if let Some(a) = arm.filter(|a| a.chars().all(|c| c.is_ascii_alphanumeric())) {
+                let _ = writeln!(f, "export MEM_ARM={a}");
+            }
         }
     }
 }

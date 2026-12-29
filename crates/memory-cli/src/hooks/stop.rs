@@ -24,6 +24,7 @@
 
 use super::{HookSettings, Session};
 use crate::plan::s;
+use crate::route::say;
 use serde_json::Value;
 
 pub const DISCOVERY: &[&str] = &[
@@ -81,7 +82,8 @@ pub fn evaluate(ev: &Value, sess: &mut Session, cfg: &HookSettings) -> Option<(&
                     "discovery",
                     format!(
                         "endoxa: this turn looks like it settled something (\"{phrase}\"). If it's worth keeping, \
-                         `mem remember` it as one claim; if not, carry on."
+                         {} as one claim; if not, carry on.",
+                        say("`mem remember` it", "save it with endoxa's `remember` tool")
                     ),
                 ));
             }
@@ -94,9 +96,10 @@ pub fn evaluate(ev: &Value, sess: &mut Session, cfg: &HookSettings) -> Option<(&
                 "fail-pass",
                 format!(
                     "endoxa: `{}` failed earlier ({}) and passes now. If what fixed it isn't obvious from the code, \
-                     `mem remember` it as one claim (the cause and the fix); otherwise carry on.",
+                     {} as one claim (the cause and the fix); otherwise carry on.",
                     f.key,
-                    crate::truncate(&f.first_line, 80)
+                    crate::truncate(&f.first_line, 80),
+                    say("`mem remember` it", "save it with endoxa's `remember` tool")
                 ),
             ));
         }
@@ -107,9 +110,10 @@ pub fn evaluate(ev: &Value, sess: &mut Session, cfg: &HookSettings) -> Option<(&
             return Some((
                 "denial-workaround",
                 format!(
-                    "endoxa: auto mode blocked `{}` earlier and you carried on. If you found another way, `mem remember` \
-                     the workaround (--kind procedure) so the next session goes straight to it.",
-                    crate::truncate(&d.what, 60)
+                    "endoxa: auto mode blocked `{}` earlier and you carried on. If you found another way, {} \
+                     so the next session goes straight to it.",
+                    crate::truncate(&d.what, 60),
+                    say("`mem remember` the workaround (--kind procedure)", "save the workaround with endoxa's `remember` tool (kind procedure)")
                 ),
             ));
         }

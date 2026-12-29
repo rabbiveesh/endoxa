@@ -25,6 +25,7 @@ mod context;
 mod db;
 mod gather;
 mod hooks;
+mod local_mcp;
 mod plan;
 mod prejudge;
 mod promote;
@@ -32,6 +33,7 @@ mod clean;
 mod export;
 mod health;
 mod client;
+mod route;
 mod serve;
 mod worker;
 mod worlds;
@@ -192,6 +194,7 @@ fn main() {
         Cmd::Scope { action: Some(cli::ScopeCmd::Join { product, repo }) } => context::cmd_join(&product, repo, true),
         Cmd::Scope { action: Some(cli::ScopeCmd::Leave { product, repo }) } => context::cmd_join(&product, repo, false),
         Cmd::Serve { host, port, open, world, store } => serve::cmd_serve(host, port, open, world, store),
+        Cmd::Mcp => local_mcp::cmd_mcp(),
         Cmd::Rate { items, verdict, note } => analytics::cmd_rate(items, verdict, note),
         Cmd::Db { action } => db::cmd_db(action),
         Cmd::Embed => backlog::cmd_embed(),
@@ -267,9 +270,9 @@ fn cmd_remember(
         }
         Err(RememberErr::Bundle { claims, reason }) => {
             eprintln!("not stored: this packs {} separate claims. {reason}", claims.len().max(2));
-            eprintln!("Store each one on its own (evidence and rationale go in --body):");
+            eprintln!("Store each one on its own (evidence and rationale go in {}):", route::say("--body", "`evidence`"));
             for c in &claims {
-                eprintln!("  mem remember {}", shell_quote(c));
+                eprintln!("{}", if route::local() { format!("  - {c}") } else { format!("  mem remember {}", shell_quote(c)) });
             }
             ev.finish(); // exit skips drops
             std::process::exit(3);
@@ -308,7 +311,7 @@ pub(crate) struct Author {
 impl Author {
     pub(crate) fn cli() -> Author {
         let session = Some(analytics::session()).filter(|s| !s.is_empty()).unwrap_or_else(|| "mem".into());
-        let mut received = vec![("via".to_string(), "cli".to_string())];
+        let mut received = vec![("via".to_string(), if route::local() { route::LOCAL } else { "cli" }.to_string())];
         received.extend(std::env::var("USER").ok().filter(|u| !u.is_empty()).map(|u| ("user".into(), u)));
         received.extend(context::machine().map(|m| ("machine".into(), m)));
         Author { kind: "agent".into(), id: "cli".into(), source: "cli".into(), session, client: String::new(), received }
@@ -645,6 +648,9 @@ fn on_file(dir: &std::path::Path, claim: &str, body: &str, tags: &[String], acti
     Ok(found.map(|b| (b.id.clone(), b.slug.clone(), held(b))))
 }
 
+/// How a memory is added, where a recall found none.
+const KEEP_IT: &str = "mem remember \"<claim>\"";
+
 fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     let query = query.trim().to_string();
     if query.is_empty() {
@@ -665,13 +671,14 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
         match recall_core(&dir, scopes.clone(), &query, limit, None) {
             Ok(r) => r,
             Err(RecallMiss::NoStore | RecallMiss::Busy) => {
-                println!("No memories yet. Add one:  mem remember \"<a thing you learned>\"");
+                println!("No memories yet. Add one:  {}", route::say("mem remember \"<a thing you learned>\"", "`remember`"));
                 return;
             }
             Err(RecallMiss::NoScope) => {
                 println!(
-                    "Nothing in scope ({}). Add one:  mem remember \"<claim>\"   (or onboard a repo:  mem onboard <repo>)",
-                    scopes.join(", ")
+                    "Nothing in scope ({}). Add one:  {}   (or onboard a repo:  mem onboard <repo>)",
+                    scopes.join(", "),
+                    route::say(KEEP_IT, "`remember`")
                 );
                 return;
             }
@@ -681,7 +688,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
                 if dropped > 0 {
                     println!("Nothing CURRENT for \"{query}\" — but {dropped} matching belief(s) here were superseded/retracted (the answer changed over time).");
                 } else {
-                    println!("Nothing recalled for \"{query}\". Try fewer/broader words, or add it:  mem remember \"<claim>\"");
+                    println!("Nothing recalled for \"{query}\". Try fewer/broader words, or add it:  {}", route::say(KEEP_IT, "`remember`"));
                 }
                 return;
             }
@@ -699,7 +706,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     }
     if hits.is_empty() {
         let near = best_below.map(|b| format!(" (the nearest scored {b:.2}, under the {floor:.2} floor)")).unwrap_or_default();
-        println!("Nothing on file here for \"{query}\"{near}. If you work it out, keep it:  mem remember \"<claim>\"");
+        println!("Nothing on file here for \"{query}\"{near}. If you work it out, keep it:  {}", route::say(KEEP_IT, "`remember`"));
     } else {
         println!(
             "Recalled {} current belief(s) [{mode}; {dropped} superseded/refuted dropped]:\n",
@@ -719,7 +726,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
         if !aff.is_empty() {
             any_expandable = true;
         }
-        let tag = if aff.is_empty() { String::new() } else { format!("   ({aff} → mem expand)") };
+        let tag = if aff.is_empty() { String::new() } else { format!("   ({aff} → {})", route::say("mem expand", "`expand`")) };
         // Name what it conflicts with (the other endpoint of the attacks edge), falling back to a
         // bare flag if we somehow can't resolve a slug. Carry the Dubois–Prade ⟨necessity,possibility⟩
         // band (V1 affordance, carry-don't-drive): a contested CURRENT belief keeps its necessity but
@@ -781,7 +788,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
         }
     }
     if any_expandable {
-        println!("\ndrill into linked context: mem expand <slug>");
+        println!("\ndrill into linked context: {}", route::say("mem expand <slug>", "`expand` with the [name]"));
     }
     if any_contest {
         println!("⚑ = changed on another branch; it still holds here until that branch merges (or `mem forget` it here).");

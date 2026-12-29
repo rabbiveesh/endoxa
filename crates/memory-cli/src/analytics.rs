@@ -69,7 +69,7 @@ pub fn session() -> String {
 }
 
 /// The A/B arm for this session: `MEM_ARM` if set; else, when an experiment is named, "on" or
-/// "off" from a stable hash of experiment + session; else "" (no experiment running).
+/// "off" (in the surface test, "mcp" or "cli") from a stable hash of experiment + session; else "" (no experiment running).
 /// Features under test (the hooks) read this to decide whether to act.
 #[allow(dead_code)] // the hooks branches are its first callers
 pub fn arm() -> String {
@@ -85,7 +85,11 @@ pub fn arm_for(session: &str, experiment: &str) -> String {
     if experiment.is_empty() || session.is_empty() {
         return String::new();
     }
-    if fnv(&format!("{experiment}|{session}")).is_multiple_of(2) { "on".into() } else { "off".into() }
+    let on = fnv(&format!("{experiment}|{session}")).is_multiple_of(2);
+    if experiment == crate::route::EXPERIMENT {
+        return if on { "mcp" } else { "cli" }.into();
+    }
+    if on { "on".into() } else { "off".into() }
 }
 
 fn fnv(s: &str) -> u64 {
@@ -120,6 +124,9 @@ impl Event {
         let mut fields = Map::new();
         if memory_store::url().is_some() {
             fields.insert("store".into(), "postgres".into()); // absent = files
+        }
+        if crate::route::local() {
+            fields.insert("via".into(), crate::route::LOCAL.into());
         }
         Event { cmd, start: Instant::now(), fields, done: false }
     }
@@ -324,10 +331,16 @@ pub fn note_recall_in(ev: &mut Event, session: String, query: &str, hits: &[Stri
 }
 
 pub fn rate_prompt(id: &str) -> String {
+    let labels = LABELS.join(" · ");
+    if crate::route::local() {
+        return format!(
+            "\nrate this recall ({id}), after you've used it:  `rate` with recall \"{id}\", a label per rank and a verdict\n  \
+             labels: {labels}  (`rest` covers the hits you don't name)"
+        );
+    }
     format!(
         "\nrate this recall ({id}), after you've used it:  mem rate {id} 1:used 2:irrelevant … --verdict answered|partial|missed\n  \
-         labels: {}  (`*:label` covers the hits you don't name)",
-        LABELS.join(" · ")
+         labels: {labels}  (`*:label` covers the hits you don't name)"
     )
 }
 
@@ -692,7 +705,7 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
             }
         }
         g.unnamed += usize::from(e["refused"] == "no_session");
-        if e["via"] == "mcp" {
+        if e["via"] == "mcp" || e["via"] == crate::route::LOCAL {
             let i = ["recall", "expand", "ask", "remember", "rate", "mcp", "signin"].iter().position(|c| e["cmd"] == *c);
             // `mcp` is a call turned away before it reached a tool, `signin` only counts when it worked
             if let Some(i) = i.filter(|i| *i != 6 || e["ok"] == true) {
@@ -1010,10 +1023,131 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
         }
         println!("  other     ask {} · forget {} ({} memories held again)\n", g.asks, g.forgets, g.restored);
     }
+    if by == "arm" {
+        if let Some(text) = surface_report(&surface_sessions(&events)) {
+            println!("{text}\n");
+        }
+    }
     if ghosts > 0 {
         println!("left out {ghosts} start-only session(s) outside any repo: endoxa's own `claude -p` model calls, logged before hooks learned to skip them");
     }
     println!("log: {}  (local only)", log_place(&dir));
+}
+
+/// How many sessions the surface test needs before it is read (docs/design/surface-test.md).
+const SURFACE_SESSIONS: usize = 110;
+
+/// One session of the surface test.
+#[derive(Default)]
+struct Surfaced {
+    arm: String,
+    /// Its first SessionStart was a plain start: a fork or a resumed session brings a history along.
+    new: bool,
+    seen: bool,
+    worked: bool,
+    recalls: usize,
+    /// Hits rated used or relevant.
+    useful: usize,
+    /// Recalls rated with a verdict, and those of them that were answered.
+    verdicts: [usize; 2],
+    remembers: usize,
+    expands: usize,
+    /// Calls to memory, and those that took the other arm's route.
+    calls: [usize; 2],
+}
+
+/// The sessions that began in the surface test, by id. The events are in the order they happened.
+fn surface_sessions(events: &[Value]) -> BTreeMap<String, Surfaced> {
+    let mut out: BTreeMap<String, Surfaced> = BTreeMap::new();
+    for e in events {
+        let id = e["session"].as_str().unwrap_or("");
+        if id.is_empty() {
+            continue;
+        }
+        let x = out.entry(id.to_string()).or_default();
+        let cmd = e["cmd"].as_str().unwrap_or("");
+        if cmd == "hook" && e["event"] == "SessionStart" && !x.seen {
+            x.seen = true;
+            x.arm = e["arm"].as_str().unwrap_or("").to_string();
+            x.new = e["source"] == "startup";
+        }
+        x.worked |= e["worked"] == true;
+        if !["recall", "expand", "ask", "remember", "rate"].contains(&cmd) {
+            continue;
+        }
+        x.calls[0] += 1;
+        x.calls[1] += usize::from((e["via"] == crate::route::LOCAL) != (e["arm"] == "mcp"));
+        match cmd {
+            "recall" => x.recalls += 1,
+            "expand" => x.expands += 1,
+            "remember" => x.remembers += usize::from(e["again"] != true && e["prejudge"] != "rejected"),
+            "rate" => {
+                x.useful += e["labels"].as_array().into_iter().flatten().filter(|l| l["label"] == "used" || l["label"] == "relevant").count();
+                x.verdicts[0] += usize::from(e["verdict"].is_string());
+                x.verdicts[1] += usize::from(e["verdict"] == "answered");
+            }
+            _ => {}
+        }
+    }
+    out.retain(|_, x| x.arm == "cli" || x.arm == "mcp");
+    out
+}
+
+/// Mean and variance of the mean.
+fn mean_var(v: &[f64]) -> (f64, f64) {
+    let n = v.len() as f64;
+    let m = v.iter().sum::<f64>() / n;
+    (m, v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (n - 1.0) / n)
+}
+
+/// The surface test: recalls per new working session, MCP tools against the command. It keeps its
+/// result to itself until enough sessions are in, so that nobody stops it on a lucky week.
+fn surface_report(all: &BTreeMap<String, Surfaced>) -> Option<String> {
+    if all.is_empty() {
+        return None;
+    }
+    let of = |arm: &str| all.values().filter(|x| x.new && x.worked && x.arm == arm).collect::<Vec<_>>();
+    let (cli, mcp) = (of("cli"), of("mcp"));
+    let n = cli.len() + mcp.len();
+    let (calls, crossed) = all.values().fold((0, 0), |(a, b), x| (a + x.calls[0], b + x.calls[1]));
+    let mut out = format!(
+        "MCP or CLI  {n} of {SURFACE_SESSIONS} new working sessions ({} cli, {} mcp) · {} forked, resumed or without work left out · {crossed} of {calls} memory calls took the other route",
+        cli.len(),
+        mcp.len(),
+        all.len() - n
+    );
+    if n < SURFACE_SESSIONS || cli.len() < 2 || mcp.len() < 2 {
+        out.push_str("\n  the comparison shows once they are all in; don't judge from the totals above");
+        return Some(out);
+    }
+    let per = |v: &[&Surfaced], f: fn(&Surfaced) -> usize| v.iter().map(|x| f(x)).sum::<usize>() as f64 / v.len() as f64;
+    for (name, v) in [("cli", &cli), ("mcp", &mcp)] {
+        let mut r: Vec<u64> = v.iter().map(|x| x.recalls as u64).collect();
+        let verdicts = v.iter().fold([0, 0], |a, x| [a[0] + x.verdicts[0], a[1] + x.verdicts[1]]);
+        out.push_str(&format!(
+            "\n  {name}  recalls per session: median {}, mean {:.2} · none in {} · useful hits {:.2} · answered {} · saved {:.2} · expanded {:.2}",
+            quantile(&mut r, 0.5),
+            per(v, |x| x.recalls),
+            pct(v.iter().filter(|x| x.recalls == 0).count(), v.len()),
+            per(v, |x| x.useful),
+            pct(verdicts[1], verdicts[0]),
+            per(v, |x| x.remembers),
+            per(v, |x| x.expands)
+        ));
+    }
+    // On a log scale, so that one very busy session can't decide it. None counts as half a recall.
+    let logs = |v: &[&Surfaced]| v.iter().map(|x| (x.recalls as f64).max(0.5).ln()).collect::<Vec<_>>();
+    let ((a, va), (b, vb)) = (mean_var(&logs(&cli)), mean_var(&logs(&mcp)));
+    let half = 1.96 * (va + vb).sqrt();
+    let (ratio, low, high) = ((b - a).exp(), (b - a - half).exp(), (b - a + half).exp());
+    let useful = per(&mcp, |x| x.useful) >= per(&cli, |x| x.useful);
+    let verdict = if ratio >= 1.5 && low > 1.0 && useful {
+        "MCP wins by the rule set beforehand"
+    } else {
+        "MCP doesn't reach the rule set beforehand, so the CLI stays"
+    };
+    out.push_str(&format!("\n  MCP sessions recall {ratio:.2} times as often (95% interval {low:.2} to {high:.2}), useful hits {} → {verdict}", if useful { "hold" } else { "drop" }));
+    Some(out)
 }
 
 /// Before `MEM_CHILD`, every `claude -p` endoxa ran as a model call (prejudge, judge) fired the
@@ -1028,7 +1162,7 @@ fn drop_judge_ghosts(events: &mut Vec<Value>) -> usize {
         if sess.is_empty() {
             continue;
         }
-        let ghost_line = e["cmd"] == "hook" && e["event"] == "SessionStart" && e["repo"].as_str().unwrap_or("").is_empty();
+        let ghost_line = e["cmd"] == "mcp_local" || e["cmd"] == "hook" && e["event"] == "SessionStart" && e["repo"].as_str().unwrap_or("").is_empty();
         let v = only_start.entry(sess).or_insert(true);
         *v &= ghost_line;
     }
@@ -1052,6 +1186,65 @@ mod tests {
         assert_eq!(a, arm_for("s1", "hooks"));
         let arms: HashSet<String> = (0..40).map(|i| arm_for(&format!("s{i}"), "hooks")).collect();
         assert_eq!(arms, ["on", "off"].iter().map(|s| s.to_string()).collect());
+    }
+
+    #[test]
+    fn the_surface_test_has_its_own_arms() {
+        std::env::remove_var("MEM_ARM");
+        let arms: HashSet<String> = (0..40).map(|i| arm_for(&format!("s{i}"), "surface")).collect();
+        assert_eq!(arms, ["mcp", "cli"].iter().map(|s| s.to_string()).collect());
+    }
+
+    /// `n` sessions an arm; `recalls` says how often each arm's sessions recalled.
+    fn surface_log(n: usize, recalls: impl Fn(&str, usize) -> usize, useful: impl Fn(&str) -> &'static str) -> Vec<Value> {
+        let mut out = Vec::new();
+        for arm in ["cli", "mcp"] {
+            for i in 0..n {
+                let ev = |v: Value| {
+                    let mut v = v;
+                    v["session"] = json!(format!("{arm}{i}"));
+                    v["arm"] = json!(arm);
+                    if arm == "mcp" && v["cmd"] != "hook" {
+                        v["via"] = json!("mcp-local");
+                    }
+                    v
+                };
+                out.push(ev(json!({"cmd": "hook", "event": "SessionStart", "source": "startup"})));
+                for _ in 0..recalls(arm, i) {
+                    out.push(ev(json!({"cmd": "recall"})));
+                    out.push(ev(json!({"cmd": "rate", "labels": [{"label": useful(arm)}], "verdict": "answered"})));
+                }
+                out.push(ev(json!({"cmd": "hook", "event": "Stop", "worked": true})));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_surface_test_is_read_only_when_complete_and_by_its_rule() {
+        let read = |log: &[Value]| surface_report(&surface_sessions(log)).unwrap();
+        let more = |arm: &str, i: usize| if arm == "mcp" { 4 + i % 5 } else { 2 + i % 3 };
+        let early = read(&surface_log(20, more, |_| "used"));
+        assert!(early.contains("40 of 110") && !early.contains("times as often"), "{early}");
+        let won = read(&surface_log(55, more, |_| "used"));
+        assert!(won.contains("MCP wins"), "{won}");
+        let noise = read(&surface_log(55, more, |arm| if arm == "mcp" { "irrelevant" } else { "used" }));
+        assert!(noise.contains("useful hits drop") && noise.contains("the CLI stays"), "{noise}");
+        let same = read(&surface_log(55, |_, i| i % 6, |_| "used"));
+        assert!(same.contains("1.00 times") && same.contains("the CLI stays"), "{same}");
+        assert!(surface_report(&surface_sessions(&[json!({"cmd": "hook", "event": "SessionStart", "session": "a", "arm": "on"})])).is_none());
+    }
+
+    #[test]
+    fn forks_idle_sessions_and_the_other_route_are_told_apart() {
+        let mut log = surface_log(1, |_, _| 1, |_| "used");
+        for (id, source, worked) in [("fork", "fork", true), ("idle", "startup", false)] {
+            log.push(json!({"cmd": "hook", "event": "SessionStart", "source": source, "session": id, "arm": "mcp"}));
+            log.push(json!({"cmd": "hook", "event": "Stop", "worked": worked, "session": id, "arm": "mcp"}));
+        }
+        log.push(json!({"cmd": "recall", "session": "mcp0", "arm": "mcp"})); // `mem recall` though it has the tools
+        let text = surface_report(&surface_sessions(&log)).unwrap();
+        assert!(text.contains("2 of 110") && text.contains("2 forked, resumed or without work") && text.contains("1 of 5 memory calls"), "{text}");
     }
 
     #[test]
