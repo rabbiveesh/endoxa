@@ -239,7 +239,7 @@ fn an_overloaded_server_shows_in_its_stats() {
     assert!(out.contains("3 memories embedded afterwards in 4s · model failed 1 times"), "{out}");
     assert!(out.contains("1 stored first · 1 not stored · 1 answered before the check was done · 1 linked with 2 edge(s) · 1 job tries failed"), "{out}");
     assert!(out.contains("1 run(s), 0 stopped early · 40 memories looked at · 3 pairs judged, 1 stale · 0 connections · 2 checked late, 1 split"), "{out}");
-    assert!(out.contains("0 of 1 agent saves named their conversation"), "{out}");
+    assert!(out.contains("0 of 1 agent saves named their conversation (0 a chat) · 0 sent back"), "{out}");
     // A call that was turned away recalled and saved nothing.
     assert!(out.contains("remember  1") && !out.contains("recall    1"), "{out}");
 }

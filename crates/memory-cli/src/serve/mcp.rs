@@ -250,8 +250,8 @@ fn tools() -> Value {
                 "kind": { "type": "string", "description": "Optional: what sort of claim it is. Left out, it is worked out for you.", "enum": memory_core::Aspects::VOCAB[0].1 },
                 "split_of": { "type": "string", "description": "When a save came back asking for one claim at a time: the id it gave, on each of the parts." },
                 "refs": { "type": "array", "items": { "type": "string" }, "description": "Files, commits, PRs or links that back it." },
-                "session": { "type": "string", "description": "The link or id of the conversation you are in, if you know it, like https://claude.ai/code/session_…: how the user finds out later who wrote this and why." }
-            }, "required": ["claim"], "additionalProperties": false },
+                "session": { "type": "string", "description": SESSION }
+            }, "required": ["claim", "session"], "additionalProperties": false },
             "annotations": { "title": "Save a memory", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
         },
         {
@@ -347,12 +347,16 @@ fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>, m
             if repo.is_none() && !everywhere && toolchains.is_empty() {
                 return refuse("no_place", "Say where this holds: pass `repo` as owner/name, or `everywhere: true` if it holds in every repository. Nothing was saved.".into());
             }
+            let Some((conversation, named)) = text("session").and_then(conversation) else {
+                return refuse("no_session", format!("Nothing was saved: say which conversation this is in `session`, then send the same save again. {SESSION}"));
+            };
             let scope: Vec<String> = toolchains.iter().map(|t| format!("toolchain:{t}")).collect();
             let body = json!({
                 "claim": claim, "body": text("evidence"), "split_of": text("split_of"), "supersedes": text("supersedes"), "kind": text("kind"), "refs": list("refs"),
                 "global": everywhere, "scope": scope, "view": "mcp",
                 "author": { "kind": "agent", "id": "mcp", "source": "mcp", "client": client_name(r, meta),
-                            "session": text("session").map_or_else(|| format!("mcp-{session}"), |x| x.chars().filter(|c| !c.is_control()).take(200).collect()) },
+                            "session": conversation },
+                "named": named,
                 "sent": sent_names(r, meta),
             });
             let resp = super::api_remember(s, &req("remember", "", Some(body)));
@@ -376,6 +380,27 @@ fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>, m
             answer(super::api_rate(&req("rate", "", Some(body)))).map(|v| format!("Rated {id}: {} label(s).", v["labels"]))
         }
     })
+}
+
+const SESSION: &str = "Which conversation this is, so the user can find out later who wrote it and why. A save without it is refused. \
+In Claude Code, the output of `echo \"${CLAUDE_CODE_REMOTE_SESSION_ID:-$CLAUDE_CODE_SESSION_ID}\"`. Where you can't run a command (a claude.ai chat, the phone app), `chat: ` and a few words on what the conversation is about. Never make an id up.";
+
+/// The conversation a save names, as it is kept, and what sort of name that is. The writer's word: nothing
+/// here can check that the conversation exists, only that what came is one of the names we ask for.
+fn conversation(given: &str) -> Option<(String, &'static str)> {
+    let x = memory_core::one_line(given);
+    let id = |s: &str| s.len() >= 10 && s.len() <= 80 && s.chars().all(|c| c.is_ascii_alphanumeric());
+    let uuid = |s: &str| s.len() == 36 && s.char_indices().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_hexdigit() });
+    let last = x.strip_prefix("https://claude.ai/").map(|p| p.split(['?', '#']).next().unwrap_or("").rsplit('/').next().unwrap_or(""));
+    let bare = last.unwrap_or(&x);
+    if let Some(s) = bare.strip_prefix("cse_").or(bare.strip_prefix("session_")).filter(|s| id(s)) {
+        return Some((format!("https://claude.ai/code/session_{s}"), "cloud"));
+    }
+    if uuid(bare) {
+        return Some(if last.is_some() { (format!("https://claude.ai/chat/{bare}"), "chat") } else { (x, "local") });
+    }
+    let about = x.strip_prefix("chat:")?.trim();
+    (about.chars().filter(|c| c.is_alphabetic()).count() >= 5).then(|| (format!("chat: {}", about.chars().take(150).collect::<String>()), "chat"))
 }
 
 /// What the client calls itself.

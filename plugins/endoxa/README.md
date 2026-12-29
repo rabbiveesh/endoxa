@@ -19,6 +19,9 @@ so the next session checks X again. This plugin keeps it.
 - **Steps aren't recorded.** Items like "run the tests" stay out of the belief log.
 - **Open leads carry over.** A new session in the same scope starts with the leads still open there.
 
+- **Saves say where they came from.** On a save to a hosted endoxa over its connector, the session's own id is
+  filled in (`hooks/session.sh`; needs node, jq or python3, not `mem`).
+
 Hooks used: `SessionStart`, `TaskCreated`, `TaskCompleted`, and `PostToolUse` on
 `TaskUpdate|TodoWrite|ExitPlanMode` and the Claude desktop app's plan tool (`mcp__ccd_turn__update_plan`,
 matched as `mcp__.*__update_plan`). From an approved plan file, only lines marked `Lead:` or
@@ -26,6 +29,9 @@ matched as `mcp__.*__update_plan`). From an approved plan file, only lines marke
 an action, except for the single "what came of it?" hold on closing a lead.
 
 ## Install
+
+For cloud sessions, add this marketplace and plugin at claude.ai/customize/plugins instead
+([hosting.md](../../docs/hosting.md)). On your own machine:
 
 1. Install `mem` from this repo and make sure it's on your `PATH`:
    `cargo install --path crates/memory-cli`

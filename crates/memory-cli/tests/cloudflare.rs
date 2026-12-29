@@ -163,7 +163,10 @@ fn start(sb: &Sandbox) -> Server {
     s
 }
 
-fn tool(port: u16, name: &str, args: Value) -> String {
+fn tool(port: u16, name: &str, mut args: Value) -> String {
+    if name == "remember" {
+        args["session"] = json!("cse_01abcdefghijkl");
+    }
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }).to_string();
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     write!(s, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer t\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();

@@ -111,6 +111,7 @@ pub(super) fn accept(q: &dyn Queue, sent: &Sent) -> Resp {
     ev.set("via", sent.via.to_string());
     if sent.agent() {
         ev.set("named", !sent.author.session.starts_with("mcp-"));
+        ev.set("named_by", sent.body["named"].clone());
         ev.set("sent", sent.body["sent"].clone());
     }
     if let Some(s) = sent.session {

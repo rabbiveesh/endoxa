@@ -311,7 +311,7 @@ def main():
             if time.time() > t0 + a.minutes * 60: return
             claim = f"Session{n} step{i} found that rule{r.randrange(10**6)} of the parser needs node{r.randrange(10**6)}."
             with lock: claims.append(claim)
-            if not tell("save", "remember", {"claim": claim, "evidence": f"Seen in run {n}.{i}.", "repo": REPO}):
+            if not tell("save", "remember", {"claim": claim, "evidence": f"Seen in run {n}.{i}.", "repo": REPO, "session": f"cse_load{n:08d}"}):
                 with lock: lost.append(claim)
             time.sleep(r.expovariate(1 / a.pace))
             if i % 2 == 0:
