@@ -50,7 +50,7 @@ pub fn request(v: &Value, author: Author, ctx: Option<crate::context::Context>) 
     };
     // One value a line in a stored memory. It is flattened there too; here the caller hears why.
     let broken = |k: &str| strs(k).iter().any(|x| x.trim().contains(char::is_control));
-    if let Some(k) = ["scope", "refs", "supersedes", "rel", "about", "context", "until", "as_of"].into_iter().find(|k| broken(k)) {
+    if let Some(k) = ["scope", "refs", "supersedes", "both_hold", "rel", "about", "context", "until", "as_of"].into_iter().find(|k| broken(k)) {
         return Err(format!("Nothing was saved: `{k}` can't have line breaks in it"));
     }
     if ctx.iter().flat_map(|c| c.tags()).any(|t| t.contains(char::is_control)) {
@@ -63,6 +63,7 @@ pub fn request(v: &Value, author: Author, ctx: Option<crate::context::Context>) 
     Ok(RememberReq {
         claim,
         supersedes: str_of("supersedes"),
+        both_hold: strs("both_hold"),
         global: flag("global"),
         scope_flags: strs("scope"),
         refs: strs("refs"),
@@ -100,7 +101,10 @@ impl Sent<'_> {
     }
     /// The same thing sent again is the same save: who sent it and when don't count.
     fn key(&self) -> String {
-        let what = json!([self.body["claim"], self.body["body"], self.body["scope"], self.body["global"], self.body["supersedes"], self.body["keep_bundle"], self.body["about"], self.context]);
+        let mut what = json!([self.body["claim"], self.body["body"], self.body["scope"], self.body["global"], self.body["supersedes"], self.body["keep_bundle"], self.body["about"], self.context]);
+        if let (Some(both), Some(w)) = (self.body["both_hold"].as_array().filter(|b| !b.is_empty()), what.as_array_mut()) {
+            w.push(json!(both));
+        }
         memory_core::hash::sha256_hex(what.to_string().as_bytes())
     }
 }

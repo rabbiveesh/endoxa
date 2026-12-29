@@ -1040,6 +1040,9 @@ impl Graph {
                         if r.kind.is_defeating() && !matches!(r.kind, EdgeKind::Supersedes)
                             && self.id_index.contains_key(&r.object)
                             && !suppress.contains(&r.subject)
+                            // A verdict one belief gives on another falls with the belief that gives it. A
+                            // `forget` names its own target, so it has no such belief.
+                            && (r.subject == r.object || !by_verdict.contains(&r.subject))
                         {
                             next.insert(r.object.clone());
                             next_v.insert(r.object.clone());
@@ -1378,6 +1381,27 @@ provenance:\n  txn_time: 2026-06-04T12:00:00Z\n  valid_time:\n    start: 2020-12
         let d = g.defeated_in(&w);
         assert!(!d.contains("v1"), "dissent: verdict1 relives");
         assert!(d.contains("orig"), "dissent: original is defeated by the relived verdict1");
+    }
+
+    /// A verdict given in a belief's name holds only as long as that belief isn't itself judged wrong. Being
+    /// replaced by a newer version of it is no judgment, and a `forget` (which names its own target) stands alone.
+    #[test]
+    fn a_verdict_falls_with_the_belief_that_gives_it() {
+        let rel = |id: &str, kind: EdgeKind, s: &str, o: &str| {
+            let mut b = content(id, id);
+            b.relation = Some(Relation { kind, subject: s.into(), object: o.into() });
+            b
+        };
+        let mut all = vec![content("a", "a"), content("b", "b"), content("why", "why"), content("why2", "why2")];
+        all.push(rel("clash", EdgeKind::Attacks, "a", "b"));
+        all.push(rel("settle", EdgeKind::Retracts, "why", "clash"));
+        assert!(Graph::from_beliefs(all.clone()).defeated().contains("clash"));
+        let mut newer = all.clone();
+        newer.push(rel("n", EdgeKind::Supersedes, "why2", "why"));
+        assert!(Graph::from_beliefs(newer).defeated().contains("clash"), "a newer version keeps the verdict");
+        all.push(rel("f", EdgeKind::Retracts, "why", "why"));
+        let d = Graph::from_beliefs(all).defeated();
+        assert!(d.contains("why") && !d.contains("clash"), "the clash shows again");
     }
 
     #[test]

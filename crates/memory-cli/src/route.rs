@@ -43,7 +43,7 @@ pub fn instructions() -> String {
          - Before a task: {}. NEVER skip this, there are important steps for how we like to run the project\n\
          - When you learn something durable: {}.\n\n\
          After a recall, it asks you to rate how it was. ALWAYS do this{} - this is how it gets better for us.\n\n\
-         Just state things as they are now. Don't look up or update old memories: the system supersedes outdated beliefs automatically.",
+         Just state things as they are now, and don't go looking for old memories to update. But when a memory you were shown is no longer true, put it right then and there: {}. A decision or preference of the user's only changes when they say so.",
         say("`mem` CLI", "endoxa tools"),
         say("`mem recall \"<what you need>\"`", "call endoxa's `recall` tool with what you need"),
         say(
@@ -51,5 +51,9 @@ pub fn instructions() -> String {
             "call endoxa's `remember` tool with the point, in one line, one fact per call, claim crisp, detail in `evidence`"
         ),
         say(", with `mem rate`", ", with endoxa's `rate` tool"),
+        say(
+            "`mem remember --supersedes <its name> \"<what is true now>\"`, with what you saw in `--body`",
+            "call `remember` with what is true now, `supersedes` naming it, and what you saw in `evidence`"
+        ),
     )
 }

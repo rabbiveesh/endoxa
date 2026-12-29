@@ -35,6 +35,7 @@ mod health;
 mod client;
 mod route;
 mod serve;
+mod settle;
 mod worker;
 mod worlds;
 
@@ -150,8 +151,8 @@ fn main() {
         }
     }
     match cmd {
-        Cmd::Remember { claim, supersedes, global, scopes, refs, body, aspects, no_prejudge } => {
-            cmd_remember(claim.join(" "), supersedes, global, scopes, refs, body, aspects, no_prejudge)
+        Cmd::Remember { claim, supersedes, both_hold, global, scopes, refs, body, aspects, no_prejudge } => {
+            cmd_remember(claim.join(" "), supersedes, both_hold, global, scopes, refs, body, aspects, no_prejudge)
         }
         Cmd::Recall { query, limit, no_bridges } => cmd_recall(query.join(" "), limit, no_bridges),
         Cmd::Expand { reference } => cmd_expand(reference),
@@ -208,6 +209,7 @@ fn main() {
 fn cmd_remember(
     claim: String,
     supersedes: Option<String>,
+    both_hold: Vec<String>,
     global: bool,
     scope_flags: Vec<String>,
     refs: Vec<String>,
@@ -230,6 +232,7 @@ fn cmd_remember(
     let req = RememberReq {
         claim,
         supersedes,
+        both_hold,
         global,
         scope_flags,
         refs,
@@ -321,6 +324,8 @@ impl Author {
 pub(crate) struct RememberReq {
     pub claim: String,
     pub supersedes: Option<String>,
+    /// Memories marked as contradicting each other that both hold, as this one explains.
+    pub both_hold: Vec<String>,
     pub global: bool,
     pub scope_flags: Vec<String>,
     pub refs: Vec<String>,
@@ -395,7 +400,7 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     // WHERE IT HOLDS: the author's --scope/--global tags, else the prejudge's pick, else here.
     let ctx = req.ctx.clone().unwrap_or_else(context::Context::detect);
     let mut tags = author_tags(&req, &ctx)?;
-    let RememberReq { claim, supersedes, refs, body, mut aspects, no_prejudge, keep_bundle, author, link, at, must_judge, part, .. } = req;
+    let RememberReq { claim, supersedes, both_hold, refs, body, mut aspects, no_prejudge, keep_bundle, author, link, at, must_judge, part, .. } = req;
     let claim = memory_core::one_line(&claim);
     if claim.is_empty() {
         return Err(RememberErr::Usage("remember needs a claim".into()));
@@ -422,6 +427,19 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
         return Err(RememberErr::Usage(format!("Nothing was saved. {why}")));
     }
     let unclear = unclear.map(|why| format!("Nothing was replaced. {why}"));
+    // The same for two memories that are said to agree after all.
+    let clash = if both_hold.is_empty() { Ok(Vec::new()) } else { settle::clashes(&dir, &both_hold, &[ctx.tags(), tags.clone()].concat()) };
+    if let (Err(why), true) = (&clash, at.is_none()) {
+        return Err(RememberErr::Usage(format!("Nothing was saved. {why}")));
+    }
+    let (clash, unsettled) = match clash {
+        Ok(c) => (c, None),
+        Err(why) => (Vec::new(), Some(format!("No contradiction was settled. {why}"))),
+    };
+    let unclear = match (unclear, unsettled) {
+        (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+        (a, b) => a.or(b),
+    };
     let author_scoped = !tags.is_empty();
     let here = ctx.write_home();
     ev.set("supersedes", supersedes.is_some());
@@ -443,7 +461,8 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     if let Some((id, slug, tags)) = on_file(&dir, &claim, if part { "" } else { &body }, &tags, &ctx.tags())?.filter(|(had, ..)| !resumed || *had != id) {
         ev.set("again", true);
         ev.set("id", id.clone());
-        let linked = if hints.is_empty() { 0 } else { consolidate(&dir, &id, &tags[0], ctx.tags(), &hints) };
+        let mut linked = if hints.is_empty() { 0 } else { consolidate(&dir, &id, &tags[0], ctx.tags(), &hints, ev) };
+        linked += settled(&dir, &id, &clash, &tags[0], ev);
         ev.set("linked", linked);
         return Ok(RememberOut { id, slug, tags, linked, aspects, again: true, prejudge: "off", note: unclear });
     }
@@ -510,7 +529,7 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     ev.set("waited", turn.as_ref().map_or(0, |t| t.waited.as_millis() as u64));
     // Two notes that say nearly the same go stale one at a time, so the author hears of the other now.
     // Whoever named one to replace or link has seen what is there.
-    if hints.is_empty() && link.is_none() {
+    if hints.is_empty() && link.is_none() && both_hold.is_empty() {
         let near = near_copies(&dir, &id, &claim, &[ctx.tags(), tags.clone()].concat(), turn.is_some());
         if let Some(near) = &near {
             ev.set("alike", near.iter().map(|n| n.0.clone()).collect::<Vec<_>>());
@@ -524,7 +543,8 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     }
     memory_store::open(&dir).put(&id, &md).map_err(RememberErr::Io)?;
 
-    let mut linked = consolidate(&dir, &id, &scope, ctx.tags(), &hints);
+    let mut linked = consolidate(&dir, &id, &scope, ctx.tags(), &hints, ev);
+    linked += settled(&dir, &id, &clash, &scope, ev);
     if let Some((kind, object)) = link {
         ev.set("edge", kind.as_str().to_string());
         let p = LinkProposal {
@@ -550,8 +570,18 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     Ok(RememberOut { id, slug, tags, linked, aspects, again: false, prejudge: prejudge_state, note })
 }
 
+/// Take back the contradictions a save settles, and log it.
+fn settled(dir: &std::path::Path, id: &str, clash: &[String], scope: &str, ev: &mut analytics::Event) -> usize {
+    if clash.is_empty() {
+        return 0;
+    }
+    let n = settle::take_back(dir, id, clash, scope);
+    ev.set("both_hold", n);
+    n
+}
+
 /// When different memories share the name `r`: a message listing them by id. `on` is what was to be
-/// done with it (replace|expand|forget|link|resolve), for the event log.
+/// done with it (replace|expand|forget|link|resolve|settle), for the event log.
 pub(crate) fn shared_name(g: &Graph, r: &str, on: &'static str) -> Option<String> {
     const MOST: usize = 20;
     let memory_core::Named::Several(all) = g.named(r) else { return None };
@@ -624,10 +654,11 @@ fn copies(dir: &std::path::Path, b: &Belief, scopes: &[String]) -> Vec<(String, 
     all
 }
 
-/// `unclear_target` for a save as it was sent.
+/// Whether what a save says it replaces or settles is unclear, before it is accepted.
 pub(crate) fn check_target(req: &RememberReq) -> Option<String> {
     let ctx = req.ctx.clone().unwrap_or_else(context::Context::detect);
-    unclear_target(&store_dir(), req.supersedes.as_deref()?, &ctx, &author_tags(req, &ctx).ok()?)
+    let unclear = req.supersedes.as_deref().and_then(|r| unclear_target(&store_dir(), r, &ctx, &author_tags(req, &ctx).ok()?));
+    unclear.or_else(|| settle::check(req))
 }
 
 /// The current memory that already says exactly this, here: (id, slug, tags). `tags` are the ones the
@@ -718,6 +749,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     let slug_of = |id: &str| sg.by_id(id).map(|b| sg.name(b).to_string());
     let mut any_expandable = false;
     let mut any_contest = false;
+    let mut n_contested = 0;
     for (id, slug, claim, score) in &hits {
         let raw = adj.get(id).map(|v| v.as_slice()).unwrap_or(&[]);
         let edges = collapse(id, raw);
@@ -731,6 +763,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
         // bare flag if we somehow can't resolve a slug. Carry the Dubois–Prade ⟨necessity,possibility⟩
         // band (V1 affordance, carry-don't-drive): a contested CURRENT belief keeps its necessity but
         // shows a depressed possibility — the honest "still current, but under live attack" signal.
+        n_contested += usize::from(contested);
         let warn = if contested {
             let named = contest_str(id, &edges, &slug_of);
             let band = sg
@@ -836,6 +869,10 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     let n_review = depends_on_candidates(&sg, &defeated).len();
     if n_review > 0 {
         println!("\n⚑ {n_review} edge(s) may be justifications (depends_on) — run `mem review` to adjudicate.");
+    }
+    ev.set("contested", n_contested);
+    if n_contested > 0 {
+        println!("{}", settle::contested(route::local()));
     }
     // Printed order: in-scope hits, then the ones from elsewhere. Ratings label by that rank.
     let ids: Vec<String> = hits.iter().chain(elsewhere.iter()).map(|h| h.0.clone()).collect();
@@ -1882,7 +1919,7 @@ fn contest_str(anchor: &str, edges: &[Relation], slug_of: &dyn Fn(&str) -> Optio
 
 // --- consolidation (on write) ----------------------------------------------------------
 
-fn consolidate(dir: &PathBuf, new_id: &str, scope: &str, mut scopes: Vec<String>, hints: &[Hint]) -> usize {
+fn consolidate(dir: &PathBuf, new_id: &str, scope: &str, mut scopes: Vec<String>, hints: &[Hint], ev: &mut analytics::Event) -> usize {
     backlog::wake();
     if hints.is_empty() && backlog::on() {
         return 0; // nothing to link it to yet, and the vector comes later
@@ -1900,6 +1937,9 @@ fn consolidate(dir: &PathBuf, new_id: &str, scope: &str, mut scopes: Vec<String>
         let meant = |h: &Hint| sg.resolve_ref(&h.target_ref).and_then(|id| sg.by_id(&id)).map(|b| copies(dir, b, &scopes)).unwrap_or_default();
         hints.iter().flat_map(|h| meant(h).into_iter().map(|(id, _)| Hint { kind: h.kind.clone(), target_ref: id })).collect()
     };
+    if !hints.is_empty() {
+        ev.set("replaced", hints.iter().map(|h| h.target_ref.clone()).collect::<Vec<_>>());
+    }
     let refs: Vec<&str> = std::iter::once(new_id).chain(hints.iter().map(|h| h.target_ref.as_str())).collect();
     let g = match store.around(&refs) {
         Ok(g) => g,

@@ -7,7 +7,7 @@ import warnings; warnings.simplefilter('ignore')
 import sys, os, re, json, collections, datetime, statistics as st
 C = collections.Counter
 DEF = {'supersedes','adjudicates','retracts'}
-AU = {'judge@1','sweep@1','supersede-hint@1','mem-forget@1','mem-promote@1','novelty@1','proximity@1','frontier@1','reducer@1','mem-scope@1'}
+AU = {'judge@1','sweep@1','supersede-hint@1','both-hold@1','mem-forget@1','mem-promote@1','novelty@1','proximity@1','frontier@1','reducer@1','mem-scope@1'}
 def ep(s):
     s = s.replace('Z','+00:00')
     try: return datetime.datetime.fromisoformat(s if len(s) > 10 else s+'T00:00:00+00:00').timestamp()
@@ -53,7 +53,7 @@ def defeated(bs):
                 if b.rel and b.rel[0]=='supersedes' and b.rel[2] in ids and b.rel[1] not in V: n.add(b.rel[2])
             if b.id not in D:
                 w = {o for k,o in b.inline if k in DEF-{'supersedes'} and o in ids}
-                if b.rel and b.rel[0] in DEF-{'supersedes'} and b.rel[2] in ids: w.add(b.rel[2])
+                if b.rel and b.rel[0] in DEF-{'supersedes'} and b.rel[2] in ids and (b.rel[1]==b.rel[2] or b.rel[1] not in V): w.add(b.rel[2])
                 n |= w; v |= w
         ch = bool(dep)
         while ch:

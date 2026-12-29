@@ -28,8 +28,8 @@ pub fn url() -> Option<String> {
 /// stats of the local log, help-like ones); exits for ones that only make sense where the store is.
 pub fn run(base: &str, cmd: &Cmd) -> bool {
     match cmd {
-        Cmd::Remember { claim, supersedes, global, scopes, refs, body, aspects, no_prejudge } => {
-            remember(base, &claim.join(" "), supersedes, *global, scopes, refs, body, aspects, *no_prejudge)
+        Cmd::Remember { claim, supersedes, both_hold, global, scopes, refs, body, aspects, no_prejudge } => {
+            remember(base, &claim.join(" "), supersedes, both_hold, *global, scopes, refs, body, aspects, *no_prejudge)
         }
         Cmd::Recall { query, limit, .. } => recall(base, &query.join(" "), *limit),
         Cmd::Expand { reference } => expand(base, reference),
@@ -144,7 +144,7 @@ fn aspects_of(v: &Value) -> Aspects {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn remember(base: &str, claim: &str, supersedes: &Option<String>, global: bool, scopes: &[String], refs: &[String], body: &str, flags: &AspectArgs, no_prejudge: bool) {
+fn remember(base: &str, claim: &str, supersedes: &Option<String>, both_hold: &[String], global: bool, scopes: &[String], refs: &[String], body: &str, flags: &AspectArgs, no_prejudge: bool) {
     if claim.trim().is_empty() {
         eprintln!("remember needs a claim");
         std::process::exit(2);
@@ -155,7 +155,7 @@ fn remember(base: &str, claim: &str, supersedes: &Option<String>, global: bool, 
     });
     let me = crate::Author::cli();
     let mut req = json!({
-        "claim": claim, "body": body, "supersedes": supersedes, "global": global, "scope": scopes, "refs": refs,
+        "claim": claim, "body": body, "supersedes": supersedes, "both_hold": both_hold, "global": global, "scope": scopes, "refs": refs,
         "no_prejudge": no_prejudge, "negative": a.negative,
         "author": { "kind": "agent", "id": "cli", "source": "cli", "session": me.session, "client": concat!("mem/", env!("CARGO_PKG_VERSION")) },
     });
@@ -251,6 +251,9 @@ fn recall(base: &str, query: &str, limit: usize) {
         }
     }
     println!("\ndrill into linked context: mem expand <slug>");
+    if hits.iter().any(|h| h["contested_by"].as_array().is_some_and(|c| !c.is_empty())) {
+        println!("{}", crate::settle::contested(false));
+    }
     if flagged {
         println!("⚑ = changed on another branch; it still holds here until that branch merges.");
     }
@@ -384,6 +387,9 @@ fn rate(base: &str, items: &[String], verdict: Option<&str>, note: &str) {
     }
     let v = ok_or_exit(call(base, "POST", "rate", Some(&body)));
     println!("rated {id}: {} label(s){}", v["labels"].as_u64().unwrap_or(0), v["verdict"].as_str().map(|x| format!(", {x}")).unwrap_or_default());
+    if let Some(more) = crate::settle::put_right(v["settle"].as_array().map_or(&[], Vec::as_slice), false) {
+        println!("{more}");
+    }
 }
 
 fn worlds(base: &str) {

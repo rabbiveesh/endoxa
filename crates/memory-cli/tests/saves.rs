@@ -500,7 +500,7 @@ fn a_shared_name_replaces_nothing_and_loses_nothing() {
     };
     old("b_a");
     let srv = w.start(&[("MEM_SAVE_WAIT_SECS", "1")]);
-    let replace = |claim: &str, name: &str| tool(srv.1, "remember", json!({ "claim": claim, "repo": "dana/widgets", "supersedes": name }));
+    let replace = |claim: &str, name: &str| tool(srv.1, "remember", json!({ "claim": claim, "repo": "dana/widgets", "evidence": "Seen in the config.", "supersedes": name }));
     // Accepted while the name was one memory's, checked once it is two's: filed, replacing neither.
     w.model.down.store(true, SeqCst);
     let (out, err) = replace("The first widget is new.", "as-of");

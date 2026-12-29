@@ -28,6 +28,7 @@ const INSTRUCTIONS: &str = "endoxa is the user's long-term memory across session
 Before starting a task, and whenever you are about to assume, investigate or choose something, call `recall` with a few words on it. \
 Pass `repo` as owner/name and your `branch` when you are working in one. Check a memory against the code before relying on it: it was true when written. \
 When you learn something a later session would need and couldn't read from the code (a decision and why, a preference, a cause you tracked down, something that didn't work), call `remember` with one self-contained claim per call. \
+When you find that a memory you were shown is no longer true, don't leave it for the next session: save what is true now with `supersedes` naming it and what you saw in `evidence`. A user's decision or preference only changes when they say so. \
 Don't store secrets, or what the repository already records. If recall asks for a rating, call `rate` once you've used the results.";
 
 /// What a caller is known by: the start of its sign-in's id, for the event log; and what a memory it
@@ -246,7 +247,8 @@ fn tools() -> Value {
                 "everywhere": { "type": "boolean", "description": "True when it holds in every repository, like a personal preference. Needed when there is no repo." },
                 "branch": { "type": "string", "description": "Only when the claim is true on this branch and nowhere else yet. Otherwise leave it out." },
                 "toolchains": { "type": "array", "items": { "type": "string" }, "description": "Set when the claim is about a language or tool itself and holds wherever it is used, e.g. rust." },
-                "supersedes": { "type": "string", "description": "The name shown in [brackets] of a memory this one replaces because it is no longer true, or its id. Copies of it are replaced too." },
+                "supersedes": { "type": "string", "description": "The name shown in [brackets] of a memory this one replaces because it is no longer true, or its id. Copies of it are replaced too. Say in `evidence` what you saw that shows it." },
+                "both_hold": { "type": "array", "items": { "type": "string" }, "description": "Two contested memories that don't really contradict each other, by name, when this claim says how both hold. Recall then stops marking them." },
                 "kind": { "type": "string", "description": "Optional: what sort of claim it is. Left out, it is worked out for you.", "enum": memory_core::Aspects::VOCAB[0].1 },
                 "split_of": { "type": "string", "description": "When a save came back asking for one claim at a time: the id it gave, on each of the parts." },
                 "refs": { "type": "array", "items": { "type": "string" }, "description": "Files, commits, PRs or links that back it." },
@@ -257,7 +259,7 @@ fn tools() -> Value {
         {
             "name": "rate",
             "title": "Rate a recall",
-            "description": "Say how useful a recall was, after using it. This is how the memory's search gets better.",
+            "description": "Say how useful a recall was, after using it. This is how the memory's search gets better. For one you call stale or wrong, you are asked to save what is true now.",
             "inputSchema": { "type": "object", "properties": {
                 "recall": { "type": "string", "description": "The recall's id, like r1a2b3c." },
                 "labels": { "type": "array", "items": { "type": "object", "properties": {
@@ -347,6 +349,14 @@ fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>, m
             if repo.is_none() && !everywhere && toolchains.is_empty() {
                 return refuse("no_place", "Say where this holds: pass `repo` as owner/name, or `everywhere: true` if it holds in every repository. Nothing was saved.".into());
             }
+            // Replacing a memory hides it, so the reason goes on record. Sending again, word for word, a claim
+            // that is on file only names what it replaces: its evidence is already there.
+            if let Some(old) = text("supersedes").filter(|x| !x.contains(char::is_control) && text("evidence").is_none() && list("refs").is_empty()) {
+                let one = memory_core::one_line(claim);
+                if !memory_store::open(&crate::store_dir()).claimed(&one).is_ok_and(|g| g.content().any(|b| b.claim == one)) {
+                    return refuse("no_evidence", format!("Nothing was saved: this would hide [{old}], so say in `evidence` what you saw that shows it no longer holds, then send it again."));
+                }
+            }
             // Claude's app says it for the agent, which can't change it. The agent's own word is kept beside it.
             let (sent, form) = app_session(&who.1, meta);
             let own = text("session").and_then(conversation);
@@ -358,7 +368,7 @@ fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>, m
             };
             let scope: Vec<String> = toolchains.iter().map(|t| format!("toolchain:{t}")).collect();
             let body = json!({
-                "claim": claim, "body": text("evidence"), "split_of": text("split_of"), "supersedes": text("supersedes"), "kind": text("kind"), "refs": list("refs"),
+                "claim": claim, "body": text("evidence"), "split_of": text("split_of"), "supersedes": text("supersedes"), "both_hold": list("both_hold"), "kind": text("kind"), "refs": list("refs"),
                 "global": everywhere, "scope": scope, "view": "mcp",
                 "author": { "kind": "agent", "id": "mcp", "source": "mcp", "client": client_name(r, meta),
                             "session": conversation },
@@ -383,7 +393,10 @@ fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>, m
         _ => {
             let Some(id) = text("recall") else { return needs("recall") };
             let body = json!({ "recall": id, "labels": a.get("labels"), "verdict": text("verdict") });
-            answer(super::api_rate(&req("rate", "", Some(body)))).map(|v| format!("Rated {id}: {} label(s).", v["labels"]))
+            answer(super::api_rate(&req("rate", "", Some(body)))).map(|v| {
+                let more = crate::settle::put_right(v["settle"].as_array().map_or(&[], Vec::as_slice), true).unwrap_or_default();
+                format!("Rated {id}: {} label(s).{}{more}", v["labels"], if more.is_empty() { "" } else { "\n" })
+            })
         }
     })
 }
@@ -572,6 +585,9 @@ fn recalled(query: &str, v: &Value) -> String {
     if !away.is_empty() {
         out.push("\nFrom other places, so they may not apply here:".into());
         out.extend(away.iter().map(|h| format!("{}. [{}] {}  ({})", h["rank"], s(h, "slug"), s(h, "claim"), s(h, "scope"))));
+    }
+    if hits.iter().any(|h| h["contested_by"].as_array().is_some_and(|c| !c.is_empty())) {
+        out.push(crate::settle::contested(true));
     }
     if v["mode"] == "lexical" {
         out.push("\n(Matched on words only: the embedding model is busy or down, so other wordings may be missed.)".into());
