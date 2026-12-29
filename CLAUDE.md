@@ -194,7 +194,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - expand: `id`, `neighbors`, `from` (hit|neighbor|cold), `rank`, `depth`, `recall`.
     These chain into drill-downs.
   - remember: `scope`, `kind`, `prejudge` (accepted|rejected|unavailable), `linked`, `supersedes`,
-    `alike` (ids of current memories that say nearly the same, which the author was told of; absent = it didn't look), `waited` (ms in line for its turns), `again` (the same memory was already on file, so nothing was written).
+    `alike` (ids of current memories that say nearly the same, which the author was told of; absent = it didn't look), `waited` (ms in line for its turns), `again` (the same memory was already on file, so nothing was written), `resolves` (`mem plan resolve` made it).
   - `via` = `mcp-local` on any of these when `mem mcp` ran it (absent = the command). mcp_local (a session's server starting): `offers`.
   - `busy` on a recall, remember or ask: a server turned it away (`backlog.rs`). `mem stats` counts it as neither
     a recall nor a memory written.

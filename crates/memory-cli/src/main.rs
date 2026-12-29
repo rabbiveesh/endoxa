@@ -151,7 +151,7 @@ fn main() {
     }
     match cmd {
         Cmd::Remember { claim, supersedes, global, scopes, refs, body, aspects, no_prejudge } => {
-            cmd_remember(claim.join(" "), supersedes, global, scopes, refs, body, aspects, no_prejudge)
+            cmd_remember(claim.join(" "), supersedes, global, scopes, refs, body, aspects, no_prejudge, false)
         }
         Cmd::Recall { query, limit, no_bridges } => cmd_recall(query.join(" "), limit, no_bridges),
         Cmd::Expand { reference } => cmd_expand(reference),
@@ -214,6 +214,7 @@ fn cmd_remember(
     body: String,
     flags: cli::AspectArgs,
     no_prejudge: bool,
+    resolving: bool, // the save is what `mem plan resolve` made of a lead
 ) {
     if claim.trim().is_empty() {
         eprintln!("remember needs a claim");
@@ -227,6 +228,9 @@ fn cmd_remember(
         }
     };
     let mut ev = analytics::Event::start("remember");
+    if resolving {
+        ev.set("resolves", true);
+    }
     let req = RememberReq {
         claim,
         supersedes,

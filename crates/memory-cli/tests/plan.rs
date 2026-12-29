@@ -227,4 +227,6 @@ fn the_desktop_apps_plan_tool_is_tracked_through_advance_done_and_start() {
     sb.mem(&["plan", "resolve", &sb.name("the-sign-in-waits-on-the"), "--dead-end", "The flag fetch is cached and takes 4 ms."]);
     let stats = sb.mem(&["stats"]);
     assert!(stats.contains("plan      3 lead(s) filed · 3 closing(s) asked what came of it · resolved 1 (dead end 1, confirmed 0, dropped 0)"), "{stats}");
+    let log = std::fs::read_to_string(sb.root.join("store/.events.jsonl")).unwrap();
+    assert_eq!(log.lines().filter(|l| l.contains(r#""cmd":"remember""#) && l.contains(r#""resolves":true"#)).count(), 1, "{log}");
 }

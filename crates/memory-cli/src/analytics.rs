@@ -1075,8 +1075,11 @@ fn surface_sessions(events: &[Value]) -> BTreeMap<String, Surfaced> {
         if !["recall", "expand", "ask", "remember", "rate"].contains(&cmd) {
             continue;
         }
-        x.calls[0] += 1;
-        x.calls[1] += usize::from((e["via"] == crate::route::LOCAL) != (e["arm"] == "mcp"));
+        // Settling a lead has no tool, so its save is no choice of route.
+        if e["resolves"] != true {
+            x.calls[0] += 1;
+            x.calls[1] += usize::from((e["via"] == crate::route::LOCAL) != (e["arm"] == "mcp"));
+        }
         match cmd {
             "recall" => x.recalls += 1,
             "expand" => x.expands += 1,
@@ -1243,6 +1246,7 @@ mod tests {
             log.push(json!({"cmd": "hook", "event": "Stop", "worked": worked, "session": id, "arm": "mcp"}));
         }
         log.push(json!({"cmd": "recall", "session": "mcp0", "arm": "mcp"})); // `mem recall` though it has the tools
+        log.push(json!({"cmd": "remember", "resolves": true, "session": "mcp0", "arm": "mcp"})); // `mem plan resolve`
         let text = surface_report(&surface_sessions(&log)).unwrap();
         assert!(text.contains("2 of 110") && text.contains("2 forked, resumed or without work") && text.contains("1 of 5 memory calls"), "{text}");
     }
