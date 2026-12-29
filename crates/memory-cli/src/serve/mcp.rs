@@ -250,7 +250,7 @@ fn tools() -> Value {
                 "kind": { "type": "string", "description": "Optional: what sort of claim it is. Left out, it is worked out for you.", "enum": memory_core::Aspects::VOCAB[0].1 },
                 "split_of": { "type": "string", "description": "When a save came back asking for one claim at a time: the id it gave, on each of the parts." },
                 "refs": { "type": "array", "items": { "type": "string" }, "description": "Files, commits, PRs or links that back it." },
-                "session": { "type": "string", "description": "Leave it out: Claude's apps send it by themselves. Only if a save is refused for it: which conversation this is, as the refusal explains." }
+                "session": { "type": "string", "description": SESSION }
             }, "required": ["claim"], "additionalProperties": false },
             "annotations": { "title": "Save a memory", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
         },
@@ -350,9 +350,10 @@ fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>, m
             // Claude's app says it for the agent, which can't change it. The agent's own word is kept beside it.
             let (sent, form) = app_session(&who.1, meta);
             let own = text("session").and_then(conversation);
+            let who_says = whose(&*memory_store::side(&crate::store_dir()), own, sent.as_ref());
             let mut seen = who.1.clone();
             seen.extend(sent.iter().map(|(x, _)| ("conversation".to_string(), x.clone())));
-            let Some((conversation, named)) = own.or(sent.map(|_| (format!("mcp-{session}"), "app"))) else {
+            let Some((conversation, named)) = who_says else {
                 return refuse("no_session", format!("Nothing was saved: say which conversation this is in `session`, then send the same save again. {SESSION}"));
             };
             let scope: Vec<String> = toolchains.iter().map(|t| format!("toolchain:{t}")).collect();
@@ -387,7 +388,7 @@ fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>, m
     })
 }
 
-const SESSION: &str = "Which conversation this is, so the user can find out later who wrote it and why. A save without it is refused. \
+const SESSION: &str = "Which conversation this is, so the user can find out later who wrote it and why. Pass it on your first save in a conversation, which is refused without it; later ones are recognized. \
 In Claude Code, the output of `echo \"${CLAUDE_CODE_REMOTE_SESSION_ID:-$CLAUDE_CODE_SESSION_ID}\"`. Where you can't run a command (a claude.ai chat, the phone app), `chat: ` and a few words on what the conversation is about. Never make an id up.";
 
 /// The conversation a save names, as it is kept, and what sort of name that is. The writer's word: nothing
@@ -434,6 +435,35 @@ fn app_session(seen: &oauth::Seen, meta: &Value) -> (Option<(String, &'static st
         return (None, format!("{form} untrusted"));
     }
     (Some(known.unwrap_or((x, "unknown"))), form)
+}
+
+/// Which conversation wrote a save, as something a person can open. Claude's app marks a conversation's calls
+/// with a value of its own (`v1.` and 32 hex digits), which tells conversations apart but leads nowhere. So an
+/// agent names its conversation once, and that name is kept for the marker. `None` = ask for it.
+fn whose(side: &dyn memory_store::Side, own: Option<(String, &'static str)>, sent: Option<&(String, &'static str)>) -> Option<(String, &'static str)> {
+    let Some((marker, sort)) = sent else { return own };
+    if *sort != "unknown" {
+        return own.or_else(|| sent.cloned());
+    }
+    let key: String = marker.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '_' }).collect();
+    let note = if side.many() { format!("conversation/{key}") } else { ".conversations.json".into() };
+    let parse = |t: &str| serde_json::from_str::<serde_json::Map<String, Value>>(t).unwrap_or_default();
+    if let Some((name, _)) = &own {
+        // The first name stands. A save isn't worth losing over this note.
+        let _ = side.change(&note, &mut |now| {
+            let mut m = now.map(parse).unwrap_or_default();
+            if m.contains_key(&key) {
+                return None;
+            }
+            m.insert(key.clone(), json!(name));
+            Some(Value::Object(m).to_string())
+        });
+        return own;
+    }
+    match side.read(&note) {
+        Ok(t) => t.and_then(|t| parse(&t).get(&key)?.as_str().map(|n| (n.to_string(), "before"))),
+        Err(_) => Some((marker.clone(), "app")),
+    }
 }
 
 /// What the client calls itself.
@@ -627,6 +657,25 @@ mod tests {
 #[cfg(test)]
 mod session_tests {
     use super::*;
+
+    #[test]
+    fn a_conversation_names_itself_once() {
+        let dir = std::env::temp_dir().join(format!("mcp-whose-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let side = memory_store::side(&dir);
+        let (a, b) = (("v1.4cdc".to_string(), "unknown"), ("v1.77ab".to_string(), "unknown"));
+        let named = |x: &str| Some((x.to_string(), "cloud"));
+        assert_eq!(whose(&*side, None, Some(&a)), None, "a marker alone leads nowhere");
+        assert_eq!(whose(&*side, named("link-a"), Some(&a)), named("link-a"));
+        assert_eq!(whose(&*side, None, Some(&a)), Some(("link-a".into(), "before")));
+        assert_eq!(whose(&*side, None, Some(&b)), None, "another conversation is asked for its own");
+        assert_eq!(whose(&*side, named("other"), Some(&a)), named("other"));
+        assert_eq!(whose(&*side, None, Some(&a)).unwrap().0, "link-a", "the first name stands");
+        // An app that sends the id itself needs no name, and one that sends nothing does.
+        assert_eq!(whose(&*side, None, Some(&("link-c".into(), "cloud"))), named("link-c"));
+        assert_eq!(whose(&*side, None, None), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn claudes_app_says_which_conversation_a_save_is_from() {

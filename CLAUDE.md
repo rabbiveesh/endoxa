@@ -199,7 +199,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - hook: `event`, `fired`, `held`, `chars`, plus per feature; the plan hook adds `leads` (lead ids
     filed by this call) and `asked` (lead ids whose closing asked what came of it).
   - accept (a save stored by a hosted server, before its check): `stored` (yes|already|no|unknown), `save`, `stored_ms`, `state` (checking = the verdict was late),
-    `named` (an agent said which conversation it is), `named_by` (cloud|local|chat, or app when only Claude's app said it), `app_session` (the form of what Claude's app said: cloud|local|chat|unknown|empty|absent, `object(keys)`, `untrusted` from another app), `sent` (names of the headers and `_meta` keys that came with it, never values). The `remember` it leads to
+    `named` (an agent said which conversation it is), `named_by` (cloud|local|chat, before = the name this conversation gave on an earlier save, or app when only Claude's app said it), `app_session` (the form of what Claude's app said: cloud|local|chat|unknown|empty|absent, `object(keys)`, `untrusted` from another app), `sent` (names of the headers and `_meta` keys that came with it, never values). The `remember` it leads to
     has `save`, `tries`, `age`, and `retry`/`part`/`recheck` when it isn't the first.
   - link (a saved memory's edges): `ok`, `edges`. job_failed: `kind`, `tries`.
   - cleanup: `swept`, `pairs`, `stale`, `dreamt`, `bridges`, `rechecked`, `split`, `errors`, `slow`, `exported` (bytes).
