@@ -196,6 +196,17 @@ fn hash(s: &str) -> String {
     sha256_hex(s.as_bytes())
 }
 
+/// Everyone's sign-ins are in one place, because they are what says which store somebody has.
+fn kept_at() -> Box<dyn memory_store::Side> {
+    memory_store::within_store(&memory_store::home(), || memory_store::side(&crate::store_dir()))
+}
+
+/// The store of whoever is behind a sign-in.
+pub fn store_of(seen: &Seen) -> Option<String> {
+    let who = memory_store::account(seen)?;
+    memory_store::stores().iter().find(|(_, people)| people.iter().any(|e| hash(e).starts_with(who))).map(|s| s.0.clone())
+}
+
 fn html(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
@@ -291,7 +302,10 @@ impl OAuth {
             google_secret: need("MEM_GOOGLE_CLIENT_SECRET")?,
             google_auth: var("MEM_GOOGLE_AUTH_URL").unwrap_or_else(|| "https://accounts.google.com/o/oauth2/v2/auth".into()),
             google_token: var("MEM_GOOGLE_TOKEN_URL").unwrap_or_else(|| "https://oauth2.googleapis.com/token".into()),
-            allowed: list(need("MEM_ALLOWED_EMAILS")?).iter().map(|e| hash(e)).collect(),
+            allowed: match memory_store::stores() {
+                [] => list(need("MEM_ALLOWED_EMAILS")?).iter().map(|e| hash(e)).collect(),
+                some => some.iter().flat_map(|s| &s.1).map(|e| hash(e)).collect(),
+            },
             clients: list(var("MEM_OAUTH_CLIENTS").unwrap_or_else(|| "https://claude.ai,https://claude.com".into())),
             state: Mutex::default(),
         };
@@ -306,7 +320,7 @@ impl OAuth {
 
     /// What is kept, read afresh.
     fn read(&self) -> Result<Kept, String> {
-        let k = Kept::parse(memory_store::side(&crate::store_dir()).read(NOTE)?.as_deref())?;
+        let k = Kept::parse(kept_at().read(NOTE)?.as_deref())?;
         self.saw(&k);
         Ok(k)
     }
@@ -321,7 +335,7 @@ impl OAuth {
     /// last run's answer counts, and only once it is stored.
     fn edit<T>(&self, mut f: impl FnMut(&mut Kept) -> T) -> Result<T, String> {
         let mut out = Err("nothing was read".to_string());
-        let r = memory_store::side(&crate::store_dir()).change(NOTE, &mut |now| match Kept::parse(now) {
+        let r = kept_at().change(NOTE, &mut |now| match Kept::parse(now) {
             Ok(mut k) => {
                 let t = f(&mut k);
                 let text = serde_json::to_string(&k).ok();

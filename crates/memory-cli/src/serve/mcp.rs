@@ -45,6 +45,8 @@ pub fn route(s: &Server, r: &Req) -> Resp {
         Ok(c) => c,
         Err(resp) => return resp,
     };
+    memory_store::view_as(memory_store::account(&caller.1).unwrap_or(""));
+    memory_store::enter(oauth::store_of(&caller.1).as_deref());
     if r.method != "POST" {
         let mut resp = Resp::err(405, "POST JSON-RPC here");
         resp.extra.push(("Allow".into(), "POST".into()));
@@ -187,7 +189,8 @@ fn authenticate(s: &Server, r: &Req) -> Result<Caller, Resp> {
     let plain = |signin: &str| vec![("via".to_string(), "mcp".to_string()), ("signin".into(), signin.into())];
     match (&s.token, bearer) {
         (None, _) if s.oauth.is_none() => return Ok(Caller("local".into(), plain("none"))),
-        (Some(t), Some(b)) if super::same(t, b) => return Ok(Caller("token".into(), plain("token"))),
+        // The token says nothing about whose store it is for.
+        (Some(t), Some(b)) if memory_store::stores().is_empty() && super::same(t, b) => return Ok(Caller("token".into(), plain("token"))),
         _ => {}
     }
     Err(match &s.oauth {
@@ -203,7 +206,7 @@ fn tools() -> Value {
     let branch = json!({ "type": "string", "description": "The git branch you are on. Leave it out on the default branch." });
     let toolchains = json!({ "type": "array", "items": { "type": "string" }, "description": "Languages or tools in play, e.g. rust, node: also searches what is remembered about them." });
     let read = |title: &str| json!({ "title": title, "readOnlyHint": true, "openWorldHint": false });
-    json!([
+    let mut all = json!([
         {
             "name": "recall",
             "title": "Recall memories",
@@ -274,7 +277,12 @@ fn tools() -> Value {
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": read("Check the memory's health")
         }
-    ])
+    ]);
+    if memory_store::team() {
+        let save = all.as_array_mut().unwrap().iter_mut().find(|t| t["name"] == "remember").unwrap();
+        save["inputSchema"]["properties"]["private"] = json!({ "type": "boolean", "description": "This store is shared by a team. True when the memory is only for the person you work for: their own habits, opinions, plans or notes to self. Nobody else will find it. Leave it out for what the team should know." });
+    }
+    all
 }
 
 /// The bare name a repo is filed under.
@@ -360,6 +368,7 @@ fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>, m
             let body = json!({
                 "claim": claim, "body": text("evidence"), "split_of": text("split_of"), "supersedes": text("supersedes"), "kind": text("kind"), "refs": list("refs"),
                 "global": everywhere, "scope": scope, "view": "mcp",
+                "audience": a.get("private").and_then(Value::as_bool).filter(|_| memory_store::team()).map(|p| if p { "private" } else { "team" }),
                 "author": { "kind": "agent", "id": "mcp", "source": "mcp", "client": client_name(r, meta),
                             "session": conversation },
                 "named": named, "app_session": form,
