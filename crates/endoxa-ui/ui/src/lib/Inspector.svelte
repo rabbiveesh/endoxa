@@ -138,6 +138,10 @@
           {#if b.author?.kind === 'human'}<span class="tag human">✎ human</span>{/if}
           {b.author?.id || 'unknown'} <span class="muted">· written {when(b.txn_time)}</span>
         </dd>
+        {#if b.saved_by}
+          <dt>Saved by</dt>
+          <dd style="white-space: pre-line">{b.saved_by}</dd>
+        {/if}
         {#if b.valid_from || b.valid_until}
           <dt>Held true</dt>
           <dd>{b.valid_from || '…'} to {b.valid_until || 'now'}</dd>

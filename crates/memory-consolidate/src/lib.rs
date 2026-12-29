@@ -48,7 +48,8 @@ impl Consolidator {
 }
 
 fn relation_belief_md(edge_id: &str, p: &LinkProposal, scope: &str) -> String {
-    let kind = p.kind.as_str();
+    let line = memory_core::one_line;
+    let (kind, scope) = (&line(p.kind.as_str()), line(scope));
     let mut s = String::new();
     s.push_str("---\n");
     s.push_str(&format!("id: {edge_id}\n"));
@@ -56,7 +57,7 @@ fn relation_belief_md(edge_id: &str, p: &LinkProposal, scope: &str) -> String {
     s.push_str(&format!("scope: {scope}\n"));
     s.push_str("claim:\n  kind: text\n  text: >-\n");
     s.push_str(&format!("    [{}] {kind} [{}]\n", p.subject, p.object));
-    s.push_str(&format!("author:\n  kind: linker\n  id: {}\n", p.linker));
+    s.push_str(&format!("author:\n  kind: linker\n  id: {}\n", line(&p.linker)));
     s.push_str("provenance:\n");
     s.push_str(&format!("  txn_time: {}\n", iso_now()));
     s.push_str("  valid_time: null\n");

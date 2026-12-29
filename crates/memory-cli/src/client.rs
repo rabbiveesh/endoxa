@@ -153,10 +153,11 @@ fn remember(base: &str, claim: &str, supersedes: &Option<String>, global: bool, 
         eprintln!("{e}");
         std::process::exit(2);
     });
+    let me = crate::Author::cli();
     let mut req = json!({
         "claim": claim, "body": body, "supersedes": supersedes, "global": global, "scope": scopes, "refs": refs,
         "no_prejudge": no_prejudge, "negative": a.negative,
-        "author": { "kind": "agent", "id": "cli", "source": "cli", "session": "mem" },
+        "author": { "kind": "agent", "id": "cli", "source": "cli", "session": me.session, "client": concat!("mem/", env!("CARGO_PKG_VERSION")) },
     });
     for (k, v) in [("kind", &a.kind), ("grounding", &a.grounding), ("force", &a.force), ("temporality", &a.temporality), ("generality", &a.generality), ("audience", &a.audience), ("context", &a.context), ("until", &a.until), ("as_of", &a.as_of)] {
         if let Some(v) = v {
@@ -228,11 +229,13 @@ fn recall(base: &str, query: &str, limit: usize) {
         let flags: Vec<&str> = h["flags"].as_array().map(|a| a.iter().filter_map(|f| f["branch"].as_str()).collect()).unwrap_or_default();
         let flag = if flags.is_empty() { String::new() } else { format!("  ⚑ changed on {}", flags.join(", ")) };
         flagged |= !flags.is_empty();
+        let rivals: Vec<String> = h["contested_by"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|x| format!("[{x}]")).collect();
+        let warn = if rivals.is_empty() { String::new() } else { format!("  ⚠ contested by {}", rivals.join(", ")) };
         let dups = h["dups"].as_u64().filter(|n| *n > 0).map(|n| format!("  (+{n} same)")).unwrap_or_default();
         let (slug, claim) = (h["slug"].as_str().unwrap_or("?"), h["claim"].as_str().unwrap_or(""));
         match h["score"].as_f64() {
-            Some(s) => println!("• ({s:.2}) [{slug}] {claim}{tags}{branch}{dups}{flag}"),
-            None => println!("• [{slug}] {claim}{tags}{branch}{dups}{flag}"),
+            Some(s) => println!("• ({s:.2}) [{slug}] {claim}{tags}{branch}{dups}{flag}{warn}"),
+            None => println!("• [{slug}] {claim}{tags}{branch}{dups}{flag}{warn}"),
         }
     }
     if !away.is_empty() {
@@ -269,6 +272,7 @@ fn expand(base: &str, reference: &str) {
     let v = ok_or_exit(call(base, "GET", &format!("beliefs/{}", enc(reference)), None));
     println!("[{}] {}", v["slug"].as_str().unwrap_or("?"), v["claim"].as_str().unwrap_or(""));
     println!("  {}", v["why"].as_str().unwrap_or(""));
+    println!("  {}", v["saved_by"].as_str().unwrap_or("").replace('\n', "\n  "));
     if let Some(b) = v["body"].as_str().filter(|b| !b.trim().is_empty()) {
         println!("\n{}\n", b.trim());
     }

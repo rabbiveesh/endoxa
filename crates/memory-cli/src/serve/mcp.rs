@@ -30,8 +30,9 @@ Pass `repo` as owner/name and your `branch` when you are working in one. Check a
 When you learn something a later session would need and couldn't read from the code (a decision and why, a preference, a cause you tracked down, something that didn't work), call `remember` with one self-contained claim per call. \
 Don't store secrets, or what the repository already records. If recall asks for a rating, call `rate` once you've used the results.";
 
-/// What a caller is known by: the start of its sign-in's id, for the event log.
-struct Caller(String);
+/// What a caller is known by: the start of its sign-in's id, for the event log; and what a memory it
+/// saves records of it.
+struct Caller(String, oauth::Seen);
 
 pub fn route(s: &Server, r: &Req) -> Resp {
     if let Some(o) = r.headers.get("origin") {
@@ -92,7 +93,7 @@ pub fn route(s: &Server, r: &Req) -> Resp {
             };
             let name = params["name"].as_str().unwrap_or("");
             let mut late = None;
-            let said = call(s, r, &caller, name, args, &mut late);
+            let said = call(s, r, &caller, name, args, &params["_meta"], &mut late);
             // A verdict that isn't in yet: a client that can come back for it gets the means to.
             let polls = modern && params["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"][TASKS].is_object();
             if let Some(mut task) = late.filter(|_| polls).and_then(|id| get_task(&id).ok().flatten()) {
@@ -180,12 +181,13 @@ fn authenticate(s: &Server, r: &Req) -> Result<Caller, Resp> {
     let bearer = r.headers.get("authorization").and_then(|v| v.split_once(' ')).filter(|(k, _)| k.eq_ignore_ascii_case("bearer")).map(|(_, t)| t.trim());
     if let (Some(auth), Some(t)) = (&s.oauth, bearer) {
         if let Some(g) = auth.grant_of(t) {
-            return Ok(Caller(g));
+            return Ok(Caller(g.0, g.1));
         }
     }
+    let plain = |signin: &str| vec![("via".to_string(), "mcp".to_string()), ("signin".into(), signin.into())];
     match (&s.token, bearer) {
-        (None, _) if s.oauth.is_none() => return Ok(Caller("local".into())),
-        (Some(t), Some(b)) if super::same(t, b) => return Ok(Caller("token".into())),
+        (None, _) if s.oauth.is_none() => return Ok(Caller("local".into(), plain("none"))),
+        (Some(t), Some(b)) if super::same(t, b) => return Ok(Caller("token".into(), plain("token"))),
         _ => {}
     }
     Err(match &s.oauth {
@@ -247,7 +249,8 @@ fn tools() -> Value {
                 "supersedes": { "type": "string", "description": "The name shown in [brackets] of a memory this one replaces because it is no longer true, or its id. Copies of it are replaced too." },
                 "kind": { "type": "string", "description": "Optional: what sort of claim it is. Left out, it is worked out for you.", "enum": memory_core::Aspects::VOCAB[0].1 },
                 "split_of": { "type": "string", "description": "When a save came back asking for one claim at a time: the id it gave, on each of the parts." },
-                "refs": { "type": "array", "items": { "type": "string" }, "description": "Files, commits, PRs or links that back it." }
+                "refs": { "type": "array", "items": { "type": "string" }, "description": "Files, commits, PRs or links that back it." },
+                "session": { "type": "string", "description": "The link or id of the conversation you are in, if you know it, like https://claude.ai/code/session_…: how the user finds out later who wrote this and why." }
             }, "required": ["claim"], "additionalProperties": false },
             "annotations": { "title": "Save a memory", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
         },
@@ -288,7 +291,7 @@ fn repo_id(given: &str) -> Result<String, String> {
 
 /// Run a tool: its text, or what went wrong in words the model can act on. None: no such tool.
 /// `late` gets the task to ask about when a save's verdict isn't in yet.
-fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>, late: &mut Option<String>) -> Option<Result<String, String>> {
+fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>, meta: &Value, late: &mut Option<String>) -> Option<Result<String, String>> {
     let text = |k: &str| a.get(k).and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty());
     let list = |k: &str| a.get(k).and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>()).unwrap_or_default();
     if !["recall", "expand", "ask", "remember", "rate", "status"].contains(&name) {
@@ -317,6 +320,7 @@ fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>, l
         query: super::parse_query(query),
         headers: [("x-mem-context", ctx.to_string()), ("x-mem-session", format!("mcp-{session}")), ("x-mem-via", "mcp".into())].into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
         body: body.map(|b| b.to_string().into_bytes()).unwrap_or_default(),
+        seen: who.1.clone(),
     };
     let needs = |k: &str| Some(Err(format!("{name} needs `{k}`")));
     Some(match name {
@@ -347,7 +351,9 @@ fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>, l
             let body = json!({
                 "claim": claim, "body": text("evidence"), "split_of": text("split_of"), "supersedes": text("supersedes"), "kind": text("kind"), "refs": list("refs"),
                 "global": everywhere, "scope": scope, "view": "mcp",
-                "author": { "kind": "agent", "id": "mcp", "source": "mcp", "session": format!("mcp-{session}") },
+                "author": { "kind": "agent", "id": "mcp", "source": "mcp", "client": client_name(r, meta),
+                            "session": text("session").map_or_else(|| format!("mcp-{session}"), |x| x.chars().filter(|c| !c.is_control()).take(200).collect()) },
+                "sent": sent_names(r, meta),
             });
             let resp = super::api_remember(s, &req("remember", "", Some(body)));
             let v: Value = serde_json::from_slice(&resp.body).unwrap_or_default();
@@ -370,6 +376,26 @@ fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>, l
             answer(super::api_rate(&req("rate", "", Some(body)))).map(|v| format!("Rated {id}: {} label(s).", v["labels"]))
         }
     })
+}
+
+/// What the client calls itself.
+fn client_name(r: &Req, meta: &Value) -> String {
+    let info = &meta["io.modelcontextprotocol/clientInfo"];
+    let name = match (info["name"].as_str(), info["version"].as_str()) {
+        (Some(n), Some(v)) => format!("{n}/{v}"),
+        (Some(n), None) => n.into(),
+        _ => r.headers.get("user-agent").cloned().unwrap_or_default(),
+    };
+    name.chars().filter(|c| !c.is_control()).take(100).collect()
+}
+
+/// The names of what came with a save, never the values: shows whether clients send anything that tells
+/// one conversation from another. So far (December 2026) Claude's sends no session.
+fn sent_names(r: &Req, meta: &Value) -> Vec<String> {
+    let mut names: Vec<String> = r.headers.keys().chain(meta.as_object().into_iter().flat_map(|m| m.keys())).map(|k| k.chars().take(80).collect()).collect();
+    names.sort();
+    names.truncate(60);
+    names
 }
 
 /// What became of a save, in words.
@@ -452,6 +478,8 @@ fn recalled(query: &str, v: &Value) -> String {
         let branch = h["branch"]["name"].as_str().map(|b| format!("  (from branch {b})")).unwrap_or_default();
         let flags: Vec<&str> = h["flags"].as_array().into_iter().flatten().filter_map(|f| f["branch"].as_str()).collect();
         let flag = if flags.is_empty() { String::new() } else { format!("  (changed on branch {}, not merged yet)", flags.join(", ")) };
+        let rivals: Vec<String> = strs(&h["contested_by"]).iter().map(|x| format!("[{x}]")).collect();
+        let flag = if rivals.is_empty() { flag } else { format!("{flag}  (CONTESTED: contradicts {}, and nothing says which is right; check before relying on either)", rivals.join(", ")) };
         out.push(format!("{}. [{}] {}{tags}{branch}{flag}", h["rank"], s(h, "slug"), s(h, "claim")));
     }
     if !away.is_empty() {
@@ -472,6 +500,7 @@ fn recalled(query: &str, v: &Value) -> String {
 
 fn expanded(v: &Value) -> String {
     let mut out = vec![format!("[{}] {}", s(v, "slug"), s(v, "claim")), s(v, "why").to_string()];
+    out.push(s(v, "saved_by").to_string());
     out.push(format!("Holds in {}. Written {}.", s(v, "scope"), v["txn_time"].as_str().and_then(|t| t.get(..10)).unwrap_or("?")));
     if !s(v, "body").trim().is_empty() {
         out.push(format!("\n{}", s(v, "body").trim()));

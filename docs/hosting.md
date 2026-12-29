@@ -22,6 +22,13 @@ happens when something is down: [design/hosted.md](design/hosted.md).
 | `rate` | says how useful a recall was |
 | `status` | whether the server is all right: what is waiting, what went wrong in the last 3 hours, when the clean-up and the copy last finished. Counts only |
 
+**Who saved it.** Every memory has a `received` block that only the server writes: over which route it came, how
+the caller signed in, the account (the first 12 hex digits of the address's SHA-256: `printf %s you@example.com |
+sha256sum`), the sign-in's id and the app that asked for it. `expand` and the viewer show it first, and after it what the caller said of itself:
+the `session` it passed (the conversation's link), the program's name and the `refs`. Sessions signed in to one
+account look alike to the server, since Claude's connector sends nothing that tells conversations apart (December
+2026), so which conversation wrote a memory is only ever its own word.
+
 There is no delete. A memory can be superseded over MCP, and the old one stays on disk; forgetting
 (`mem forget`) needs the store itself.
 

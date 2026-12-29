@@ -193,6 +193,24 @@ fn a_rejected_bundle_is_still_logged_and_analytics_can_be_off() {
 }
 
 #[test]
+fn forgetting_a_false_memory_brings_back_what_it_hid() {
+    let sb = Sandbox::new();
+    let session = [("MEM_SESSION", "s-77")];
+    sb.mem(&session, &["remember", "the cache is keyed by tenant"]);
+    let old = sb.name("the-cache-is-keyed-by-tenant");
+    sb.mem(&session, &["remember", "--supersedes", &old, "the cache is keyed by user"]);
+    assert!(!sb.mem(&[], &["recall", "cache"]).contains(&old));
+    let new = sb.name("the-cache-is-keyed-by-user");
+    let seen = sb.mem(&[], &["expand", &new]);
+    assert!(seen.contains("Saved from the command line") && seen.contains("conversation s-77"), "{seen}");
+    let out = sb.mem(&[], &["forget", &new]);
+    assert!(out.contains("holds again") && out.contains(&old), "{out}");
+    assert!(sb.mem(&[], &["recall", "cache"]).contains(&old));
+    assert_eq!(sb.events().iter().find(|e| e["cmd"] == "forget").unwrap()["restored"], 1);
+    assert!(sb.mem(&[], &["stats"]).contains("forget 1 (1 memories held again)"));
+}
+
+#[test]
 fn an_overloaded_server_shows_in_its_stats() {
     let sb = Sandbox::new();
     sb.mem(&[], &["remember", "the cache is keyed by tenant"]);
@@ -205,7 +223,7 @@ fn an_overloaded_server_shows_in_its_stats() {
         r#""cmd":"remember","again":true,"ms":30"#,
         r#""cmd":"embed","embedded":3,"ms":4000"#,
         r#""cmd":"embed","failed":true,"ms":0"#,
-        r#""cmd":"accept","stored":"yes","state":"checking","ms":4000"#,
+        r#""cmd":"accept","stored":"yes","state":"checking","named":false,"ms":4000"#,
         r#""cmd":"accept","stored":"no","busy":true,"ms":2000"#,
         r#""cmd":"remember","retry":true,"ms":100"#,
         r#""cmd":"remember","recheck":true,"ms":100"#,
@@ -221,6 +239,7 @@ fn an_overloaded_server_shows_in_its_stats() {
     assert!(out.contains("3 memories embedded afterwards in 4s · model failed 1 times"), "{out}");
     assert!(out.contains("1 stored first · 1 not stored · 1 answered before the check was done · 1 linked with 2 edge(s) · 1 job tries failed"), "{out}");
     assert!(out.contains("1 run(s), 0 stopped early · 40 memories looked at · 3 pairs judged, 1 stale · 0 connections · 2 checked late, 1 split"), "{out}");
+    assert!(out.contains("0 of 1 agent saves named their conversation"), "{out}");
     // A call that was turned away recalled and saved nothing.
     assert!(out.contains("remember  1") && !out.contains("recall    1"), "{out}");
 }

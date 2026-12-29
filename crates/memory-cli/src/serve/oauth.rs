@@ -183,6 +183,15 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+pub type Seen = Vec<(String, String)>;
+
+/// What is recorded of a sign-in. The account by the start of its hash: enough to tell two apart, and to
+/// check an address against (`printf %s you@example.com | sha256sum`), without spelling it in every memory.
+fn seen(via: &str, who: &str, more: &[(&str, &str)]) -> Seen {
+    let base = [("via", via), ("signin", "google"), ("account", &who[..who.len().min(12)])];
+    base.iter().chain(more).map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
 fn hash(s: &str) -> String {
     sha256_hex(s.as_bytes())
 }
@@ -341,17 +350,23 @@ impl OAuth {
         r
     }
 
-    /// The grant an access token belongs to, if it is live and its account still allowed.
-    pub fn grant_of(&self, token: &str) -> Option<String> {
+    /// The grant an access token belongs to, if it is live and its account still allowed: its id, and
+    /// what a memory saved with it records.
+    pub fn grant_of(&self, token: &str) -> Option<(String, Seen)> {
         let (h, t) = (hash(token), now());
-        self.look_up(|k| k.grants.iter().find(|g| g.access.iter().any(|(a, until)| *a == h && *until > t) && self.allowed.contains(&g.who)).map(|g| g.id.clone()))
+        self.look_up(|k| k.grants.iter().find(|g| g.access.iter().any(|(a, until)| *a == h && *until > t) && self.allowed.contains(&g.who)).map(|g| (g.id.clone(), seen("mcp", &g.who, &[("grant", &g.id), ("app", &g.client)]))))
     }
 
     /// Whether this browser is signed in to the viewer.
     pub fn signed_in(&self, r: &Req) -> bool {
-        let Some(given) = cookie(r, self.session_cookie()) else { return false };
+        self.session_of(r).is_some()
+    }
+
+    /// The viewer's sign-in behind this request, as a memory saved with it records it.
+    pub fn session_of(&self, r: &Req) -> Option<Seen> {
+        let given = cookie(r, self.session_cookie())?;
         let (h, t) = (hash(given), now());
-        self.look_up(|k| k.sessions.iter().any(|x| x.hash == h && x.until > t && self.allowed.contains(&x.who)).then_some(())).is_some()
+        self.look_up(|k| k.sessions.iter().find(|x| x.hash == h && x.until > t && self.allowed.contains(&x.who)).map(|x| seen("viewer", &x.who, &[])))
     }
 
     /// What `find` finds in what is kept, reading it again when that isn't fresh or has no answer.

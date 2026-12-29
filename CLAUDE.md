@@ -183,7 +183,7 @@ better instead of guessing, so **anything a change does that could matter must b
     `mode` (semantic|lexical), `top`, `dropped`, `words`, `asked`, `floor` (0 = off), `floored`
     (hits cut because even the top was under the floor), `below` (that top's score), `elsewhere`
     (ids shown from scopes not active here), `keyword` (the BM25 share the ranking ran with, 0 = off
-    or lexical), `worded` (with `below`: ids kept under the floor for holding every word asked for), `lifted` (shown in-scope ids that embeddings alone would have left out of the list).
+    or lexical), `contested` (hosted: shown hits that another current memory contradicts), `worded` (with `below`: ids kept under the floor for holding every word asked for), `lifted` (shown in-scope ids that embeddings alone would have left out of the list).
     `top` is the first hit's plain cosine. `embedder` = the embedding model; `no_vector` = why the query got none
     (busy|spent|down|refused|setup). `vector_ms`/`store_ms` = the part of `ms` spent waiting for the query's vector and
     reading an indexed store (absent on files).
@@ -198,7 +198,8 @@ better instead of guessing, so **anything a change does that could matter must b
   - rate: `recall`, `labels` [{rank,id,label}], `verdict`, `note`.
   - hook: `event`, `fired`, `held`, `chars`, plus per feature; the plan hook adds `leads` (lead ids
     filed by this call) and `asked` (lead ids whose closing asked what came of it).
-  - accept (a save stored by a hosted server, before its check): `stored` (yes|already|no|unknown), `save`, `stored_ms`, `state` (checking = the verdict was late). The `remember` it leads to
+  - accept (a save stored by a hosted server, before its check): `stored` (yes|already|no|unknown), `save`, `stored_ms`, `state` (checking = the verdict was late),
+    `named` (an agent said which conversation it is), `sent` (names of the headers and `_meta` keys that came with it, never values). The `remember` it leads to
     has `save`, `tries`, `age`, and `retry`/`part`/`recheck` when it isn't the first.
   - link (a saved memory's edges): `ok`, `edges`. job_failed: `kind`, `tries`.
   - cleanup: `swept`, `pairs`, `stale`, `dreamt`, `bridges`, `rechecked`, `split`, `errors`, `slow`, `exported` (bytes).
@@ -206,7 +207,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - resolve (`mem plan resolve`): `outcome` (dead_end|confirmed|dropped), `id` (the lead), `settled`
     (it already was), `found`/`empty` on the error exits.
   - shared_name (a ref that is the name of several memories, sent back with their ids): `on` (replace|expand|forget|link|resolve), `sharing`.
-  - ask, forget (`copies`: how many were retracted).
+  - ask, forget (`copies`: how many were retracted; `restored`: how many memories hold again because of it).
   - scope (`mem scope rename|unrename`): `action`, `changed`, `memories` (how many moved), `replaced`.
   - mcp: any of the above from `/mcp` has `via: mcp`. A call refused before its tool ran is `mcp`
     (`tool`, `refused`: repo|no_place). `signin` has `ok` and `why` (expired|declined|google|not_allowed|store);
@@ -286,6 +287,9 @@ Rules when you change `mem`:
   and can share a name: resolve refs with `Graph::resolve_ref`/`shared_name` and show `Graph::name`, never `b.slug`, wherever it may be typed back.
 - Append-only by construction: beliefs are never mutated or deleted, only superseded/retracted by a
   new belief (non-destructive — prior worlds stay relivable).
+- Provenance is two things: `author`/`source`/`refs` are the writer's word; `received` is what this `mem` saw for itself
+  (`Req.seen`, `Author.received`) and is never filled from a request's body or headers. Every value in a belief file goes through `one_line`.
+- A verdict on a belief also stops what it superseded from being hidden (`defeated_with`); being superseded doesn't.
 - Edges reify: an assertional edge is its own defeasible belief authored by a *Linker* (not the
   proposition's author). Only `derived_from` (self-provenance) stays inline.
 - Compare two beliefs' ages by `Belief::said()`, never `txn_time`, after `memory_store::date_copies`: a promoted copy is
