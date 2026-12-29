@@ -250,8 +250,8 @@ fn tools() -> Value {
                 "kind": { "type": "string", "description": "Optional: what sort of claim it is. Left out, it is worked out for you.", "enum": memory_core::Aspects::VOCAB[0].1 },
                 "split_of": { "type": "string", "description": "When a save came back asking for one claim at a time: the id it gave, on each of the parts." },
                 "refs": { "type": "array", "items": { "type": "string" }, "description": "Files, commits, PRs or links that back it." },
-                "session": { "type": "string", "description": SESSION }
-            }, "required": ["claim", "session"], "additionalProperties": false },
+                "session": { "type": "string", "description": "Leave it out: Claude's apps send it by themselves. Only if a save is refused for it: which conversation this is, as the refusal explains." }
+            }, "required": ["claim"], "additionalProperties": false },
             "annotations": { "title": "Save a memory", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
         },
         {
@@ -347,7 +347,12 @@ fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>, m
             if repo.is_none() && !everywhere && toolchains.is_empty() {
                 return refuse("no_place", "Say where this holds: pass `repo` as owner/name, or `everywhere: true` if it holds in every repository. Nothing was saved.".into());
             }
-            let Some((conversation, named)) = text("session").and_then(conversation) else {
+            // Claude's app says it for the agent, which can't change it. The agent's own word is kept beside it.
+            let (sent, form) = app_session(&who.1, meta);
+            let own = text("session").and_then(conversation);
+            let mut seen = who.1.clone();
+            seen.extend(sent.iter().map(|(x, _)| ("conversation".to_string(), x.clone())));
+            let Some((conversation, named)) = own.or(sent.map(|_| (format!("mcp-{session}"), "app"))) else {
                 return refuse("no_session", format!("Nothing was saved: say which conversation this is in `session`, then send the same save again. {SESSION}"));
             };
             let scope: Vec<String> = toolchains.iter().map(|t| format!("toolchain:{t}")).collect();
@@ -356,10 +361,10 @@ fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>, m
                 "global": everywhere, "scope": scope, "view": "mcp",
                 "author": { "kind": "agent", "id": "mcp", "source": "mcp", "client": client_name(r, meta),
                             "session": conversation },
-                "named": named,
+                "named": named, "app_session": form,
                 "sent": sent_names(r, meta),
             });
-            let resp = super::api_remember(s, &req("remember", "", Some(body)));
+            let resp = super::api_remember(s, &Req { seen, ..req("remember", "", Some(body)) });
             let v: Value = serde_json::from_slice(&resp.body).unwrap_or_default();
             if resp.status == 202 {
                 *late = v["task"].as_str().map(String::from);
@@ -403,6 +408,34 @@ fn conversation(given: &str) -> Option<(String, &'static str)> {
     (about.chars().filter(|c| c.is_alphabetic()).count() >= 5).then(|| (format!("chat: {}", about.chars().take(150).collect::<String>()), "chat"))
 }
 
+/// The conversation Claude's own app says a call comes from (`_meta`'s `com.anthropic/session`), and the form
+/// that came in, for the event log. Undocumented as of December 2026, so any one-line value is kept, as a link
+/// where it is one of the ids we know. Believed only from a sign-in made for an app of Claude's: tokens go to
+/// the address that app declares, and another client could write what it likes here.
+fn app_session(seen: &oauth::Seen, meta: &Value) -> (Option<(String, &'static str)>, String) {
+    let v = &meta["com.anthropic/session"];
+    let (raw, held) = match v {
+        Value::Null => return (None, "absent".into()),
+        Value::String(x) => (Some(x.as_str()), String::new()),
+        Value::Object(m) => {
+            let keys: Vec<String> = m.keys().take(8).map(|k| k.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(30).collect()).collect();
+            (["id", "session_id", "sessionId", "conversation_id", "conversationId", "uuid"].iter().find_map(|k| m.get(*k)?.as_str()), format!("object({}) ", keys.join(",")))
+        }
+        _ => (None, "other ".into()),
+    };
+    let claudes = seen.iter().any(|(k, v)| k == "app" && ["https://claude.ai/", "https://claude.com/"].iter().any(|h| v.starts_with(h)));
+    let x: String = raw.map(memory_core::one_line).unwrap_or_default().chars().take(120).collect();
+    if x.chars().all(|c| matches!(c, '0' | '-')) {
+        return (None, format!("{held}empty"));
+    }
+    let known = conversation(&x).filter(|(_, sort)| !x.starts_with("chat:") || *sort != "chat");
+    let form = format!("{held}{}", known.as_ref().map_or("unknown", |k| k.1));
+    if !claudes {
+        return (None, format!("{form} untrusted"));
+    }
+    (Some(known.unwrap_or((x, "unknown"))), form)
+}
+
 /// What the client calls itself.
 fn client_name(r: &Req, meta: &Value) -> String {
     let info = &meta["io.modelcontextprotocol/clientInfo"];
@@ -414,8 +447,7 @@ fn client_name(r: &Req, meta: &Value) -> String {
     name.chars().filter(|c| !c.is_control()).take(100).collect()
 }
 
-/// The names of what came with a save, never the values: shows whether clients send anything that tells
-/// one conversation from another. So far (December 2026) Claude's sends no session.
+/// The names of what came with a save, never the values. This is how `com.anthropic/session` was found.
 fn sent_names(r: &Req, meta: &Value) -> Vec<String> {
     let mut names: Vec<String> = r.headers.keys().chain(meta.as_object().into_iter().flat_map(|m| m.keys())).map(|k| k.chars().take(80).collect()).collect();
     names.sort();
@@ -589,5 +621,29 @@ mod tests {
         assert_eq!(repo_id("tools").unwrap(), "tools");
         assert!(repo_id("evil/dana/x").is_err());
         assert!(repo_id("a b").unwrap_err().contains("owner/name"));
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn claudes_app_says_which_conversation_a_save_is_from() {
+        let app = |url: &str| vec![("app".to_string(), url.to_string())];
+        let claude = app("https://claude.ai/oauth/mcp-oauth-client-metadata");
+        let of = |seen: &oauth::Seen, v: Value| app_session(seen, &json!({ "com.anthropic/session": v }));
+        let link = "https://claude.ai/code/session_01abcdefghij";
+        assert_eq!(of(&claude, json!("cse_01abcdefghij")), (Some((link.into(), "cloud")), "cloud".into()));
+        assert_eq!(of(&claude, json!({ "id": "session_01abcdefghij", "turn": 3 })), (Some((link.into(), "cloud")), "object(id,turn) cloud".into()));
+        // One we don't know the form of still tells conversations apart.
+        assert_eq!(of(&claude, json!("local_x\nreceived:")).0.unwrap().0, "local_x received:");
+        for none in [json!(""), json!("00000000-0000-0000-0000-000000000000"), json!(7), json!({ "turn": 3 })] {
+            assert_eq!(of(&claude, none).0, None);
+        }
+        assert_eq!(app_session(&claude, &Value::Null), (None, "absent".into()));
+        for other in [app("https://claude.ai.evil.example/x"), vec![]] {
+            assert_eq!(of(&other, json!("cse_01abcdefghij")), (None, "cloud untrusted".into()));
+        }
     }
 }
