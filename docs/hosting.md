@@ -25,9 +25,16 @@ happens when something is down: [design/hosted.md](design/hosted.md).
 **Who saved it.** Every memory has a `received` block that only the server writes: over which route it came, how
 the caller signed in, the account (the first 12 hex digits of the address's SHA-256: `printf %s you@example.com |
 sha256sum`), the sign-in's id and the app that asked for it. `expand` and the viewer show it first, and after it what the caller said of itself:
-the `session` it passed (the conversation's link), the program's name and the `refs`. Sessions signed in to one
+the `session` it passed (its conversation), the program's name and the `refs`. Sessions signed in to one
 account look alike to the server, since Claude's connector sends nothing that tells conversations apart (December
 2026), so which conversation wrote a memory is only ever its own word.
+
+**A save must name its conversation**, or it is refused and told how. Claude Code sessions have an id in their
+environment; a chat on claude.ai or the phone doesn't know its own, so it says `chat: ` and what it is about. The
+endoxa plugin's `PreToolUse` hook writes the real id over whatever the model put there. To have it in cloud sessions
+and project threads, add the `rabbiveesh/endoxa` marketplace and its `endoxa` plugin to your claude.ai account at
+[claude.ai/customize/plugins](https://claude.ai/customize/plugins); new sessions load it, whatever their repository. The
+plugin's other hooks do nothing where `mem` isn't installed.
 
 There is no delete. A memory can be superseded over MCP, and the old one stays on disk; forgetting
 (`mem forget`) needs the store itself.

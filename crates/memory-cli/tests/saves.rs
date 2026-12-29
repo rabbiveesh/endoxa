@@ -232,7 +232,10 @@ impl Drop for World {
 
 const CLAIMS: &str = "SELECT count(*) FROM beliefs WHERE content";
 
-fn tool(port: u16, name: &str, args: Value) -> (String, bool) {
+fn tool(port: u16, name: &str, mut args: Value) -> (String, bool) {
+    if name == "remember" {
+        args["session"] = json!("cse_01abcdefghijkl");
+    }
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }).to_string();
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     write!(s, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nMCP-Protocol-Version: 2025-11-25\r\nMcp-Session-Id: abc\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
@@ -461,7 +464,7 @@ fn a_late_rejection_reaches_a_client_that_polls() {
         s.read_to_string(&mut out).unwrap();
         serde_json::from_str(out.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
-    let claim = |c: &str| json!({ "name": "remember", "arguments": { "claim": c, "repo": "dana/widgets" } });
+    let claim = |c: &str| json!({ "name": "remember", "arguments": { "claim": c, "repo": "dana/widgets", "session": "cse_01abcdefghijkl" } });
     assert!(ask("server/discover", "", json!({}), true)["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"].is_object());
     let v = ask("tools/call", "remember", claim("The slow bundle."), true);
     let r = &v["result"];

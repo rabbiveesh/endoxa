@@ -199,7 +199,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - hook: `event`, `fired`, `held`, `chars`, plus per feature; the plan hook adds `leads` (lead ids
     filed by this call) and `asked` (lead ids whose closing asked what came of it).
   - accept (a save stored by a hosted server, before its check): `stored` (yes|already|no|unknown), `save`, `stored_ms`, `state` (checking = the verdict was late),
-    `named` (an agent said which conversation it is), `sent` (names of the headers and `_meta` keys that came with it, never values). The `remember` it leads to
+    `named` (an agent said which conversation it is), `named_by` (cloud|local|chat), `sent` (names of the headers and `_meta` keys that came with it, never values). The `remember` it leads to
     has `save`, `tries`, `age`, and `retry`/`part`/`recheck` when it isn't the first.
   - link (a saved memory's edges): `ok`, `edges`. job_failed: `kind`, `tries`.
   - cleanup: `swept`, `pairs`, `stale`, `dreamt`, `bridges`, `rechecked`, `split`, `errors`, `slow`, `exported` (bytes).
@@ -210,7 +210,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - ask, forget (`copies`: how many were retracted; `restored`: how many memories hold again because of it).
   - scope (`mem scope rename|unrename`): `action`, `changed`, `memories` (how many moved), `replaced`.
   - mcp: any of the above from `/mcp` has `via: mcp`. A call refused before its tool ran is `mcp`
-    (`tool`, `refused`: repo|no_place). `signin` has `ok` and `why` (expired|declined|google|not_allowed|store);
+    (`tool`, `refused`: repo|no_place|no_session). `signin` has `ok` and `why` (expired|declined|google|not_allowed|store);
     a browser's has `via: viewer`, and so has its `signout` (`ok`).
   - sleep (a hosted server stopping itself when idle): `up` (seconds it ran), `served` (requests that kept it up).
   - claude_signin (a hosted server signing in to the Claude API as its Fly machine, at startup): `ok`.
@@ -239,6 +239,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - load: calls turned away busy, repeated saves, recalls by words only, memories embedded afterwards, model failures
   - embedder: recalls whose query got no vector, by why
   - claude: startup sign-ins as the Fly machine, failures
+  - savers: agent saves that named their conversation, how many of those a chat, saves sent back for not naming it
   - saves: accepted, late, not stored; jobs that failed; clean-ups and what they found
   - names: refs that named several memories, by what was asked for
   - ask and forget counts
@@ -288,7 +289,8 @@ Rules when you change `mem`:
 - Append-only by construction: beliefs are never mutated or deleted, only superseded/retracted by a
   new belief (non-destructive — prior worlds stay relivable).
 - Provenance is two things: `author`/`source`/`refs` are the writer's word; `received` is what this `mem` saw for itself
-  (`Req.seen`, `Author.received`) and is never filled from a request's body or headers. Every value in a belief file goes through `one_line`.
+  (`Req.seen`, `Author.received`) and is never filled from a request's body or headers.
+  `/mcp` refuses a save that doesn't name its conversation (`conversation()` in mcp.rs); the plugin's PreToolUse hook (`hooks/session.sh`) fills it in. Every value in a belief file goes through `one_line`.
 - A verdict on a belief also stops what it superseded from being hidden (`defeated_with`); being superseded doesn't.
 - Edges reify: an assertional edge is its own defeasible belief authored by a *Linker* (not the
   proposition's author). Only `derived_from` (self-provenance) stays inline.

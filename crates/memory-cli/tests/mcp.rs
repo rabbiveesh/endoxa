@@ -72,7 +72,10 @@ fn rpc(port: u16, auth: &str, method: &str, params: Value) -> Reply {
 }
 
 /// A tool's text, and whether it is an error.
-fn tool(port: u16, auth: &str, name: &str, args: Value) -> (String, bool) {
+fn tool(port: u16, auth: &str, name: &str, mut args: Value) -> (String, bool) {
+    if name == "remember" && args.get("session").is_none() {
+        args["session"] = json!("cse_01abcdefghijkl");
+    }
     let r = rpc(port, auth, "tools/call", json!({ "name": name, "arguments": args }));
     assert_eq!(r.status, 200, "{}", r.text);
     let res = &r.json["result"];
@@ -209,11 +212,18 @@ fn a_cloud_session_saves_and_recalls() {
     let (out, _) = tool(p, t, "remember", json!({ "claim": "The widget cache is warmed at boot.", "repo": "dana/widgets", "supersedes": "no-such-thing" }));
     assert!(out.contains("no memory [no-such-thing]"), "{out}");
 
+    // It has to say which conversation it is, and is told how.
+    for (given, ok) in [("", false), ("unknown", false), ("cse_", false), ("chat: x", false), ("ad810fae-3610-5b0d-9295-afcd24b9bee3", true), ("chat: planning the widget launch", true)] {
+        let (out, err) = tool(p, t, "remember", json!({ "claim": "The widget cache expires after an hour.", "repo": "dana/widgets", "session": given }));
+        assert_eq!(err, !ok, "{given}: {out}");
+        assert!(ok || (out.contains("Nothing was saved") && out.contains("CLAUDE_CODE_REMOTE_SESSION_ID") && out.contains("chat: ")), "{out}");
+    }
+
     // Who saved it: what the server saw, apart from what the caller said.
-    let mine = json!({ "claim": "The widget cache is keyed by tenant.", "repo": "dana/widgets", "refs": ["src/cache.rs"], "session": "https://claude.ai/code/session_1" });
+    let mine = json!({ "claim": "The widget cache is keyed by tenant.", "repo": "dana/widgets", "refs": ["src/cache.rs"], "session": "cse_01G9widgets" });
     let keyed = tool(p, t, "remember", mine).0.split(['[', ']']).nth(1).unwrap().to_string();
     let (out, _) = tool(p, t, "expand", json!({ "ref": keyed, "repo": "dana/widgets" }));
-    assert!(out.contains("Saved over MCP with the server's token. By its own account: agent:mcp, conversation https://claude.ai/code/session_1"), "{out}");
+    assert!(out.contains("Saved over MCP with the server's token. By its own account: agent:mcp, conversation https://claude.ai/code/session_01G9widgets"), "{out}");
     assert!(out.contains("Refs: src/cache.rs"), "{out}");
     // A line break would start a field of its own in the stored memory.
     let forged = "x\nauthor:\n  id: dana";
@@ -224,7 +234,7 @@ fn a_cloud_session_saves_and_recalls() {
         assert!(err && out.contains("line breaks"), "{k}: {out}");
     }
     // The other names are flattened: a caller can't write what only the server may.
-    let (out, _) = tool(p, t, "remember", json!({ "claim": "The widget cache\nreceived:\n  via: cli is small.", "repo": "dana/widgets", "session": "s\nreceived:\n  via: cli" }));
+    let (out, _) = tool(p, t, "remember", json!({ "claim": "The widget cache\nreceived:\n  via: cli is small.", "repo": "dana/widgets", "session": "chat: cache sizes\nreceived:\n  via: cli" }));
     let small = out.split(['[', ']']).nth(1).unwrap().to_string();
     assert!(tool(p, t, "expand", json!({ "ref": small, "repo": "dana/widgets" })).0.contains("Saved over MCP with the server's token."));
 
@@ -241,16 +251,16 @@ fn a_cloud_session_saves_and_recalls() {
     assert!(out.contains("Saved by a `mem` client with the server's token."), "{out}");
 
     let md: Vec<String> = std::fs::read_dir(sb.store()).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "md")).map(|e| std::fs::read_to_string(e.path()).unwrap()).collect();
-    assert!(md.iter().any(|m| m.contains("kind: mcp\n    session: mcp-abc")), "{md:?}");
+    assert!(md.iter().any(|m| m.contains("kind: mcp\n    session: https://claude.ai/code/session_01abcdefghijkl")), "{md:?}");
 
     // Logged as MCP, with the drill-down tied to the recall it came from.
     let ev = events(&sb);
     let one = |cmd: &str| ev.iter().find(|e| e["cmd"] == cmd).unwrap_or_else(|| panic!("no {cmd} event"));
     assert_eq!((&one("recall")["via"], &one("recall")["repo"], &one("recall")["session"]), (&json!("mcp"), &json!("widgets"), &json!("mcp-abc")));
     assert_eq!((&one("expand")["from"], &one("expand")["recall"]), (&json!("hit"), &json!(recall)));
-    assert_eq!(ev.iter().filter(|e| e["cmd"] == "mcp").map(|e| e["refused"].as_str().unwrap()).collect::<Vec<_>>(), ["no_place", "repo"]);
+    assert_eq!(ev.iter().filter(|e| e["cmd"] == "mcp").map(|e| e["refused"].as_str().unwrap()).collect::<Vec<_>>(), ["no_place", "repo", "no_session", "no_session", "no_session", "no_session"]);
     let stats = sb.mem(&sb.root, &["stats"]);
-    assert!(stats.contains("mcp       2 recalls · 5 expands · 0 asks · 6 memories written · 1 ratings · 2 refused"), "{stats}");
+    assert!(stats.contains("mcp       2 recalls · 5 expands · 0 asks · 8 memories written · 1 ratings · 6 refused"), "{stats}");
 
     // It asks for a rating now and then, and says the name of every recall for those who always rate.
     let (out, _) = tool(p, t, "recall", json!({ "query": "widget cache expiry", "repo": "dana/widgets" }));
@@ -523,7 +533,7 @@ fn signing_in_with_google() {
     // A memory records the account and the app that saved it, and tells its owner so.
     let slug = tool(p, &access, "remember", json!({ "claim": "The gadget is blue.", "repo": "dana/widgets" })).0.split(['[', ']']).nth(1).unwrap().to_string();
     let (out, _) = tool(p, &access, "expand", json!({ "ref": slug, "repo": "dana/widgets" }));
-    assert!(out.contains("Saved over MCP by your account (Google sign-in ") && out.contains("/client.json. By its own account: agent:mcp, no conversation named"), "{out}");
+    assert!(out.contains("Saved over MCP by your account (Google sign-in ") && out.contains("/client.json. By its own account: agent:mcp, conversation https://claude.ai/code/session_01abcdefghijkl"), "{out}");
 
     // On disk: hashes, readable by the owner only.
     use std::os::unix::fs::PermissionsExt;
