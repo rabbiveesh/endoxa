@@ -110,8 +110,9 @@ pub(super) fn accept(q: &dyn Queue, sent: &Sent) -> Resp {
     let mut ev = analytics::Event::start("accept");
     ev.set("via", sent.via.to_string());
     if sent.agent() {
-        ev.set("named", !sent.author.session.starts_with("mcp-"));
+        ev.set("named", sent.body["named"].is_string());
         ev.set("named_by", sent.body["named"].clone());
+        ev.set("app_session", sent.body["app_session"].clone());
         ev.set("sent", sent.body["sent"].clone());
     }
     if let Some(s) = sent.session {

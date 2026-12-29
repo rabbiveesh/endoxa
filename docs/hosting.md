@@ -25,13 +25,13 @@ happens when something is down: [design/hosted.md](design/hosted.md).
 **Who saved it.** Every memory has a `received` block that only the server writes: over which route it came, how
 the caller signed in, the account (the first 12 hex digits of the address's SHA-256: `printf %s you@example.com |
 sha256sum`), the sign-in's id and the app that asked for it. `expand` and the viewer show it first, and after it what the caller said of itself:
-the `session` it passed (its conversation), the program's name and the `refs`. Sessions signed in to one
-account look alike to the server, since Claude's connector sends nothing that tells conversations apart (December
-2026), so which conversation wrote a memory is only ever its own word.
+the `session` it passed (its conversation), the program's name and the `refs`. `received` also has
+the conversation, as Claude's app sent it with the call (`com.anthropic/session`, which Anthropic doesn't document). The
+agent can't change that one. It is taken only from a sign-in made for an app of Claude's.
 
-**A save must name its conversation**, or it is refused and told how. Claude Code sessions have an id in their
-environment; a chat on claude.ai or the phone doesn't know its own, so it says `chat: ` and what it is about. The
-endoxa plugin's `PreToolUse` hook writes the real id over whatever the model put there. To have it in cloud sessions
+**A save must name its conversation**, or it is refused and told how. Where the app doesn't send one, the agent passes
+`session`: a Claude Code session's id from its environment, or `chat: ` and what it is about where there is none to read. For an app
+that doesn't send one, the endoxa plugin's `PreToolUse` hook writes the real id over whatever the model put there. To have it in cloud sessions
 and project threads, add the `rabbiveesh/endoxa` marketplace and its `endoxa` plugin to your claude.ai account at
 [claude.ai/customize/plugins](https://claude.ai/customize/plugins); new sessions load it, whatever their repository. The
 plugin's other hooks do nothing where `mem` isn't installed.

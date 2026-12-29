@@ -535,6 +535,11 @@ fn signing_in_with_google() {
     let (out, _) = tool(p, &access, "expand", json!({ "ref": slug, "repo": "dana/widgets" }));
     assert!(out.contains("Saved over MCP by your account (Google sign-in ") && out.contains("/client.json. By its own account: agent:mcp, conversation https://claude.ai/code/session_01abcdefghijkl"), "{out}");
 
+    // Claude's app names the conversation by itself. Here the app isn't Claude's, so that isn't believed.
+    let save = json!({ "name": "remember", "arguments": { "claim": "The gadget is round.", "repo": "dana/widgets" }, "_meta": { "com.anthropic/session": "cse_01theAppSaysSo" } });
+    let r = rpc(p, &access, "tools/call", save);
+    assert!(r.text.contains("Nothing was saved"), "{}", r.text);
+
     // On disk: hashes, readable by the owner only.
     use std::os::unix::fs::PermissionsExt;
     let file = sb.store().join(".oauth.json");

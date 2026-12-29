@@ -1627,7 +1627,8 @@ pub(crate) fn saved_by(b: &Belief, mine: bool) -> String {
                 (Some("token"), _) => "with the server's token".into(),
                 _ => "without a sign-in".into(),
             };
-            format!("Saved {how} {who}{}.", get("app").map(|a| format!(", through {a}")).unwrap_or_default())
+            let from = get("conversation").map(|c| format!(", in conversation {c}")).unwrap_or_default();
+            format!("Saved {how} {who}{}{from}.", get("app").map(|a| format!(", through {a}")).unwrap_or_default())
         }
     };
     let told = !matches!(b.session.as_str(), "" | "mem") && !b.session.starts_with("mcp-");
