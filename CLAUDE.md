@@ -290,7 +290,7 @@ Rules when you change `mem`:
   new belief (non-destructive — prior worlds stay relivable).
 - Provenance is two things: `author`/`source`/`refs` are the writer's word; `received` is what this `mem` saw for itself
   (`Req.seen`, `Author.received`) and is never filled from what an agent writes. Its `conversation` is what Claude's app sent (`app_session()`).
-  `/mcp` refuses a save when neither the app nor the agent (`conversation()` in mcp.rs) says which conversation it is; the plugin's PreToolUse hook (`hooks/session.sh`) fills it in. Every value in a belief file goes through `one_line`.
+  `/mcp` refuses a conversation's first save unless the agent names it (`conversation()` in mcp.rs); `whose()` puts that name on its later ones. The plugin's PreToolUse hook (`hooks/session.sh`) fills it in. Every value in a belief file goes through `one_line`.
 - A verdict on a belief also stops what it superseded from being hidden (`defeated_with`); being superseded doesn't.
 - Edges reify: an assertional edge is its own defeasible belief authored by a *Linker* (not the
   proposition's author). Only `derived_from` (self-provenance) stays inline.
