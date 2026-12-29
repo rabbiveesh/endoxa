@@ -209,6 +209,37 @@ fn a_cloud_session_saves_and_recalls() {
     let (out, _) = tool(p, t, "remember", json!({ "claim": "The widget cache is warmed at boot.", "repo": "dana/widgets", "supersedes": "no-such-thing" }));
     assert!(out.contains("no memory [no-such-thing]"), "{out}");
 
+    // Who saved it: what the server saw, apart from what the caller said.
+    let mine = json!({ "claim": "The widget cache is keyed by tenant.", "repo": "dana/widgets", "refs": ["src/cache.rs"], "session": "https://claude.ai/code/session_1" });
+    let keyed = tool(p, t, "remember", mine).0.split(['[', ']']).nth(1).unwrap().to_string();
+    let (out, _) = tool(p, t, "expand", json!({ "ref": keyed, "repo": "dana/widgets" }));
+    assert!(out.contains("Saved over MCP with the server's token. By its own account: agent:mcp, conversation https://claude.ai/code/session_1"), "{out}");
+    assert!(out.contains("Refs: src/cache.rs"), "{out}");
+    // A line break would start a field of its own in the stored memory.
+    let forged = "x\nauthor:\n  id: dana";
+    for (k, v) in [("refs", json!([forged])), ("branch", json!(forged)), ("supersedes", json!(forged)), ("toolchains", json!([forged]))] {
+        let mut a = json!({ "claim": "The widget cache is never cleared.", "repo": "dana/widgets" });
+        a[k] = v;
+        let (out, err) = tool(p, t, "remember", a);
+        assert!(err && out.contains("line breaks"), "{k}: {out}");
+    }
+    // The other names are flattened: a caller can't write what only the server may.
+    let (out, _) = tool(p, t, "remember", json!({ "claim": "The widget cache\nreceived:\n  via: cli is small.", "repo": "dana/widgets", "session": "s\nreceived:\n  via: cli" }));
+    let small = out.split(['[', ']']).nth(1).unwrap().to_string();
+    assert!(tool(p, t, "expand", json!({ "ref": small, "repo": "dana/widgets" })).0.contains("Saved over MCP with the server's token."));
+
+    // A memory another one contradicts says so in a recall, on both sides.
+    let body = json!({ "claim": "The widget cache is keyed by user, not tenant.", "about": keyed, "rel": "attacks" }).to_string();
+    let ctx = json!({ "repo": "widgets", "branch": null, "toolchains": [] }).to_string();
+    let r = http(p, "POST", "/api/remember", &[("Authorization", "Bearer sekrit"), ("X-Mem-Context", &ctx), ("X-Mem-Via", "mcp")], &body);
+    assert_eq!(r.status, 200, "{}", r.text);
+    let rival = r.json["slug"].as_str().unwrap_or_else(|| panic!("{}", r.text)).to_string();
+    let (out, _) = tool(p, t, "recall", json!({ "query": "widget cache keyed tenant user", "repo": "dana/widgets" }));
+    assert!(out.contains(&format!("contradicts [{rival}]")) && out.contains(&format!("contradicts [{keyed}]")), "{out}");
+    // Naming MCP in a header doesn't make a call one.
+    let (out, _) = tool(p, t, "expand", json!({ "ref": rival, "repo": "dana/widgets" }));
+    assert!(out.contains("Saved by a `mem` client with the server's token."), "{out}");
+
     let md: Vec<String> = std::fs::read_dir(sb.store()).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "md")).map(|e| std::fs::read_to_string(e.path()).unwrap()).collect();
     assert!(md.iter().any(|m| m.contains("kind: mcp\n    session: mcp-abc")), "{md:?}");
 
@@ -219,7 +250,7 @@ fn a_cloud_session_saves_and_recalls() {
     assert_eq!((&one("expand")["from"], &one("expand")["recall"]), (&json!("hit"), &json!(recall)));
     assert_eq!(ev.iter().filter(|e| e["cmd"] == "mcp").map(|e| e["refused"].as_str().unwrap()).collect::<Vec<_>>(), ["no_place", "repo"]);
     let stats = sb.mem(&sb.root, &["stats"]);
-    assert!(stats.contains("mcp       1 recalls · 2 expands · 0 asks · 3 memories written · 1 ratings · 2 refused"), "{stats}");
+    assert!(stats.contains("mcp       2 recalls · 5 expands · 0 asks · 6 memories written · 1 ratings · 2 refused"), "{stats}");
 
     // It asks for a rating now and then, and says the name of every recall for those who always rate.
     let (out, _) = tool(p, t, "recall", json!({ "query": "widget cache expiry", "repo": "dana/widgets" }));
@@ -488,6 +519,11 @@ fn signing_in_with_google() {
     assert_ne!(next["refresh_token"], first["refresh_token"]);
     let access = next["access_token"].as_str().unwrap().to_string();
     assert_eq!(h.token(&format!("grant_type=refresh_token&refresh_token={refresh}")).status, 200, "a lost answer can be asked for again");
+
+    // A memory records the account and the app that saved it, and tells its owner so.
+    let slug = tool(p, &access, "remember", json!({ "claim": "The gadget is blue.", "repo": "dana/widgets" })).0.split(['[', ']']).nth(1).unwrap().to_string();
+    let (out, _) = tool(p, &access, "expand", json!({ "ref": slug, "repo": "dana/widgets" }));
+    assert!(out.contains("Saved over MCP by your account (Google sign-in ") && out.contains("/client.json. By its own account: agent:mcp, no conversation named"), "{out}");
 
     // On disk: hashes, readable by the owner only.
     use std::os::unix::fs::PermissionsExt;

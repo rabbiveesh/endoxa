@@ -296,13 +296,22 @@ pub(crate) struct Author {
     pub id: String,
     /// The source kind in provenance: cli | viewer
     pub source: String,
-    /// The session field in provenance (for the viewer: which view, e.g. `graph`).
+    /// The session field in provenance: the conversation it was written in, as far as the writer says
+    /// (for the viewer: which view, e.g. `graph`).
     pub session: String,
+    /// The program it was written with, by its own account.
+    pub client: String,
+    /// What this `mem` saw for itself, apart from anything the writer says (`Belief::received`).
+    pub received: Vec<(String, String)>,
 }
 
 impl Author {
     pub(crate) fn cli() -> Author {
-        Author { kind: "agent".into(), id: "cli".into(), source: "cli".into(), session: "mem".into() }
+        let session = Some(analytics::session()).filter(|s| !s.is_empty()).unwrap_or_else(|| "mem".into());
+        let mut received = vec![("via".to_string(), "cli".to_string())];
+        received.extend(std::env::var("USER").ok().filter(|u| !u.is_empty()).map(|u| ("user".into(), u)));
+        received.extend(context::machine().map(|m| ("machine".into(), m)));
+        Author { kind: "agent".into(), id: "cli".into(), source: "cli".into(), session, client: String::new(), received }
     }
 }
 
@@ -384,7 +393,7 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     let ctx = req.ctx.clone().unwrap_or_else(context::Context::detect);
     let mut tags = author_tags(&req, &ctx)?;
     let RememberReq { claim, supersedes, refs, body, mut aspects, no_prejudge, keep_bundle, author, link, at, must_judge, part, .. } = req;
-    let claim = claim.trim().to_string();
+    let claim = memory_core::one_line(&claim);
     if claim.is_empty() {
         return Err(RememberErr::Usage("remember needs a claim".into()));
     }
@@ -491,7 +500,7 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     let slug = slugify(&claim);
     let mut md = belief_md(&id, &slug, &scope, &claim, &refs, &body, &txn, &aspects, &author);
     if !also_in.is_empty() {
-        md = md.replacen(&format!("scope: {scope}\n"), &format!("scope: {scope}\nalso_in: [{}]\n", also_in.join(", ")), 1);
+        md = md.replacen(&format!("scope: {scope}\n"), &format!("scope: {scope}\nalso_in: [{}]\n", memory_core::one_line(&also_in.join(", "))), 1);
     }
     // Finding what it replaces takes the store in memory; without that, saving is writing one file.
     let turn = if hints.is_empty() && backlog::on() { None } else { Some(backlog::turn().ok_or(RememberErr::Busy)?) };
@@ -705,7 +714,8 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     for (id, slug, claim, score) in &hits {
         let raw = adj.get(id).map(|v| v.as_slice()).unwrap_or(&[]);
         let edges = collapse(id, raw);
-        let (aff, contested) = affordance_str(&edges);
+        let (aff, _) = affordance_str(&edges);
+        let contested = !sg.disputes(id, &defeated).is_empty();
         if !aff.is_empty() {
             any_expandable = true;
         }
@@ -1128,6 +1138,7 @@ fn cmd_expand(reference: String) {
     println!("{}", if tags.is_empty() { "(no aspects recorded)".to_string() } else { tags });
     let mut whence = vec![belief_scope(target).into_owned()];
     whence.extend(target.also_in.iter().cloned());
+    println!("{}", saved_by(target, false));
     match off_branch.get(&id) {
         Some(br) => println!("scope: {}  (another branch: {br}; shown here at reduced weight)\n", whence.join(" + ")),
         None => println!("scope: {}\n", whence.join(" + ")),
@@ -1602,6 +1613,30 @@ fn is_regenerable_edge(author_id: &str) -> bool {
     matches!(author_id, "judge@1" | "proximity@1")
 }
 
+/// Who a memory comes from, for `expand`: what was seen of its saver, then what the saver said.
+/// `mine`: whoever asks is signed in to the account that saved it.
+pub(crate) fn saved_by(b: &Belief, mine: bool) -> String {
+    let get = |k: &str| b.received.iter().find(|(x, _)| x == k).map(|(_, v)| v.as_str());
+    let seen = match (get("via"), get("signin")) {
+        (None, _) => "Who saved it wasn't recorded.".to_string(),
+        (Some("cli"), _) => format!("Saved from the command line{}{}.", get("user").map(|u| format!(" by {u}")).unwrap_or_default(), get("machine").map(|m| format!(" on {m}")).unwrap_or_default()),
+        (Some(via), signin) => {
+            let how = match via { "mcp" => "over MCP", "viewer" => "from the viewer", _ => "by a `mem` client" };
+            let who = match (signin, get("account")) {
+                (Some("google"), Some(a)) => format!("by {} (Google sign-in{})", if mine { "your account".into() } else { format!("account {a}") }, get("grant").map(|g| format!(" {g}")).unwrap_or_default()),
+                (Some("token"), _) => "with the server's token".into(),
+                _ => "without a sign-in".into(),
+            };
+            format!("Saved {how} {who}{}.", get("app").map(|a| format!(", through {a}")).unwrap_or_default())
+        }
+    };
+    let told = !matches!(b.session.as_str(), "" | "mem") && !b.session.starts_with("mcp-");
+    let session = if told { format!("conversation {}", b.session) } else { "no conversation named".into() };
+    let client = if b.client.is_empty() { String::new() } else { format!(", {}", b.client) };
+    let refs = if b.refs.is_empty() { String::new() } else { format!("\nRefs: {}", b.refs.join(" · ")) };
+    format!("{seen} By its own account: {}:{}, {session}{client}.{refs}", b.author_kind, b.author_id)
+}
+
 /// `mem forget <slug|id> [--reason R]` — retract a belief so recall stops surfacing it.
 ///
 /// Append-only by construction: we NEVER delete the file. We commit a reified `retracts`
@@ -1641,9 +1676,9 @@ fn cmd_forget(reference: String, reason: String) {
     // Forgetting an edge-belief is the clean UNDO path (forget a retraction = un-forget; forget a
     // supersedes = un-supersede). But machine-inferred edges (judge/proximity) are a REGENERABLE
     // layer — hand-vetoing one is fragile (a from-scratch re-link would redraw it), so refuse those
-    // and point at the cause. Human-authored edges (forget-retractions, --supersedes hints,
+    // and point at the cause, unless the edge hides a memory: that has to be possible to undo. Human-authored edges (forget-retractions, --supersedes hints,
     // promotions) are never redrawn unattended, so forgetting them is safe.
-    if target.relation.is_some() && is_regenerable_edge(&target.author_id) {
+    if target.relation.is_some() && is_regenerable_edge(&target.author_id) && !target.relation.as_ref().is_some_and(|r| r.kind.is_defeating()) {
         eprintln!(
             "'{}' is a machine-inferred edge ({}) — a regenerable layer. Fix the cause (re-link or the content), don't hand-veto it.",
             target.slug, target.author_id
@@ -1676,17 +1711,54 @@ fn cmd_forget(reference: String, reason: String) {
         },
         linker: "mem-forget@1".into(),
     };
-    match all.iter().map(|(id, home)| Consolidator::commit(&dir, &[proposal(id)], home)).sum::<usize>() {
+    let done = all.iter().map(|(id, home)| Consolidator::commit(&dir, &[proposal(id)], home)).sum::<usize>();
+    // What it had replaced holds again, which the one who forgets should hear of.
+    let back: Vec<String> = memory_store::open(&dir)
+        .around(&all.iter().map(|a| a.0.as_str()).chain(target.relation.iter().map(|r| r.object.as_str())).collect::<Vec<_>>())
+        .map(|g| {
+            let after = scoped_graph(&g, &scopes);
+            let (was, is) = (sg.defeated(), after.defeated());
+            after.current_content(&is).into_iter().filter(|b| was.contains(&b.id)).map(|b| format!("  [{}] {}", after.name(b), truncate(&b.claim, 200))).collect()
+        })
+        .unwrap_or_default();
+    ev.set("restored", back.len());
+    match done {
         0 => println!("[{slug}] was already forgotten (retraction exists)."),
         n if n > 1 => println!("forgot [{slug}] and its copies ({n} in all) — recall will no longer surface them (files kept for reliving)"),
         _ => println!("forgot [{slug}] in scope={scope} — recall will no longer surface it (file kept for reliving)"),
+    }
+    if !back.is_empty() {
+        println!("holds again, now that nothing replaces it (forget it too if it is wrong as well):\n{}", back.join("\n"));
+    }
+}
+
+/// The block of a belief file that only the `mem` filing it writes, about who it got it from.
+fn push_received(fm: &mut String, received: &[(String, String)]) {
+    if !received.is_empty() {
+        fm.push_str("received:\n");
+    }
+    for (k, v) in received {
+        fm.push_str(&format!("  {}: {}\n", memory_core::one_line(k), memory_core::one_line(v)));
     }
 }
 
 /// Like `belief_md`, but stamps `derived_from: [<origin>]` so a promoted canon belief points back
 /// at its branch original (provenance / reliving). Format otherwise matches `remember`.
-fn promoted_belief_md(id: &str, slug: &str, scope: &str, claim: &str, body: &str, txn: &str, origin: &str, aspects: &Aspects) -> String {
-    let base = belief_md(id, slug, scope, claim, &[], body, txn, aspects, &Author::cli());
+///
+/// The copy keeps the original's author, session, refs and what was seen of its saver: promoting moves
+/// a claim, it doesn't make one.
+fn promoted_belief_md(id: &str, slug: &str, scope: &str, body: &str, txn: &str, b: &Belief) -> String {
+    let or = |s: &str, d: &str| if s.is_empty() { d.to_string() } else { s.to_string() };
+    let author = Author {
+        kind: or(&b.author_kind, "agent"),
+        id: or(&b.author_id, "cli"),
+        source: "promote".into(),
+        session: or(&b.session, "mem"),
+        client: b.client.clone(),
+        received: b.received.clone(),
+    };
+    let (claim, origin) = (&b.claim, &b.id);
+    let base = belief_md(id, slug, scope, claim, &b.refs, body, txn, &b.aspects, &author);
     base.replace("  derived_from: []\n", &format!("  derived_from:\n    - {origin}\n"))
 }
 
@@ -2832,14 +2904,14 @@ fn cmd_onboard(repo: PathBuf, out: Option<PathBuf>, top: usize, escalate: usize,
 /// judge MODEL (not the cli), directness is `inferred` (a model's reading of evidence, not a
 /// stated fact), source_weight is conservative, and the lead's refs + evidence ride along.
 fn onboard_belief_md(id: &str, scope: &str, d: &memory_onboard::Draft, model: &str, txn: &str) -> String {
-    let one_line = d.claim.replace('\n', " ");
+    let line = memory_core::one_line;
     let mut fm = String::new();
     fm.push_str("---\n");
     fm.push_str(&format!("id: {id}\n"));
     fm.push_str(&format!("slug: {}\n", slugify(&d.claim)));
     fm.push_str(&format!("scope: {scope}\n"));
     fm.push_str("claim:\n  kind: text\n  text: >-\n");
-    fm.push_str(&format!("    {one_line}\n"));
+    fm.push_str(&format!("    {}\n", line(&d.claim)));
     fm.push_str(&format!("author:\n  kind: agent\n  id: {model}\n"));
     fm.push_str(&format!("provenance:\n  txn_time: {txn}\n  valid_time: null\n"));
     fm.push_str("  source:\n    kind: onboard\n    session: tier1\n    turn: 0\n");
@@ -2848,10 +2920,11 @@ fn onboard_belief_md(id: &str, scope: &str, d: &memory_onboard::Draft, model: &s
     } else {
         fm.push_str("  refs:\n");
         for r in &d.lead.refs {
-            fm.push_str(&format!("    - {r}\n"));
+            fm.push_str(&format!("    - {}\n", line(r)));
         }
     }
     fm.push_str("  derived_from: []\n");
+    push_received(&mut fm, &Author::cli().received);
     fm.push_str(&format!(
         "confidence:\n  directness: inferred\n  observation_count: 1\n  source_weight: 0.5\n  asserted: {:.2}\n",
         d.asserted
@@ -2862,9 +2935,9 @@ fn onboard_belief_md(id: &str, scope: &str, d: &memory_onboard::Draft, model: &s
     // constraint. Orthogonal to confidence — this belief is true AND a known compromise.
     if !d.def_forcing.is_empty() {
         let sev = if d.def_severity.is_empty() { "medium" } else { &d.def_severity };
-        fm.push_str(&format!("deficiency:\n  severity: {sev}\n  forcing_constraint: {}\n", d.def_forcing.replace('\n', " ")));
+        fm.push_str(&format!("deficiency:\n  severity: {sev}\n  forcing_constraint: {}\n", line(&d.def_forcing)));
         match &d.def_revisit {
-            Some(rw) => fm.push_str(&format!("  revisit_when: {}\n", rw.replace('\n', " "))),
+            Some(rw) => fm.push_str(&format!("  revisit_when: {}\n", line(rw))),
             None => fm.push_str("  revisit_when: null\n"),
         }
     }
@@ -3372,26 +3445,30 @@ fn slugify(claim: &str) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn belief_md(id: &str, slug: &str, scope: &str, claim: &str, refs: &[String], body: &str, txn: &str, aspects: &Aspects, author: &Author) -> String {
-    let one_line = claim.replace('\n', " ");
+    let line = memory_core::one_line;
     let mut fm = String::new();
     fm.push_str("---\n");
     fm.push_str(&format!("id: {id}\n"));
     fm.push_str(&format!("slug: {slug}\n"));
-    fm.push_str(&format!("scope: {scope}\n"));
+    fm.push_str(&format!("scope: {}\n", line(scope)));
     fm.push_str("claim:\n  kind: text\n  text: >-\n");
-    fm.push_str(&format!("    {one_line}\n"));
-    fm.push_str(&format!("author:\n  kind: {}\n  id: {}\n", author.kind, author.id));
+    fm.push_str(&format!("    {}\n", line(claim)));
+    fm.push_str(&format!("author:\n  kind: {}\n  id: {}\n", line(&author.kind), line(&author.id)));
     fm.push_str(&format!("provenance:\n  txn_time: {txn}\n  valid_time: null\n"));
-    fm.push_str(&format!("  source:\n    kind: {}\n    session: {}\n    turn: 0\n", author.source, author.session));
+    fm.push_str(&format!("  source:\n    kind: {}\n    session: {}\n    turn: 0\n", line(&author.source), line(&author.session)));
+    if !author.client.is_empty() {
+        fm.push_str(&format!("    client: {}\n", line(&author.client)));
+    }
     if refs.is_empty() {
         fm.push_str("  refs: []\n");
     } else {
         fm.push_str("  refs:\n");
         for r in refs {
-            fm.push_str(&format!("    - {r}\n"));
+            fm.push_str(&format!("    - {}\n", line(r)));
         }
     }
     fm.push_str("  derived_from: []\n");
+    push_received(&mut fm, &author.received);
     fm.push_str("confidence:\n  directness: stated\n  observation_count: 1\n  source_weight: 0.8\n  asserted: null\n");
     fm.push_str(&aspects.to_frontmatter());
     fm.push_str("edges: []\ncoord: null\n---\n\n");
@@ -3505,14 +3582,24 @@ mod tests {
     #[test]
     fn promoted_md_stamps_derived_from_provenance() {
         let md = promoted_belief_md(
-            "b_new", "branch-fact", "repo:proj", "the fact", "body", "2026-01-01T00:00:00.000Z", "b_orig",
-            &Aspects::default(),
+            "b_new", "branch-fact", "repo:proj", "body", "2026-01-01T00:00:00.000Z",
+            &Belief {
+                id: "b_orig".into(),
+                claim: "the fact".into(),
+                author_id: "mcp".into(),
+                session: "s1".into(),
+                refs: vec!["a.rs".into()],
+                received: vec![("via".into(), "mcp".into()), ("account".into(), "abc".into())],
+                ..Belief::default()
+            },
         );
         assert!(md.contains("derived_from:\n    - b_orig"), "promoted belief must point back at its origin");
         assert!(!md.contains("derived_from: []"), "the empty derived_from must be replaced");
         let b = Belief::parse(&md).expect("promoted md parses");
         assert_eq!(b.scope, "repo:proj");
         assert_eq!(b.id, "b_new");
+        assert_eq!((b.author_id.as_str(), b.session.as_str(), b.refs.as_slice()), ("mcp", "s1", &["a.rs".to_string()][..]));
+        assert_eq!(b.received[1], ("account".into(), "abc".into()), "whoever saved the original still did");
     }
 
     #[test]

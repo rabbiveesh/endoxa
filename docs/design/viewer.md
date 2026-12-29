@@ -52,6 +52,10 @@ new one can carry an edge to it: supports, attacks, supersedes or adjudicates. I
 through the Consolidator with the human as linker, so it is a durable anchor that re-linking never
 redraws (edge-assignment.md).
 
+The author is what the writer says. What the server saw of it (route, sign-in, account) is in the memory's
+`received` block, `received` and `saved_by` in the API ([hosting.md](../hosting.md)). A recall's hits carry `contested_by`: current memories that
+contradict them.
+
 ## API
 
 | | |

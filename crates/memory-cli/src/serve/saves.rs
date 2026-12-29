@@ -41,16 +41,24 @@ pub fn request(v: &Value, author: Author, ctx: Option<crate::context::Context>) 
     }
     let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
     aspects.negative = flag("negative");
-    let link = match (str_of("rel"), str_of("about")) {
-        (Some(rel), Some(about)) if rel != "none" => Some((EdgeKind::parse(&rel), about)),
-        _ => None,
-    };
     let strs = |k: &str| -> Vec<String> {
         match v.get(k) {
             Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(String::from).collect(),
             Some(Value::String(x)) if !x.trim().is_empty() => vec![x.trim().to_string()],
             _ => vec![],
         }
+    };
+    // One value a line in a stored memory. It is flattened there too; here the caller hears why.
+    let broken = |k: &str| strs(k).iter().any(|x| x.trim().contains(char::is_control));
+    if let Some(k) = ["scope", "refs", "supersedes", "rel", "about", "context", "until", "as_of"].into_iter().find(|k| broken(k)) {
+        return Err(format!("Nothing was saved: `{k}` can't have line breaks in it"));
+    }
+    if ctx.iter().flat_map(|c| c.tags()).any(|t| t.contains(char::is_control)) {
+        return Err("Nothing was saved: the repo, branch and toolchains can't have line breaks in them".into());
+    }
+    let link = match (str_of("rel"), str_of("about")) {
+        (Some(rel), Some(about)) if rel != "none" => Some((EdgeKind::parse(&rel), about)),
+        _ => None,
     };
     Ok(RememberReq {
         claim,
@@ -87,7 +95,8 @@ impl Sent<'_> {
     fn json(&self) -> Value {
         let a = self.author;
         json!({ "body": self.body, "context": self.context, "session": self.session, "via": self.via,
-                "author": { "kind": a.kind, "id": a.id, "source": a.source, "session": a.session } })
+                "author": { "kind": a.kind, "id": a.id, "source": a.source, "session": a.session, "client": a.client },
+                "received": a.received })
     }
     /// The same thing sent again is the same save: who sent it and when don't count.
     fn key(&self) -> String {
@@ -100,6 +109,10 @@ impl Sent<'_> {
 pub(super) fn accept(q: &dyn Queue, sent: &Sent) -> Resp {
     let mut ev = analytics::Event::start("accept");
     ev.set("via", sent.via.to_string());
+    if sent.agent() {
+        ev.set("named", !sent.author.session.starts_with("mcp-"));
+        ev.set("sent", sent.body["sent"].clone());
+    }
     if let Some(s) = sent.session {
         ev.set("session", s.to_string());
     }
@@ -175,7 +188,7 @@ fn save_id(s: &str) -> Option<i64> {
 fn sent_of(s: &Save) -> Result<(Value, RememberReq), String> {
     let sent: Value = serde_json::from_str(&s.req).map_err(|e| e.to_string())?;
     let a = |k: &str| sent["author"][k].as_str().unwrap_or("").to_string();
-    let author = Author { kind: a("kind"), id: a("id"), source: a("source"), session: a("session") };
+    let author = Author { kind: a("kind"), id: a("id"), source: a("source"), session: a("session"), client: a("client"), received: serde_json::from_value(sent["received"].clone()).unwrap_or_default() };
     let mut req = request(&sent["body"], author, sent["context"].as_str().and_then(ctx_from))?;
     // The moment it was accepted, so that running this twice makes one memory, not two.
     req.at = Some(s.at.clone());

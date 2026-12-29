@@ -276,6 +276,8 @@ struct Req {
     query: HashMap<String, String>,
     headers: HashMap<String, String>,
     body: Vec<u8>,
+    /// Who sent it, as far as this server saw for itself. Never from the request's own words.
+    seen: oauth::Seen,
 }
 
 struct Resp {
@@ -319,7 +321,10 @@ fn handle(s: &Server, stream: TcpStream) -> std::io::Result<()> {
     let mut body = vec![0; len];
     reader.read_exact(&mut body)?;
     let (path, qs) = target.split_once('?').unwrap_or((target, ""));
-    let req = Req { method: method.to_string(), path: percent_decode(path), query: parse_query(qs), headers, body };
+    let mut req = Req { method: method.to_string(), path: percent_decode(path), query: parse_query(qs), headers, body, seen: vec![] };
+    if req.path.starts_with("/api/") {
+        req.seen = seen(s, &req);
+    }
     let resp = route(s, &req);
     // Health checks and strangers don't keep a hosted server awake.
     if resp.status < 400 && req.path != "/healthz" {
@@ -394,6 +399,19 @@ fn authorized(s: &Server, r: &Req) -> bool {
     let bearer = r.headers.get("authorization").and_then(|v| v.strip_prefix("Bearer ")).map(str::trim);
     let given = bearer.or(oauth::cookie(r, "mem_token")).unwrap_or("");
     same(t, given) || (from_here(r) && s.oauth.as_ref().is_some_and(|o| o.signed_in(r)))
+}
+
+/// What this server can vouch for about a call to its API. The header it marks itself with is no proof of
+/// anything, so a call that names `mcp` there without coming through `/mcp` is still a client's.
+fn seen(s: &Server, r: &Req) -> oauth::Seen {
+    let via = if remote(r) { "client" } else { "viewer" };
+    let bearer = r.headers.get("authorization").and_then(|v| v.strip_prefix("Bearer ")).map(str::trim);
+    let given = bearer.or(oauth::cookie(r, "mem_token")).unwrap_or("");
+    let token = s.token.as_ref().is_some_and(|t| same(t, given));
+    if let Some(who) = s.oauth.as_ref().filter(|_| !token).and_then(|o| o.session_of(r)) {
+        return who;
+    }
+    [("via", via), ("signin", if token { "token" } else { "none" })].map(|(k, v)| (k.to_string(), v.to_string())).to_vec()
 }
 
 /// Not a call another site had the browser make. The sign-in's cookie is `Lax`, so it rides along
@@ -709,6 +727,9 @@ fn row(l: &Lens, b: &Belief, branch_info: &HashMap<String, (f32, &'static str)>)
         "branch": branch, "flags": flags,
         "aspects": aspects_json(&b.aspects),
         "author": { "kind": b.author_kind, "id": b.author_id },
+        // What was seen of the saver, and what the saver said. Only the first can be relied on.
+        "received": b.received.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<serde_json::Map<_, _>>(),
+        "said": { "session": b.session, "client": b.client, "refs": b.refs },
         "txn_time": b.txn_time,
         "baseline": baseline_of(l, b, defeated),
     })
@@ -881,6 +902,8 @@ fn api_belief(r: &Req, reference: &str) -> Resp {
     out["valid_from"] = json!(b.valid_from);
     out["valid_until"] = json!(b.valid_until);
     out["why"] = json!(why(&l, b));
+    let account = |s: &[(String, String)]| s.iter().find(|(k, _)| k == "account").map(|x| x.1.clone());
+    out["saved_by"] = json!(crate::saved_by(b, account(&b.received).is_some_and(|a| account(&r.seen) == Some(a))));
     let others: Vec<String> = out["edges"].as_array().into_iter().flatten().filter_map(|e| e["other"]["id"].as_str().map(String::from)).collect();
     // Over MCP this is an agent's `expand`, and part of its drill-down; in the viewer, a page read.
     let mcp = over_mcp(r);
@@ -1017,6 +1040,7 @@ fn api_recall(r: &Req) -> Resp {
                 "rank": i + 1, "id": id, "slug": slug, "claim": claim, "score": score,
                 "scope": b.map(|b| crate::belief_scope(b).to_string()),
                 "aspects": b.map(|b| aspects_json(&b.aspects)), "branch": br, "flags": flags,
+                "contested_by": sg.disputes(id, &defeated).iter().map(|o| sg.name(o)).collect::<Vec<_>>(),
                 "dups": absorbed.get(id).copied().unwrap_or(0), "neighbors": nb,
             })
         })
@@ -1033,6 +1057,7 @@ fn api_recall(r: &Req) -> Resp {
     if let Some(top) = top_cosine {
         ev.set("top", (top as f64 * 1000.0).round() / 1000.0);
     }
+    ev.set("contested", hits.iter().filter(|h| !sg.disputes(&h.0, &defeated).is_empty()).count());
     let (id, rate) = note(&mut ev, r, &q, &ids);
     Resp::json(
         200,
@@ -1296,9 +1321,9 @@ fn api_remember(s: &Server, r: &Req) -> Resp {
         let a = v.get("author").cloned().unwrap_or(Value::Null);
         let f = |k: &str, d: &str| a.get(k).and_then(Value::as_str).filter(|x| !x.is_empty()).unwrap_or(d).to_string();
         let d = Author::cli();
-        Author { kind: f("kind", &d.kind), id: f("id", &d.id), source: f("source", &d.source), session: f("session", &d.session) }
+        Author { kind: f("kind", &d.kind), id: f("id", &d.id), source: f("source", &d.source), session: f("session", "mem"), client: f("client", ""), received: r.seen.clone() }
     } else {
-        Author { kind: "human".into(), id: s.author.clone(), source: "viewer".into(), session: session.replace(['\n', ':'], " ") }
+        Author { kind: "human".into(), id: s.author.clone(), source: "viewer".into(), session: session.replace(['\n', ':'], " "), client: String::new(), received: r.seen.clone() }
     };
     let req = match saves::request(&v, author.clone(), remote(r).then(|| ctx_of(r))) {
         Ok(req) => req,
@@ -1403,7 +1428,7 @@ mod tests {
             path: "/api/context".into(),
             query: HashMap::new(),
             headers: h.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
-            body: vec![],
+            body: vec![], seen: vec![],
         };
         assert!(!authorized(&s, &mk(&[])));
         assert!(!authorized(&s, &mk(&[("authorization", "Bearer nope!!")])));

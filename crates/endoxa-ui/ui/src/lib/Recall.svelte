@@ -213,6 +213,7 @@
             <div class="meta">
               {#if h.aspects?.kind && h.aspects.kind !== 'finding'}<span class="tag kind">{h.aspects.kind}</span>{/if}
               {#each tagsOf(h) as t, i (i)}<span class="tag {t.c}">{t.t}</span>{/each}
+              {#if h.contested_by?.length}<span class="tag">contested by {h.contested_by.join(', ')}</span>{/if}
               {#if h.dups}<span class="tag">+{h.dups} same</span>{/if}
               <span class="mono muted">{h.scope}</span>
               {#if h.score != null}

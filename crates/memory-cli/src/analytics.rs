@@ -507,6 +507,10 @@ struct Group {
     unavailable: usize,
     asks: usize,
     forgets: usize,
+    restored: usize,
+    contested: usize,
+    agent_saves: usize,
+    named: usize,
     leads_filed: usize,  // plan items filed as open leads/hypotheses
     leads_asked: usize,  // lead closings that asked what came of it
     resolved: BTreeMap<String, usize>, // `mem plan resolve` outcomes (dead_end | confirmed | dropped)
@@ -715,6 +719,8 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 g.accepted += usize::from(e["stored"] == "yes");
                 g.not_accepted += usize::from(e["stored"] == "no" || e["stored"] == "unknown");
                 g.late += usize::from(e["state"] == "checking");
+                g.agent_saves += usize::from(e["named"].is_boolean());
+                g.named += usize::from(e["named"] == true);
             }
             "job_failed" => g.jobs_failed += 1,
             "link" => {
@@ -763,6 +769,7 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                     g.floored += e["floored"].as_u64().unwrap_or(0) as usize;
                     g.worded += e["worded"].as_array().is_some_and(|a| !a.is_empty()) as usize;
                 }
+                g.contested += usize::from(e["contested"].as_u64().unwrap_or(0) > 0);
                 let away = e["elsewhere"].as_array().map(|a| a.len()).unwrap_or(0);
                 if away > 0 {
                     g.away_recalls += 1;
@@ -823,7 +830,10 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 }
             }
             "ask" => g.asks += 1,
-            "forget" => g.forgets += 1,
+            "forget" => {
+                g.forgets += 1;
+                g.restored += e["restored"].as_u64().unwrap_or(0) as usize;
+            }
             "shared_name" => *g.shared_names.entry(e["on"].as_str().unwrap_or("?").to_string()).or_default() += 1,
             "resolve" if e["id"].is_string() && e["settled"] != true => {
                 *g.resolved.entry(e["outcome"].as_str().unwrap_or("?").to_string()).or_default() += 1;
@@ -988,7 +998,13 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
             let on: Vec<String> = g.shared_names.iter().map(|(k, n)| format!("{k} {n}")).collect();
             println!("  names     {} ref(s) named several memories and were sent back for an id: {}", g.shared_names.values().sum::<usize>(), on.join(", "));
         }
-        println!("  other     ask {} · forget {}\n", g.asks, g.forgets);
+        if g.agent_saves > 0 {
+            println!("  savers    {} of {} agent saves named their conversation", g.named, g.agent_saves);
+        }
+        if g.contested > 0 {
+            println!("  contested {} recall(s) showed a memory that another one contradicts", g.contested);
+        }
+        println!("  other     ask {} · forget {} ({} memories held again)\n", g.asks, g.forgets, g.restored);
     }
     if ghosts > 0 {
         println!("left out {ghosts} start-only session(s) outside any repo: endoxa's own `claude -p` model calls, logged before hooks learned to skip them");

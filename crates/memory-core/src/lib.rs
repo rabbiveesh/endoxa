@@ -288,7 +288,7 @@ impl Aspects {
         let mut s = String::from("aspects:\n");
         let mut put = |k: &str, v: &Option<String>| {
             if let Some(v) = v {
-                s.push_str(&format!("  {k}: {}\n", v.replace('\n', " ")));
+                s.push_str(&format!("  {k}: {}\n", one_line(v)));
             }
         };
         put("kind", &self.kind);
@@ -316,6 +316,14 @@ pub struct Belief {
     /// Author identity (e.g. a linker id like `judge@1` / `proximity@1`, or `cli`). Lets the
     /// CLI tell a regenerable machine edge from a human-authored one.
     pub author_id: String,
+    /// Whom the writer says it was: its conversation, the program it used, and what backs the claim.
+    /// Like the author, these are the writer's own words.
+    pub session: String,
+    pub client: String,
+    pub refs: Vec<String>,
+    /// What the `mem` that filed it saw for itself, in the order it was written: `via`, `signin`,
+    /// `account`, … A writer can't set these. Empty for memories filed before 2026-12-29.
+    pub received: Vec<(String, String)>,
     pub directness: String,
     pub source_weight: f32,
     pub asserted: Option<f32>,
@@ -408,6 +416,7 @@ impl Belief {
         let mut collecting_claim = false;
         let mut pending_edge_kind: Option<EdgeKind> = None;
         let mut in_derived = false; // inside provenance's `derived_from:` list
+        let mut in_refs = false; // ... or its `refs:` list
         let (mut rel_kind, mut rel_subj, mut rel_obj) =
             (None::<EdgeKind>, String::new(), String::new());
         let (mut def_sev, mut def_fc, mut def_rw) =
@@ -517,8 +526,17 @@ impl Belief {
                             if in_derived && b.derived_from.is_none() {
                                 b.derived_from = v.split_whitespace().next().map(String::from);
                             }
+                            if in_refs {
+                                b.refs.push(v.trim().to_string());
+                            }
                         } else {
                             in_derived = trimmed == "derived_from:";
+                            in_refs = trimmed == "refs:";
+                        }
+                        if let Some(v) = trimmed.strip_prefix("session:") {
+                            b.session = v.trim().to_string();
+                        } else if let Some(v) = trimmed.strip_prefix("client:") {
+                            b.client = v.trim().to_string();
                         }
                         if let Some(v) = trimmed.strip_prefix("txn_time:") {
                             b.txn_time = v.trim().to_string();
@@ -532,6 +550,11 @@ impl Belief {
                             if !v.is_empty() && v != "null" && b.valid_until.is_none() {
                                 b.valid_until = Some(v.to_string());
                             }
+                        }
+                    }
+                    "received" => {
+                        if let Some((k, v)) = trimmed.split_once(':') {
+                            b.received.push((k.trim().to_string(), v.trim().to_string()));
                         }
                     }
                     // named aspects: `key: value`, single line each; unknown values are ignored
@@ -574,6 +597,12 @@ impl Belief {
         }
         Some(b)
     }
+}
+
+/// `s` on one line. Frontmatter is read a line at a time, so a line break in a value would start a
+/// field of its own: that is how a save once forged another author and hid a true memory.
+pub fn one_line(s: &str) -> String {
+    s.split(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ").trim().to_string()
 }
 
 /// Cosine similarity between two equal-length vectors; 0.0 on degenerate input.
@@ -901,6 +930,26 @@ impl Graph {
         adj
     }
 
+    /// The current beliefs that `id` and a live `attacks` edge set against each other, whichever way
+    /// it points. Nothing for a defeated belief: that dispute is settled.
+    pub fn disputes(&self, id: &str, defeated: &HashSet<Id>) -> Vec<&Belief> {
+        let mut out: Vec<&Belief> = Vec::new();
+        if defeated.contains(id) {
+            return out;
+        }
+        for (e, r) in self.relations() {
+            if r.kind != EdgeKind::Attacks || defeated.contains(&e.id) {
+                continue;
+            }
+            let other = if r.subject == id { &r.object } else if r.object == id { &r.subject } else { continue };
+            if other == id || defeated.contains(other) || out.iter().any(|b| b.id == *other) {
+                continue;
+            }
+            out.extend(self.by_id(other));
+        }
+        out
+    }
+
     /// **Frontier resolution.** Returns the DEFEATED ids on `main`. Honors BOTH inline defeating
     /// edges (corpus back-compat) and reified `Relation` edge-beliefs, via `EdgeKind::semantic()`.
     ///
@@ -966,9 +1015,11 @@ impl Graph {
                             next.insert(e.target.clone());
                         }
                     }
+                    // A reified one is judged by the belief it speaks for too: once a verdict says that one
+                    // is wrong, what it replaced holds again.
                     if let Some(r) = &b.relation {
                         if matches!(r.kind, EdgeKind::Supersedes) && self.id_index.contains_key(&r.object)
-                            && !suppress.contains(&r.subject)
+                            && !suppress.contains(&r.subject) && !by_verdict.contains(&r.subject)
                         {
                             next.insert(r.object.clone());
                         }

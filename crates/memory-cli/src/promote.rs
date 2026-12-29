@@ -73,7 +73,7 @@ fn promote_branch(dir: &Path, g: &Graph, id: &str, branch: &str, dry_run: bool) 
             continue;
         }
         let body = format!("(promoted from {from_scope} — original belief {})", b.id);
-        let md = promoted_belief_md(new_id, &b.slug, &canon_scope, &b.claim, &body, &iso_now(), &b.id, &b.aspects);
+        let md = promoted_belief_md(new_id, &b.slug, &canon_scope, &body, &iso_now(), b);
         memory_store::open(dir).put(new_id, &md).map_err(|e| format!("failed to write promoted belief: {e}"))?;
     }
 

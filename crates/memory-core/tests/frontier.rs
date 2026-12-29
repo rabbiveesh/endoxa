@@ -44,6 +44,33 @@ fn defeating_a_retraction_reinstates_the_target() {
     assert!(!defeated.contains("t"), "the target reinstates once its retraction is defeated");
 }
 
+/// What a wrong memory replaced holds again once the wrong one is retracted.
+#[test]
+fn retracting_a_superseder_brings_back_what_it_hid() {
+    let mut g = vec![belief("b_true", "true"), belief("b_false", "false"), edge("b_e", EdgeKind::Supersedes, "b_false", "b_true")];
+    assert!(Graph::from_beliefs(g.clone()).defeated().contains("b_true"));
+    g.push(edge("b_r", EdgeKind::Retracts, "b_false", "b_false"));
+    let d = Graph::from_beliefs(g.clone()).defeated();
+    assert!(d.contains("b_false") && !d.contains("b_true"), "{d:?}");
+    // Being replaced is no verdict: a chain of versions still ends at its last one.
+    g.pop();
+    g.extend([belief("b_new", "new"), edge("b_e2", EdgeKind::Supersedes, "b_new", "b_false")]);
+    let d = Graph::from_beliefs(g).defeated();
+    assert!(d.contains("b_false") && d.contains("b_true"), "{d:?}");
+}
+
+#[test]
+fn a_dispute_shows_from_both_sides_until_one_is_defeated() {
+    let mut g = vec![belief("b_a", "a"), belief("b_b", "b"), edge("b_e", EdgeKind::Attacks, "b_b", "b_a")];
+    let sides = |g: &[Belief], id: &str| {
+        let g = Graph::from_beliefs(g.to_vec());
+        g.disputes(id, &g.defeated()).iter().map(|b| b.id.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!((sides(&g, "b_a"), sides(&g, "b_b")), (vec!["b_b".to_string()], vec!["b_a".to_string()]));
+    g.push(edge("b_r", EdgeKind::Retracts, "b_b", "b_b"));
+    assert!(sides(&g, "b_a").is_empty() && sides(&g, "b_b").is_empty());
+}
+
 fn load(corpus: &str) -> Graph {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../corpus")
