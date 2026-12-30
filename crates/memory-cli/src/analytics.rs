@@ -192,14 +192,15 @@ impl Drop for Event {
 
 /// Lines waiting to be written, on a server whose log is in a database: a caller doesn't wait for
 /// its own log line, least of all when the database is what's slow.
-static WAITING: Mutex<Option<Vec<String>>> = Mutex::new(None);
+static WAITING: Mutex<Option<Vec<(String, String)>>> = Mutex::new(None);
 /// Lines kept while the database is away. Past this, the newest are lost and the memory isn't.
 const MOST_WAITING: usize = 20_000;
 
 fn append(dir: &Path, v: &Value) {
     if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         if w.len() < MOST_WAITING {
-            w.push(v.to_string());
+            // What happened before anyone was let in goes with the sign-ins.
+            w.push((memory_store::store_here().unwrap_or_else(memory_store::home), v.to_string()));
         }
         return;
     }
@@ -222,9 +223,15 @@ pub fn flush() {
     static WRITING: Mutex<()> = Mutex::new(());
     let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(lines) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(std::mem::take).filter(|l| !l.is_empty()) else { return };
-    if memory_store::side(&crate::store_dir()).append(LOG, &lines.join("\n")).is_err() {
-        if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            w.splice(0..0, lines);
+    let mut by_store: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for (store, line) in lines {
+        by_store.entry(store).or_default().push(line);
+    }
+    for (store, lines) in by_store {
+        if memory_store::within_store(&store, || memory_store::side(&crate::store_dir()).append(LOG, &lines.join("\n"))).is_err() {
+            if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                w.splice(0..0, lines.into_iter().map(|l| (store.clone(), l)));
+            }
         }
     }
 }

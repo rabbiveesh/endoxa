@@ -24,8 +24,10 @@ use std::time::SystemTime;
 pub mod pg;
 mod queue;
 mod side;
+mod view;
 pub use queue::*;
 pub use side::*;
+pub use view::*;
 
 /// Set to a Postgres URL to keep beliefs there. Deliberately not `DATABASE_URL`: `mem` runs inside
 /// other projects' checkouts, whose own `DATABASE_URL` must never become the memory store.
@@ -78,6 +80,8 @@ pub struct Neighborhood {
     pub in_scope: usize,
     /// A ranking was cut off at `k`, or the candidates at `most`: asking for more could find more.
     pub cut: bool,
+    /// The nearest came from the vector index, which can miss one.
+    pub indexed: bool,
 }
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -110,6 +114,10 @@ pub trait Store {
     /// standing. A store without an index returns everything.
     fn around(&self, _refs: &[&str]) -> Result<Graph> {
         self.load()
+    }
+    /// Whose private memory `id` is; None when everyone may see it.
+    fn owner(&self, _id: &str) -> Result<Option<String>> {
+        Ok(None)
     }
     /// The claim of one content belief.
     fn claim(&self, id: &str) -> Result<Option<String>> {
@@ -176,21 +184,21 @@ pub trait Store {
 /// Repo renames, old scope to new (`Graph::renames`).
 pub type Renames = HashMap<String, String>;
 
-fn seen_renames() -> &'static RwLock<Arc<Renames>> {
-    static SEEN: OnceLock<RwLock<Arc<Renames>>> = OnceLock::new();
+fn seen_renames() -> &'static RwLock<HashMap<Option<String>, Arc<Renames>>> {
+    static SEEN: OnceLock<RwLock<HashMap<Option<String>, Arc<Renames>>>> = OnceLock::new();
     SEEN.get_or_init(Default::default)
 }
 
 /// The renames as of this process's last read of the store. They are beliefs, so every read brings
 /// them along, and resolving a scope needs no read of its own. Same `Arc` until they change.
 pub fn renames() -> Arc<Renames> {
-    seen_renames().read().unwrap_or_else(|e| e.into_inner()).clone()
+    seen_renames().read().unwrap_or_else(|e| e.into_inner()).get(&store_here()).cloned().unwrap_or_default()
 }
 
 fn note_renames(g: &Graph) {
     let now: Renames = g.renames().into_iter().map(|(_, from, to)| (from, to)).collect();
     if *renames() != now {
-        *seen_renames().write().unwrap_or_else(|e| e.into_inner()) = Arc::new(now);
+        seen_renames().write().unwrap_or_else(|e| e.into_inner()).insert(store_here(), Arc::new(now));
     }
 }
 
@@ -335,6 +343,8 @@ pub fn open(dir: &Path) -> Box<dyn Store> {
         #[cfg(feature = "postgres")]
         Some(u) => match pg::shared(&u) {
             Ok(p) => Box::new(p),
+            // Our own mistake, in one call: the server goes on for the others.
+            Err(e) if e == pg::NO_STORE => panic!("{e}"),
             Err(e) => {
                 eprintln!("can't use the database in {URL_ENV}: {e}");
                 std::process::exit(1);

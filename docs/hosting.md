@@ -139,6 +139,43 @@ outdated before one is hidden.
 Fly backs the database up daily and can restore any moment of the last 10 days. The nightly copy is an ordinary
 store as `<date>.tgz`, kept for 30 days: unpack it and `mem` works on it.
 
+## Several people, several stores
+
+Both are off unless you set them, and both need Postgres.
+
+- **`MEM_TEAM=1`: private memories.** A memory with audience `private`, and every edge that touches it, is seen by the
+  account that saved it and nobody else. The agent (`private` on `remember`) or the judge marks it, and a personal
+  preference saved for everywhere is private unless the agent says otherwise. Once set it stays: a server without it, or
+  from before it, refuses to start on that database, because it would show them to everybody.
+- **`MEM_STORES=work=ana@x.org,ben@x.org;home=cy@y.org`: several stores in one server.** The Google account decides which
+  store a caller gets, so an address can be in one only. It replaces `MEM_ALLOWED_EMAILS`, and `MEM_SERVE_TOKEN` opens
+  none of them. `MEM_STORE=<name>` says what the database's first store is called (else `endoxa`), and a server given a
+  database whose first store has another name refuses to start. `MEM_IN_STORE=<name>` makes a command work in another
+  one. No store may take more than three quarters of a queue.
+
+Neither guards against somebody with the database's password. On Fly every login of a cluster reads all of its databases.
+
+### Tables for several stores
+
+An empty database is set up for `MEM_STORES` by itself. One that is in use is moved first, while its servers go on:
+
+1. Deploy this version everywhere, and note the time: Fly can restore the database to it. Until the next step nothing about the tables changes, except for an empty `owner` column.
+2. `mem db tenants on`, on a machine with `MEM_DATABASE_URL` and `MEM_STORE`. It adds `tenant_id`, builds the new keys and indexes
+   beside the old ones, and gives each store's vectors a table and a vector index of their own. Servers of both kinds work now.
+3. Restart the servers and the clean-up machine.
+4. `mem db tenants finish` drops the old keys. It refuses while a server from before step 3 is connected.
+5. Set `MEM_STORES` and deploy.
+
+**Back again:** take `MEM_STORES` away, then `mem db tenants off`, restart, `mem db tenants finish`. The tables are then
+what they were before step 2, with everything saved since, and the version from before this one runs on them. Between
+steps 2 and 4 the same three go back too. It refuses while a second store holds memories: export it first.
+
+Each step can be run again if it was cut off. `mem db tenants` says how far it is. Measured in a container with 150,000
+memories, with recalls and saves going on: 51 s for `on`, nearly all of it for the vector index, and under 5 s for the
+others. Of 485 saves none was lost or refused, there and back. Fly's small plans are slower: they sustain an eighth of a core.
+
+pgvector 0.8 or later is needed, for its iterative scans. `scripts/stores` has the checks.
+
 ## From files to Postgres
 
 A server that kept its store on a volume moves like this. Saves are refused for a few minutes and recalls go on.

@@ -44,6 +44,8 @@ pub struct Reader<'a> {
     /// Spent waiting for the query's vector, and reading an indexed store.
     pub vector_time: Duration,
     pub store_time: Duration,
+    /// How many of its searches went through the vector index.
+    pub indexed: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -59,6 +61,7 @@ impl<'a> Reader<'a> {
             vector: None,
             vector_time: Duration::ZERO,
             store_time: Duration::ZERO,
+            indexed: 0,
         }
     }
 
@@ -93,6 +96,7 @@ impl<'a> Reader<'a> {
         let (mut k, mut most) = (K.max(limit * 8), MOST.max(limit * 8));
         loop {
             let n = self.gather(false, k, most, None)?;
+            self.indexed += n.indexed as usize;
             let ranks = Ranks { cosine: n.cosine, bm25: n.bm25, window: n.window };
             // Most candidates can be out of date on a much-revised topic: look further.
             let sg = crate::scoped_view_at(&n.graph, self.scopes, context::Reach::Soft, Some(self.clearance)).graph;
@@ -115,6 +119,7 @@ impl<'a> Reader<'a> {
         self.embed_missing(true)?;
         let n = self.gather(true, K.max(limit * 4), MOST, Some(bar))?;
         self.store_time += t.elapsed();
+        self.indexed += n.indexed as usize;
         Ok((n.graph, Some(Ranks { cosine: n.cosine, bm25: n.bm25, window: n.window })))
     }
 

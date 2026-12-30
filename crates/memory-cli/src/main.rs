@@ -462,7 +462,7 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     let txn = at.unwrap_or_else(iso_now);
     let id = content_id(&format!("{claim}|{txn}"));
     // A resumed save that finds its own id was cut off before it was finished: go through with it.
-    if let Some((id, slug, tags)) = on_file(&dir, &claim, if part { "" } else { &body }, &tags, &ctx.tags())?.filter(|(had, ..)| !resumed || *had != id) {
+    if let Some((id, slug, tags)) = on_file(&dir, &claim, if part { "" } else { &body }, &tags, &ctx.tags(), aspects.audience.as_deref() == Some("private"))?.filter(|(had, ..)| !resumed || *had != id) {
         ev.set("again", true);
         ev.set("id", id.clone());
         let mut linked = if hints.is_empty() { 0 } else { consolidate(&dir, &id, &tags[0], ctx.tags(), &hints, ev) };
@@ -474,6 +474,7 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     // PREJUDGE: one claim per belief, aspects filled before the belief exists (cheap to get right
     // now, append-only forever after). A bundle is rejected with the split ready to run; an
     // unreachable judge never blocks a write.
+    let chosen = aspects.audience.is_some();
     let settings = load_settings().remember;
     let mut prejudge_state = "off";
     let mut note = unclear;
@@ -520,6 +521,10 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     let scope = tags[0].clone();
     let also_in = &tags[1..];
 
+    // "The user prefers …" is true of whoever said it, and in a team's store that isn't everyone who reads it.
+    if memory_store::team() && !chosen && aspects.kind.as_deref() == Some("preference") && scope == "global" {
+        aspects.audience = Some("private".into());
+    }
     if aspects.temporality.as_deref() == Some("snapshot") && aspects.as_of.is_none() {
         aspects.as_of = Some(txn[..10].to_string()); // a snapshot is "as of now" unless told otherwise
     }
@@ -668,11 +673,11 @@ pub(crate) fn check_target(req: &RememberReq) -> Option<String> {
 /// The current memory that already says exactly this, here: (id, slug, tags). `tags` are the ones the
 /// author named (it must hold in all of them), `active` where the write comes from.
 #[allow(clippy::type_complexity)]
-fn on_file(dir: &std::path::Path, claim: &str, body: &str, tags: &[String], active: &[String]) -> Result<Option<(String, String, Vec<String>)>, RememberErr> {
+fn on_file(dir: &std::path::Path, claim: &str, body: &str, tags: &[String], active: &[String], private: bool) -> Result<Option<(String, String, Vec<String>)>, RememberErr> {
     let claim = claim.replace('\n', " ");
     let _turn = backlog::turn().ok_or(RememberErr::Busy)?;
     let Ok(g) = memory_store::open(dir).claimed(claim.trim()) else { return Ok(None) };
-    let same = |b: &&Belief| b.claim == claim.trim() && (body.trim().is_empty() || b.body.trim() == body.trim());
+    let same = |b: &&Belief| (!memory_store::team() || (b.aspects.audience() == "private") == private) && b.claim == claim.trim() && (body.trim().is_empty() || b.body.trim() == body.trim());
     if !g.content().any(|b| same(&b)) {
         return Ok(None);
     }
@@ -894,10 +899,13 @@ fn keyword_share() -> f32 {
 
 /// Which model placed the query, or why none did, and where the time went: `vector_ms` waiting for
 /// the model, `store_ms` reading the store. Zero on files, where the two aren't told apart.
-pub(crate) fn note_embedder(ev: &mut analytics::Event, no_vector: Option<&'static str>, spent: [u64; 2]) {
+pub(crate) fn note_embedder(ev: &mut analytics::Event, no_vector: Option<&'static str>, spent: [u64; 3]) {
     if spent[1] > 0 {
         ev.set("vector_ms", spent[0]);
         ev.set("store_ms", spent[1]);
+        if spent[2] > 0 {
+            ev.set("by_index", spent[2]);
+        }
     }
     ev.set("embedder", memory_embed::Embedder::from_env().model());
     if let Some(why) = no_vector {
@@ -948,8 +956,9 @@ pub(crate) struct RecallOut {
     pub top_cosine: Option<f32>,
     /// Why the query has no vector, when it was matched on words alone.
     pub no_vector: Option<&'static str>,
-    /// Milliseconds spent on the query's vector and on reading an indexed store.
-    pub spent: [u64; 2],
+    /// Milliseconds spent on the query's vector and on reading an indexed store, and how many of its searches went
+    /// through the vector index.
+    pub spent: [u64; 3],
     /// The floor in force (0 = off); when the whole list fell under it, how many hits that was
     /// and the best raw score among them.
     pub floor: f32,
@@ -1108,7 +1117,8 @@ pub(crate) fn recall_core(dir: &std::path::Path, scopes: Vec<String>, query: &st
     } else {
         elsewhere_hits(&mut reader, &g, &sg, &hits, &raw, floor, settings.elsewhere, keyword, clearance)
     };
-    let spent = if indexed { [reader.vector_time, reader.store_time].map(|t| (t.as_millis() as u64).max(1)) } else { [0, 0] };
+    let ms = |t: std::time::Duration| (t.as_millis() as u64).max(1);
+    let spent = if indexed { [ms(reader.vector_time), ms(reader.store_time), reader.indexed as u64] } else { [0; 3] };
     let lifted = if lexical || keyword == 0.0 { Vec::new() } else { hits.iter().filter(|h| !by_cosine.contains(&h.0)).map(|h| h.0.clone()).collect() };
     let keyword = if lexical { 0.0 } else { keyword };
     let hits = by_name(&sg, hits);
@@ -1661,6 +1671,14 @@ fn is_regenerable_edge(author_id: &str) -> bool {
     matches!(author_id, "judge@1" | "proximity@1")
 }
 
+/// An account by name, for the people this server lets in.
+fn person(account: &str) -> String {
+    let mut known: Vec<String> = std::env::var("MEM_ALLOWED_EMAILS").ok().filter(|_| memory_store::team()).unwrap_or_default().split(',').map(|e| e.trim().to_lowercase()).collect();
+    known.extend(memory_store::stores().iter().filter(|s| memory_store::store_here().as_ref() == Some(&s.0)).flat_map(|s| s.1.clone()));
+    let name = known.into_iter().find(|e| memory_core::hash::sha256_hex(e.as_bytes()).starts_with(account));
+    name.map_or_else(|| format!("account {account}"), |e| e)
+}
+
 /// Who a memory comes from, for `expand`: what was seen of its saver, then what the saver said.
 /// `mine`: whoever asks is signed in to the account that saved it.
 pub(crate) fn saved_by(b: &Belief, mine: bool) -> String {
@@ -1671,7 +1689,7 @@ pub(crate) fn saved_by(b: &Belief, mine: bool) -> String {
         (Some(via), signin) => {
             let how = match via { "mcp" => "over MCP", "viewer" => "from the viewer", _ => "by a `mem` client" };
             let who = match (signin, get("account")) {
-                (Some("google"), Some(a)) => format!("by {} (Google sign-in{})", if mine { "your account".into() } else { format!("account {a}") }, get("grant").map(|g| format!(" {g}")).unwrap_or_default()),
+                (Some("google"), Some(a)) => format!("by {} (Google sign-in{})", if mine { "your account".into() } else { person(a) }, get("grant").map(|g| format!(" {g}")).unwrap_or_default()),
                 (Some("token"), _) => "with the server's token".into(),
                 _ => "without a sign-in".into(),
             };
@@ -3363,8 +3381,16 @@ const SCOPE_ALIASES_FILE: &str = "scope-aliases.json";
 /// `{ "repo:<old-id>": "repo:<id>", "repo:<id>@<default-branch>": "repo:<id>" }`. A bare
 /// `repo:<id>` key re-homes that id and all its branches; a key with `@branch` maps one scope.
 fn scope_aliases() -> &'static std::sync::RwLock<HashMap<String, String>> {
-    static ALIASES: std::sync::OnceLock<std::sync::RwLock<HashMap<String, String>>> = std::sync::OnceLock::new();
-    ALIASES.get_or_init(|| std::sync::RwLock::new(load_scope_aliases(&store_dir())))
+    // One map per store, kept for good: there are only as many as this server has stores.
+    static ALIASES: std::sync::Mutex<Vec<(Option<String>, &'static std::sync::RwLock<HashMap<String, String>>)>> = std::sync::Mutex::new(Vec::new());
+    let mut all = ALIASES.lock().unwrap_or_else(|e| e.into_inner());
+    let here = memory_store::store_here();
+    if let Some((_, a)) = all.iter().find(|(s, _)| *s == here) {
+        return a;
+    }
+    let a: &'static _ = Box::leak(Box::new(std::sync::RwLock::new(load_scope_aliases(&store_dir()))));
+    all.push((here, a));
+    a
 }
 
 /// Write the alias map and make this process see it (the worker adopts, then promotes and

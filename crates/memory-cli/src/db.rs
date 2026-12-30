@@ -16,6 +16,7 @@ pub fn cmd_db(action: DbCmd) {
         DbCmd::Import { .. } => "import",
         DbCmd::Export { .. } => "export",
         DbCmd::Reindex => "reindex",
+        DbCmd::Tenants { .. } => "tenants",
     };
     ev.set("action", name);
     if let Err(e) = run(action, &mut ev) {
@@ -43,6 +44,26 @@ fn run(action: DbCmd, ev: &mut crate::analytics::Event) -> Result<(), String> {
             let n = db.reindex()?;
             ev.set("beliefs", n);
             println!("rebuilt the search tables from {n} belief(s)");
+        }
+        DbCmd::Tenants { step } => {
+            ev.set("step", step.as_deref().unwrap_or("status"));
+            match step.as_deref() {
+                Some("on") => db.tenants_on()?,
+                Some("off") => db.tenants_off()?,
+                Some(_) => db.tenants_finish()?,
+                None => (),
+            }
+            let state = db.state()?;
+            ev.set("state", match state { pg::State::Alone => "alone", pg::State::Both(_) => "both", pg::State::Split => "split" });
+            println!("{}", match state {
+                pg::State::Alone => "One store, and tables that know of no other.",
+                pg::State::Both(true) => "Half-way to several stores: restart the servers and the clean-up machine, then `mem db tenants finish`. `mem db tenants off` goes back.",
+                pg::State::Both(false) => "Half-way back to one store: restart the servers and the clean-up machine, then `mem db tenants finish`. `mem db tenants on` goes on to several.",
+                pg::State::Split => "Ready for several stores.",
+            });
+            for (name, n) in db.tenants()? {
+                println!("  {name}: {n} records");
+            }
         }
         DbCmd::Import { dir } => {
             let mut items = Vec::new();

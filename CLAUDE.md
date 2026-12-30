@@ -99,6 +99,11 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
 - **Settling** (`src/settle.rs`, `docs/design/settling.md`): `rate` hands back a memory called stale or wrong that still stands, and a recall says how to
   settle contested ones: `supersedes`, or `both_hold` when they don't clash, which retracts the `attacks` edge in the new memory's name. `/mcp` refuses a
   replacing save without `evidence` or `refs`. Nothing here may hide a memory by itself.
+- **Several people, several stores** (`docs/hosting.md`, off by default): `MEM_TEAM=1` = private memories, seen by their saver only; `MEM_STORES` = several
+  stores in one server, by sign-in. Who reads and which store are the thread's (`memory_store::viewing`, `within_store`; a new thread has neither, so
+  hand them on). In `pg.rs` write `FROM @beliefs`, `@all_beliefs` for a whole store, and `tenant_id = @tenant` in a write: anything else is refused before it runs.
+  Anything a server keeps in memory about a store is kept per `store_here()`. `mem db tenants on|off|finish` moves a database (`pg/tenants.rs`); a new
+  index or key in `schema.sql` goes in its lists too. `scripts/stores` runs whole servers with several people.
 - **Who waits** (`memory_store::answering()`/`waited_for()`): a request's thread has its own database connections and its own
   turns at reading (`backlog::turn()`); jobs have theirs. Never let background work use a caller's.
 - **Load on a server** (`src/backlog.rs`): a call that can't get a turn in 2 s is told the server is busy and
@@ -114,7 +119,7 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   `MEM_DATABASE_URL`, for the hosted server), chosen by `memory_store::open(dir)`. **Read and write beliefs
   and vectors only through it**, never `Graph::load_dir` or `fs::write` in `memory-cli`. `load` = whole
   graph; `gather`/`around` = a query's likeliest answers' (`Query::most`) or a belief's neighbourhood, on which `defeated()` gives the same answers
-  (`memory-cli/src/gather.rs` is the caller). `mem db status|import|export|reindex`. Changing the tokenizer
+  (`memory-cli/src/gather.rs` is the caller). `mem db status|import|export|reindex|tenants`. Changing the tokenizer
   or edge semantics means bumping `DERIVED` in `pg.rs`. See `docs/design/postgres.md`.
 - **`crates/memory-embed`** — embeddings (shells to `curl`; only a server, built with `postgres`, keeps connections open with `ureq` for model calls, see `model_call`) + on-disk
   vector cache (per model) + **the pluggable chat-provider seam**. `chat_json(url,model,system,user)`,
@@ -194,6 +199,7 @@ better instead of guessing, so **anything a change does that could matter must b
     `top` is the first hit's plain cosine. `embedder` = the embedding model; `no_vector` = why the query got none
     (busy|spent|down|refused|setup). `vector_ms`/`store_ms` = the part of `ms` spent waiting for the query's vector and
     reading an indexed store (absent on files).
+    `by_index` = how many of its searches went through the vector index, which can miss one (absent = none).
   - expand: `id`, `neighbors`, `from` (hit|neighbor|cold), `rank`, `depth`, `recall`.
     These chain into drill-downs.
   - remember: `scope`, `kind`, `prejudge` (accepted|rejected|unavailable), `linked`, `supersedes`,
@@ -213,7 +219,7 @@ better instead of guessing, so **anything a change does that could matter must b
     has `save`, `tries`, `age`, and `retry`/`part`/`recheck` when it isn't the first.
   - link (a saved memory's edges): `ok`, `edges`. job_failed: `kind`, `tries`.
   - cleanup: `swept`, `pairs`, `stale`, `dreamt`, `bridges`, `rechecked`, `split`, `errors`, `slow`, `exported` (bytes), `left` (memories not looked at yet).
-  - db: `action` (status|import|export|reindex), `added`/`skipped`/`conflicts`/`unreadable`/`vectors`, `failed`.
+  - db: `action` (status|import|export|reindex|tenants), `step`/`state` (tenants), `added`/`skipped`/`conflicts`/`unreadable`/`vectors`, `failed`.
   - resolve (`mem plan resolve`): `outcome` (dead_end|confirmed|dropped), `id` (the lead), `settled`
     (it already was), `found`/`empty` on the error exits.
   - shared_name (a ref that is the name of several memories, sent back with their ids): `on` (replace|expand|forget|link|resolve|settle), `sharing`.

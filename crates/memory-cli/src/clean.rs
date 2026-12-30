@@ -54,6 +54,16 @@ struct Did {
 }
 
 pub fn cmd_clean() {
+    if !memory_store::stores().is_empty() {
+        // One at a time, each in a process that knows of no other store.
+        let run = |s: &String| std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(["__worker", "--cleanup"]).env("MEM_IN_STORE", s).env_remove("MEM_STORES").status());
+        let failed: Vec<String> = memory_store::all_stores().into_iter().filter(|s| !run(s).is_ok_and(|r| r.success())).collect();
+        if !failed.is_empty() {
+            eprintln!("the clean-up failed for {}", failed.join(", "));
+            std::process::exit(1);
+        }
+        return;
+    }
     let dir = crate::store_dir();
     let Some(q) = memory_store::queue() else {
         if memory_store::url().is_some() {
@@ -161,7 +171,7 @@ fn clean(q: &dyn Queue, dir: &Path, did: &mut Did) -> Result<(), String> {
     q.forget_saves(DAYS)?;
     for save in q.unchecked(100)? {
         did.rechecked += 1;
-        did.split += crate::serve::saves::recheck(q, &save)? as usize;
+        did.split += memory_store::viewing(&crate::serve::saves::sender(&save), || crate::serve::saves::recheck(q, &save))? as usize;
     }
     // The queue first, so that what is new has its vectors and links. A judge that is down shouldn't
     // hold up the rest forever.
@@ -204,7 +214,8 @@ fn clean(q: &dyn Queue, dir: &Path, did: &mut Did) -> Result<(), String> {
             }
             // A call can get lost. What was judged is on record, so only the rest is asked again.
             let mut waits = JUDGE_WAITS.iter();
-            while !sweep(&*store, &*side, dir, &id, did)? {
+            let whose = store.owner(&id)?.unwrap_or_default();
+            while !memory_store::viewing(&whose, || sweep(&*store, &*side, dir, &id, did))? {
                 let Some(secs) = waits.next() else { return Err("the judge didn't answer".into()) };
                 std::thread::sleep(Duration::from_secs(*secs));
             }
@@ -233,7 +244,7 @@ fn clean(q: &dyn Queue, dir: &Path, did: &mut Did) -> Result<(), String> {
             at["dreamt_at"] = json!(now);
         }
         for (seq, id) in some {
-            dream(&*store, dir, &id, did)?;
+            memory_store::viewing(&store.owner(&id)?.unwrap_or_default(), || dream(&*store, dir, &id, did))?;
             at["dreamt"] = json!(seq);
         }
         side.write(NOTE, &at.to_string())?;

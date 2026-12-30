@@ -553,4 +553,10 @@ pub enum DbCmd {
     },
     /// Rebuild the search tables from the belief texts
     Reindex,
+    /// Let one database hold several stores, or go back to one; servers go on meanwhile (docs/hosting.md)
+    Tenants {
+        /// `on` or `off`, then restart the servers, then `finish`. Without: how far it is
+        #[arg(value_parser = ["on", "off", "finish"])]
+        step: Option<String>,
+    },
 }

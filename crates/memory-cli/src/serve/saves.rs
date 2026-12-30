@@ -101,7 +101,7 @@ impl Sent<'_> {
     }
     /// The same thing sent again is the same save: who sent it and when don't count.
     fn key(&self) -> String {
-        let mut what = json!([self.body["claim"], self.body["body"], self.body["scope"], self.body["global"], self.body["supersedes"], self.body["keep_bundle"], self.body["about"], self.context]);
+        let mut what = json!([self.body["claim"], self.body["body"], self.body["scope"], self.body["global"], self.body["supersedes"], self.body["keep_bundle"], self.body["about"], self.context, self.body["audience"], memory_store::account(&self.author.received)]);
         if let (Some(both), Some(w)) = (self.body["both_hold"].as_array().filter(|b| !b.is_empty()), what.as_array_mut()) {
             w.push(json!(both));
         }
@@ -189,6 +189,13 @@ pub(super) fn replaces(s: &Save) -> Option<String> {
 
 fn save_id(s: &str) -> Option<i64> {
     s.trim().strip_prefix('s')?.parse().ok()
+}
+
+/// Who sent it, so that finishing it later sees what they do and no more.
+pub fn sender(s: &Save) -> String {
+    let sent: Value = serde_json::from_str(&s.req).unwrap_or_default();
+    let seen: Vec<(String, String)> = serde_json::from_value(sent["received"].clone()).unwrap_or_default();
+    memory_store::account(&seen).unwrap_or(memory_store::NOBODY).to_string()
 }
 
 fn sent_of(s: &Save) -> Result<(Value, RememberReq), String> {
