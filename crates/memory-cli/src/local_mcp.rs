@@ -137,7 +137,8 @@ fn tools() -> Value {
                 "evidence": { "type": "string", "description": "Why it is true or how you know: the detail that doesn't belong in the claim." },
                 "everywhere": { "type": "boolean", "description": "True when it holds in every repository, like a personal preference." },
                 "scope": { "type": "array", "items": { "type": "string" }, "description": "Optional: where it holds, as repo, product, toolchain, machine, global, or type:value like toolchain:rust. Left out, it is worked out for you." },
-                "supersedes": { "type": "string", "description": "The name shown in [brackets] of a memory this one replaces, or its id." },
+                "supersedes": { "type": "string", "description": "The name shown in [brackets] of a memory this one replaces because it is no longer true, or its id. Say in `evidence` what you saw that shows it." },
+                "both_hold": { "type": "array", "items": { "type": "string" }, "description": "Two contested memories that don't really contradict each other, by name, when this claim says how both hold." },
                 "kind": { "type": "string", "description": "Optional: what sort of claim it is. Left out, it is worked out for you.", "enum": memory_core::Aspects::VOCAB[0].1 },
                 "refs": { "type": "array", "items": { "type": "string" }, "description": "Files, commits, PRs or links that back it." },
                 "session": { "type": "string", "description": "Leave it out: the session is known." },
@@ -179,6 +180,7 @@ fn command(name: &str, a: &Map<String, Value>) -> Option<Result<Vec<String>, Str
         "remember" => {
             args.extend(text("evidence").map(|b| format!("--body={b}")));
             args.extend(text("supersedes").map(|b| format!("--supersedes={b}")));
+            args.extend(list("both_hold").iter().map(|b| format!("--both-hold={b}")));
             args.extend(text("kind").map(|b| format!("--kind={b}")));
             args.extend(list("scope").iter().map(|x| format!("--scope={x}")));
             args.extend(list("refs").iter().map(|x| format!("--ref={x}")));
@@ -256,6 +258,10 @@ mod tests {
         assert_eq!(
             args("remember", json!({"claim": "a is b", "evidence": "- seen", "everywhere": true, "scope": ["toolchain:rust"], "session": "x"})).unwrap(),
             ["remember", "--body=- seen", "--scope=toolchain:rust", "--global", "--", "a is b"]
+        );
+        assert_eq!(
+            args("remember", json!({"claim": "a is b", "both_hold": ["x", "--y"]})).unwrap(),
+            ["remember", "--both-hold=x", "--both-hold=--y", "--", "a is b"]
         );
         assert_eq!(
             args("rate", json!({"recall": "r1a2b3c", "labels": [{"rank": 1, "label": "used"}], "rest": "irrelevant", "verdict": "partial"})).unwrap(),

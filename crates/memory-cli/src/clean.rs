@@ -5,21 +5,28 @@
 //! nobody drew, saves filed while the judge was away. On files that work reads the whole store
 //! (`worker.rs`). Here it walks the store a memory at a time and reads only what is near each one,
 //! because the database it reads from is the one that recalls are waiting on. It rests as long as it
-//! reads, stands back when reads turn slow, and carries on the next day from where it stopped.
+//! reads, stands back when reads turn slow, and carries on the next day from where it stopped,
+//! after what is new since.
 
 use crate::{analytics, backlog, belief_scope, context, strict_graph, worker, Belief, Consolidator};
-use memory_consolidate::{NoveltyDreamer, Sweeper, SWEEP_RULE};
+use memory_consolidate::{NoveltyDreamer, SweepCandidate, SweepVerdict, Sweeper, SWEEP_RULE};
 use memory_store::{Queue, Side, Store};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub const NOTE: &str = "cleanup";
 /// Neighbours looked at per memory.
 const NEAR: usize = 24;
-/// Pairs judged a day. A pair costs one or two calls to the background judge.
-const PAIRS: usize = 300;
+/// Pairs judged a day, however often it runs: a deploy runs it too. A pair costs one call to the background
+/// judge, and one in fifty another to the model that checks it. On Dec 30, 186 new memories made 2,200 pairs,
+/// and the 2,078 not looked at yet about 20,000.
+const PAIRS: u64 = 4_000;
+/// Another number of pairs a day, for a store whose credits have to last.
+const PAIRS_ENV: &str = "MEM_CLEANUP_PAIRS";
+/// Questions put to the judge at once.
+const ASK: usize = 8;
 /// Memories dreamt about a week.
 const DREAMS: usize = 12;
 const WEEK: u64 = 7 * 86_400;
@@ -43,9 +50,20 @@ struct Did {
     split: usize,
     errors: usize,
     slow: usize,
+    left: usize,
 }
 
 pub fn cmd_clean() {
+    if !memory_store::stores().is_empty() {
+        // One at a time, each in a process that knows of no other store.
+        let run = |s: &String| std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(["__worker", "--cleanup"]).env("MEM_IN_STORE", s).env_remove("MEM_STORES").status());
+        let failed: Vec<String> = memory_store::all_stores().into_iter().filter(|s| !run(s).is_ok_and(|r| r.success())).collect();
+        if !failed.is_empty() {
+            eprintln!("the clean-up failed for {}", failed.join(", "));
+            std::process::exit(1);
+        }
+        return;
+    }
     let dir = crate::store_dir();
     let Some(q) = memory_store::queue() else {
         if memory_store::url().is_some() {
@@ -91,14 +109,15 @@ pub fn cmd_clean() {
         ("split", did.split),
         ("errors", did.errors),
         ("slow", did.slow),
+        ("left", did.left),
     ] {
         ev.set(k, n);
     }
     ev.set("ok", r.is_ok());
     ev.finish();
     println!(
-        "clean-up: {} memories looked at, {} pairs judged, {} found stale; {} dreamt about, {} connections; {} saves checked late, {} of them split",
-        did.swept, did.pairs, did.stale, did.dreamt, did.bridges, did.rechecked, did.split
+        "clean-up: {} memories looked at, {} left, {} pairs judged, {} found stale; {} dreamt about, {} connections; {} saves checked late, {} of them split",
+        did.swept, did.left, did.pairs, did.stale, did.dreamt, did.bridges, did.rechecked, did.split
     );
     let _ = q.done(&job, None, &[]);
     analytics::flush();
@@ -110,6 +129,29 @@ pub fn cmd_clean() {
 
 pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The stretches of the log that weren't looked at yet, oldest first, as (after, up to), and the newest memory
+/// there is. Those that came since the last run are a stretch of their own, or lengthen one it didn't start on.
+fn left(store: &dyn Store, at: &Value) -> Result<(Vec<(i64, i64)>, i64), String> {
+    let mut left: Vec<(i64, i64)> = serde_json::from_value(at["left"].clone()).unwrap_or_default();
+    // `swept` is from when it walked from the oldest on, and everything after it is left.
+    let seen = at["seen"].as_i64().or(at["swept"].as_i64()).unwrap_or(0);
+    let Some((newest, _)) = store.latest(seen, i64::MAX, 1)?.pop() else { return Ok((left, seen)) };
+    match left.last_mut() {
+        Some(last) if last.1 == seen => last.1 = newest,
+        _ => left.push((seen, newest)),
+    }
+    Ok((left, newest))
+}
+
+fn count(store: &dyn Store, left: &[(i64, i64)]) -> Result<usize, String> {
+    left.iter().map(|(after, upto)| store.stored(*after, *upto)).sum()
+}
+
+/// How many memories the sweep hasn't looked at. `at` is the clean-up's note.
+pub fn waiting(store: &dyn Store, at: &Value) -> Result<usize, String> {
+    count(store, &left(store, at)?.0)
 }
 
 fn done_at(dir: &Path, what: &str) {
@@ -129,7 +171,7 @@ fn clean(q: &dyn Queue, dir: &Path, did: &mut Did) -> Result<(), String> {
     q.forget_saves(DAYS)?;
     for save in q.unchecked(100)? {
         did.rechecked += 1;
-        did.split += crate::serve::saves::recheck(q, &save)? as usize;
+        did.split += memory_store::viewing(&crate::serve::saves::sender(&save), || crate::serve::saves::recheck(q, &save))? as usize;
     }
     // The queue first, so that what is new has its vectors and links. A judge that is down shouldn't
     // hold up the rest forever.
@@ -151,27 +193,48 @@ fn clean(q: &dyn Queue, dir: &Path, did: &mut Did) -> Result<(), String> {
     if at["rule"] != json!(SWEEP_RULE) {
         at["rule"] = json!(SWEEP_RULE);
         at["swept"] = json!(0);
+        at["left"] = json!([]);
+        at["seen"] = json!(0);
     }
-    'sweep: loop {
-        let batch = store.after(at["swept"].as_i64().unwrap_or(0), 50)?;
+    let most = std::env::var(PAIRS_ENV).ok().and_then(|n| n.trim().parse().ok()).unwrap_or(PAIRS);
+    let today = now / 86_400;
+    let before = at["judged"][1].as_u64().filter(|_| at["judged"][0] == json!(today)).unwrap_or(0);
+    // The newest first: they are what people work with now, and what makes others outdated.
+    let (mut left, seen) = left(&*store, &at)?;
+    at["seen"] = json!(seen);
+    'sweep: while let Some((after, upto)) = left.last().copied() {
+        let batch = store.latest(after, upto, 50)?;
         if batch.is_empty() {
-            break;
+            left.pop();
+            continue;
         }
         for (seq, id) in batch {
-            if did.pairs >= PAIRS || start.elapsed() > LONGEST {
+            if before + did.pairs as u64 >= most || start.elapsed() > LONGEST {
                 break 'sweep;
             }
             // A call can get lost. What was judged is on record, so only the rest is asked again.
             let mut waits = JUDGE_WAITS.iter();
-            while !sweep(&*store, &*side, dir, &id, did)? {
+            let whose = store.owner(&id)?.unwrap_or_default();
+            while !memory_store::viewing(&whose, || sweep(&*store, &*side, dir, &id, did))? {
                 let Some(secs) = waits.next() else { return Err("the judge didn't answer".into()) };
                 std::thread::sleep(Duration::from_secs(*secs));
             }
             did.swept += 1;
-            at["swept"] = json!(seq);
+            if let Some(last) = left.last_mut() {
+                last.1 = seq - 1;
+            }
+            at["left"] = json!(left);
+            at["judged"] = json!([today, before + did.pairs as u64]);
             side.write(NOTE, &at.to_string())?;
         }
     }
+    did.left = count(&*store, &left)?;
+    at["left"] = json!(left);
+    // The day before's and today's. A second run today finds its pairs used up, and says nothing new.
+    let was = &at["waiting"][if at["waited"] == json!(today) { 0 } else { 1 }];
+    at["waiting"] = json!([was, did.left]);
+    at["waited"] = json!(today);
+    side.write(NOTE, &at.to_string())?;
 
     // After the sweep, because a pair with a connection isn't swept any more.
     if now.saturating_sub(at["dreamt_at"].as_u64().unwrap_or(0)) >= WEEK {
@@ -181,7 +244,7 @@ fn clean(q: &dyn Queue, dir: &Path, did: &mut Did) -> Result<(), String> {
             at["dreamt_at"] = json!(now);
         }
         for (seq, id) in some {
-            dream(&*store, dir, &id, did)?;
+            memory_store::viewing(&store.owner(&id)?.unwrap_or_default(), || dream(&*store, dir, &id, did))?;
             at["dreamt"] = json!(seq);
         }
         side.write(NOTE, &at.to_string())?;
@@ -238,11 +301,12 @@ fn sweep(store: &dyn Store, side: &dyn Side, dir: &Path, id: &str, did: &mut Did
         return Ok(true);
     }
     let (proposer, refuter) = crate::sweep_models();
+    let mut answers = ask(&proposer, &sg, &new);
     let kept = std::cell::RefCell::new(Ok(()));
     let (props, st) = sweeper.run(
         &sg,
         &new,
-        &mut |o, n| crate::sweep_propose(&proposer, o, n),
+        &mut |o, n| answers.remove(&(o.id.clone(), n.id.clone())).flatten(),
         &mut |o, n| crate::sweep_refute(&refuter, o, n),
         &mut |key, verdict, why| {
             // A confirmed pair goes on record once its edge exists: cut off in between, it is judged again.
@@ -263,6 +327,32 @@ fn sweep(store: &dyn Store, side: &dyn Side, dir: &Path, id: &str, did: &mut Did
         side.write(&ledger(&p.object, &p.subject), &judged("confirmed", &p.rationale))?;
     }
     Ok(st.errors == 0)
+}
+
+/// The first judge's answer for each pair, asked several at a time: one after the other, a day's pairs would
+/// take over two hours.
+fn ask(model: &str, g: &memory_core::Graph, pairs: &[SweepCandidate]) -> HashMap<(String, String), Option<SweepVerdict>> {
+    let each = pairs.len().div_ceil(ASK).max(1);
+    std::thread::scope(|s| {
+        let parts: Vec<_> = pairs
+            .chunks(each)
+            .map(|part| {
+                s.spawn(move || {
+                    let said: Vec<_> = part
+                        .iter()
+                        .filter_map(|c| Some(((c.older.clone(), c.newer.clone()), crate::sweep_propose(model, g.by_id(&c.older)?, g.by_id(&c.newer)?))))
+                        .collect();
+                    (said, memory_embed::take_tokens())
+                })
+            })
+            .collect();
+        let mut all = HashMap::new();
+        for (said, tokens) in parts.into_iter().filter_map(|p| p.join().ok()) {
+            all.extend(said);
+            memory_embed::add_tokens(tokens);
+        }
+        all
+    })
 }
 
 fn judged(verdict: &str, why: &str) -> String {

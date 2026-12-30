@@ -24,19 +24,20 @@ pub const QUERY_WAIT: Duration = Duration::from_secs(3);
 
 /// At most `max` at a time.
 pub struct Gate {
-    inside: Mutex<usize>,
+    inside: Mutex<Vec<String>>, // the store each is there for
     left: Condvar,
     max: usize,
 }
 
 pub struct Pass {
     gate: &'static Gate,
+    store: String,
     pub waited: Duration,
 }
 
 impl Gate {
     pub const fn new(max: usize) -> Gate {
-        Gate { inside: Mutex::new(0), left: Condvar::new(), max }
+        Gate { inside: Mutex::new(Vec::new()), left: Condvar::new(), max }
     }
 
     /// A place, or None when none came free in `patience`. Never enter a gate while holding a place in it.
@@ -48,20 +49,33 @@ impl Gate {
     fn enter_if(&'static self, most: usize, patience: Duration) -> Option<Pass> {
         let t = Instant::now();
         let held = self.inside.lock().unwrap_or_else(|e| e.into_inner());
-        let (mut n, r) = self.left.wait_timeout_while(held, patience, |n| *n >= most).unwrap_or_else(|e| e.into_inner());
-        if r.timed_out() && *n >= most {
+        let store = memory_store::store_here().unwrap_or_default();
+        let share = share(most);
+        let full = |n: &Vec<String>| n.len() >= most || n.iter().filter(|s| **s == store).count() >= share;
+        let (mut n, _) = self.left.wait_timeout_while(held, patience, |n| full(n)).unwrap_or_else(|e| e.into_inner());
+        if full(&n) {
             return None;
         }
-        *n += 1;
-        Some(Pass { gate: self, waited: t.elapsed() })
+        n.push(store.clone());
+        Some(Pass { gate: self, store, waited: t.elapsed() })
     }
 }
 
 impl Drop for Pass {
     fn drop(&mut self) {
-        *self.gate.inside.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-        self.gate.left.notify_one();
+        let mut n = self.gate.inside.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = n.iter().position(|s| *s == self.store) {
+            n.swap_remove(i);
+        }
+        // All of them: the first in line may be one whose store has its share already.
+        self.gate.left.notify_all();
     }
+}
+
+/// The most one store may have of `most` places. With several stores a quarter stays free for the others, so that
+/// a burst in one doesn't stop them.
+fn share(most: usize) -> usize {
+    if memory_store::stores().len() > 1 { most - most.div_ceil(4).min(most.saturating_sub(1)) } else { most }
 }
 
 /// Calls that hold the store in memory: each works on its own copy of what it reads, and a hosted
@@ -97,6 +111,7 @@ static SAVING: (Mutex<Option<HashSet<String>>>, Condvar) = (Mutex::new(None), Co
 pub struct Alone(String);
 
 pub fn alone(key: String, patience: Duration) -> Option<Alone> {
+    let key = format!("{}/{key}", memory_store::store_here().unwrap_or_default());
     let held = SAVING.0.lock().unwrap_or_else(|e| e.into_inner());
     let taken = |s: &mut Option<HashSet<String>>| s.get_or_insert_with(HashSet::new).contains(&key);
     let (mut s, _) = SAVING.1.wait_timeout_while(held, patience, taken).unwrap_or_else(|e| e.into_inner());
@@ -124,9 +139,10 @@ pub fn on() -> bool {
 
 /// Memories are being embedded right now (not when the model doesn't answer).
 pub fn busy() -> bool {
-    if let Some(q) = memory_store::queue().filter(|_| on()) {
+    if on() && memory_store::url().is_some() {
         // A database that doesn't answer has no work for us either, and the next start asks again.
-        return RUNNING.load(SeqCst) > 0 || q.backlog().is_ok_and(|b| b.open > 0);
+        let owes = |s: &String| memory_store::within_store(s, || memory_store::queue().is_some_and(|q| q.backlog().is_ok_and(|b| b.open > 0)));
+        return RUNNING.load(SeqCst) > 0 || memory_store::all_stores().iter().any(owes);
     }
     BUSY.load(SeqCst) || (on() && *WAKE.0.lock().unwrap_or_else(|e| e.into_inner()))
 }
@@ -158,7 +174,7 @@ pub fn start(dir: PathBuf) {
     if ON.swap(true, SeqCst) {
         return;
     }
-    if memory_store::queue().is_some() {
+    if memory_store::url().is_some() {
         std::thread::spawn(move || work(&dir));
         return;
     }
@@ -213,76 +229,46 @@ const STRAINED: Duration = Duration::from_millis(100);
 /// A job stays ours while we say so this often; a server that dies leaves its jobs to others this
 /// long after.
 const LEASE_SECS: f64 = 20.0;
-static MINE: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+/// By store: each numbers its own.
+static MINE: Mutex<Vec<(String, i64)>> = Mutex::new(Vec::new());
 
-fn mine() -> std::sync::MutexGuard<'static, Vec<i64>> {
+fn mine() -> std::sync::MutexGuard<'static, Vec<(String, i64)>> {
     MINE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Keep the lease on a job taken outside the lanes, for as long as this process lives.
 pub fn keep(job: &Job) {
-    mine().push(job.id);
+    mine().push((memory_store::store_here().unwrap_or_default(), job.id));
 }
 
 fn work(dir: &std::path::Path) {
-    let Some(q) = memory_store::queue() else { return };
-    static HELD: [AtomicUsize; LANES.len()] = [const { AtomicUsize::new(0) }; LANES.len()];
-    // Whatever was imported, or saved under another embedding model.
-    let _ = q.add(&[("embed_all", String::new(), 0.0)]);
+    let stores = memory_store::all_stores();
+    // Per lane and store.
+    let held: std::sync::Arc<Vec<[AtomicUsize; LANES.len()]>> = std::sync::Arc::new(stores.iter().map(|_| Default::default()).collect());
+    for s in &stores {
+        // Whatever was imported, or saved under another embedding model.
+        memory_store::within_store(s, || memory_store::queue().map(|q| q.add(&[("embed_all", String::new(), 0.0)])));
+    }
     std::thread::spawn(|| loop {
         std::thread::sleep(Duration::from_secs_f64(LEASE_SECS / 4.0));
-        let ids = mine().clone();
-        if let Some(q) = memory_store::queue().filter(|_| !ids.is_empty()) {
-            let _ = q.hold(&ids, LEASE_SECS);
+        for s in memory_store::all_stores() {
+            let ids: Vec<i64> = mine().iter().filter(|m| m.0 == s).map(|m| m.1).collect();
+            if !ids.is_empty() {
+                memory_store::within_store(&s, || memory_store::queue().map(|q| q.hold(&ids, LEASE_SECS)));
+            }
         }
     });
+    let mut first = 0;
     loop {
-        let mut took = 0;
-        let asked = Instant::now();
-        let due = q.due().unwrap_or_else(|e| {
-            eprintln!("(can't read the job queue: {e})");
-            Vec::new()
-        });
-        let strained = asked.elapsed() > STRAINED;
-        SLOW.store(strained, SeqCst);
-        for (i, (kind, most, strained_most)) in LANES.iter().enumerate() {
-            let most = if strained { strained_most } else { most };
-            let free = most.saturating_sub(HELD[i].load(SeqCst));
-            if free == 0 || !due.iter().any(|k| k == kind) {
-                continue;
-            }
-            let jobs = q.take(kind, free as i64, LEASE_SECS).unwrap_or_else(|e| {
-                eprintln!("(can't read the job queue: {e})");
-                Vec::new()
-            });
-            took += jobs.len();
-            for job in jobs {
-                HELD[i].fetch_add(1, SeqCst);
-                RUNNING.fetch_add(1, SeqCst);
-                mine().push(job.id);
-                let dir = dir.to_path_buf();
-                std::thread::spawn(move || {
-                    struct Done(usize, i64);
-                    impl Drop for Done {
-                        fn drop(&mut self) {
-                            mine().retain(|id| *id != self.1);
-                            HELD[self.0].fetch_sub(1, SeqCst);
-                            RUNNING.fetch_sub(1, SeqCst);
-                            wake();
-                        }
-                    }
-                    let _done = Done(i, job.id);
-                    let Some(q) = memory_store::queue() else { return };
-                    if let Err(e) = run(&*q, &job, &dir) {
-                        let _ = q.again(&job, crate::serve::saves::backoff(job.tries), &e);
-                        eprintln!("job {} {} failed, try {}: {e}", job.kind, job.target, job.tries);
-                        let mut ev = analytics::Event::start("job_failed");
-                        ev.set("kind", job.kind);
-                        ev.set("tries", job.tries);
-                    }
-                });
-            }
+        let (mut took, mut strained) = (0, false);
+        // Each goes first in turn, so that none always finds the lanes taken.
+        first = (first + 1) % stores.len();
+        for n in (0..stores.len()).map(|n| (first + n) % stores.len()) {
+            let (t, s) = memory_store::within_store(&stores[n], || hand_out(dir, &stores[n], n, &held));
+            took += t;
+            strained |= s;
         }
+        SLOW.store(strained, SeqCst);
         if took > 0 {
             std::thread::sleep(Duration::from_millis(20)); // jobs come in bunches; ask once for a bunch
         } else {
@@ -294,7 +280,70 @@ fn work(dir: &std::path::Path) {
     }
 }
 
+/// Start what is due in store number `n`: how many jobs, and whether the database was slow to say.
+fn hand_out(dir: &std::path::Path, store: &str, n: usize, held: &std::sync::Arc<Vec<[AtomicUsize; LANES.len()]>>) -> (usize, bool) {
+    let Some(q) = memory_store::queue() else { return (0, false) };
+    let mut took = 0;
+    let asked = Instant::now();
+    let due = q.due().unwrap_or_else(|e| {
+        eprintln!("(can't read the job queue: {e})");
+        Vec::new()
+    });
+    let strained = asked.elapsed() > STRAINED;
+    for (i, (kind, most, strained_most)) in LANES.iter().enumerate() {
+        let most = *if strained { strained_most } else { most };
+        let all: usize = held.iter().map(|h| h[i].load(SeqCst)).sum();
+        let free = most.saturating_sub(all).min(share(most).saturating_sub(held[n][i].load(SeqCst)));
+        if free == 0 || !due.iter().any(|k| k == kind) {
+            continue;
+        }
+        let jobs = q.take(kind, free as i64, LEASE_SECS).unwrap_or_else(|e| {
+            eprintln!("(can't read the job queue: {e})");
+            Vec::new()
+        });
+        took += jobs.len();
+        for job in jobs {
+            held[n][i].fetch_add(1, SeqCst);
+            RUNNING.fetch_add(1, SeqCst);
+            mine().push((store.to_string(), job.id));
+            let (dir, store, held) = (dir.to_path_buf(), store.to_string(), held.clone());
+            std::thread::spawn(move || {
+                memory_store::enter(Some(&store));
+                struct Done(std::sync::Arc<Vec<[AtomicUsize; LANES.len()]>>, usize, usize, (String, i64));
+                impl Drop for Done {
+                    fn drop(&mut self) {
+                        mine().retain(|m| *m != self.3);
+                        self.0[self.1][self.2].fetch_sub(1, SeqCst);
+                        RUNNING.fetch_sub(1, SeqCst);
+                        wake();
+                    }
+                }
+                let _done = Done(held, n, i, (store, job.id));
+                let Some(q) = memory_store::queue() else { return };
+                if let Err(e) = run(&*q, &job, &dir) {
+                    let _ = q.again(&job, crate::serve::saves::backoff(job.tries), &e);
+                    eprintln!("job {} {} failed, try {}: {e}", job.kind, job.target, job.tries);
+                    let mut ev = analytics::Event::start("job_failed");
+                    ev.set("kind", job.kind);
+                    ev.set("tries", job.tries);
+                }
+            });
+        }
+    }
+    (took, strained)
+}
+
 fn run(q: &dyn Queue, job: &Job, dir: &std::path::Path) -> Result<(), String> {
+    // A job sees what the person it is done for sees: the sender of a save, the owner of a private memory.
+    let who = match job.kind.as_str() {
+        "check" | "split" => job.target.parse().ok().map(|id| q.save(id)).transpose()?.flatten().map(|s| crate::serve::saves::sender(&s)),
+        "embed" | "link" => memory_store::open(dir).owner(&job.target)?,
+        _ => Some(memory_store::EVERYONE.into()),
+    };
+    memory_store::viewing(who.as_deref().unwrap_or(""), || do_it(q, job, dir))
+}
+
+fn do_it(q: &dyn Queue, job: &Job, dir: &std::path::Path) -> Result<(), String> {
     match job.kind.as_str() {
         "check" => crate::serve::saves::check(q, job),
         "split" => crate::serve::saves::split(q, job),
@@ -334,7 +383,7 @@ fn run(q: &dyn Queue, job: &Job, dir: &std::path::Path) -> Result<(), String> {
 }
 
 /// Saves decided by this process, for the calls waiting to hear.
-static DECIDED: (Mutex<Option<HashMap<i64, Save>>>, Condvar) = (Mutex::new(None), Condvar::new());
+static DECIDED: (Mutex<Option<HashMap<(String, i64), Save>>>, Condvar) = (Mutex::new(None), Condvar::new());
 
 pub fn note_decided(s: Save) {
     let mut d = DECIDED.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -342,19 +391,20 @@ pub fn note_decided(s: Save) {
     if m.len() > 500 {
         m.clear(); // a waiter that misses it here reads the database within a second
     }
-    m.insert(s.id, s);
+    m.insert((memory_store::store_here().unwrap_or_default(), s.id), s);
     DECIDED.1.notify_all();
 }
 
 /// The save once it is no longer being checked, or None when that takes longer than `patience`.
 pub fn decided(q: &dyn Queue, id: i64, patience: Duration) -> Option<Save> {
     let end = Instant::now() + patience;
+    let key = (memory_store::store_here().unwrap_or_default(), id);
     loop {
         let left = end.saturating_duration_since(Instant::now());
         let d = DECIDED.0.lock().unwrap_or_else(|e| e.into_inner());
-        let none = |d: &mut Option<HashMap<i64, Save>>| d.as_ref().is_none_or(|m| !m.contains_key(&id));
+        let none = |d: &mut Option<HashMap<(String, i64), Save>>| d.as_ref().is_none_or(|m| !m.contains_key(&key));
         let (d, _) = DECIDED.1.wait_timeout_while(d, left.min(Duration::from_secs(1)), none).unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = d.as_ref().and_then(|m| m.get(&id)) {
+        if let Some(s) = d.as_ref().and_then(|m| m.get(&key)) {
             return Some(s.clone());
         }
         drop(d);

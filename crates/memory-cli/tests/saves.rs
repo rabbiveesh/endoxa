@@ -184,7 +184,12 @@ impl World {
 
     /// Run `mem` on this store to its end.
     fn run(&self, args: &[&str]) -> String {
+        self.run_with(&[], args)
+    }
+
+    fn run_with(&self, env: &[(&str, &str)], args: &[&str]) -> String {
         let mut cmd = self.sb.cmd(&self.sb.root);
+        cmd.envs(env.iter().copied());
         cmd.env("MEM_DATABASE_URL", &self.url).env("MEM_DATABASE_SCHEMA", &self.schema).env("OLLAMA_URL", &self.model.url).env("NO_PROXY", "127.0.0.1");
         cmd.env("AWS_ENDPOINT_URL_S3", &self.model.url).env("BUCKET_NAME", "copies").env("AWS_ACCESS_KEY_ID", "k").env("AWS_SECRET_ACCESS_KEY", "s");
         for k in ["PREJUDGE_MODEL", "JUDGE_MODEL"] {
@@ -451,6 +456,75 @@ fn the_daily_clean_up_finds_what_went_stale_and_what_was_never_checked() {
     assert_eq!(w.sql("SELECT count(*) FROM jobs"), 0);
 }
 
+/// The newest are looked at first, what a day's pairs don't reach is left for later, and `status` says how much.
+#[test]
+fn the_clean_up_takes_the_newest_first_and_says_what_is_left() {
+    let Some(w) = World::new("newest") else { return };
+    let store = w.sb.store().display().to_string();
+    let add = |days: std::ops::RangeInclusive<u32>| {
+        for d in days {
+            let text = format!("---\nid: b_{d}\nslug: fact-{d}\nscope: repo:widgets\nclaim:\n  kind: text\n  text: >-\n    The unrelated fact number {d}.\nprovenance:\n  txn_time: 2026-01-0{d}T00:00:00Z\n---\n");
+            std::fs::write(w.sb.store().join(format!("b_{d}.md")), text).unwrap();
+        }
+        w.run(&["db", "import", &store]);
+        w.age();
+    };
+    let clean = |pairs: &str| w.run_with(&[("MEM_CLEANUP_PAIRS", pairs)], &["__worker", "--cleanup"]);
+    // As if the last run was on the day before.
+    let next_day = || {
+        w.sql("WITH u AS (UPDATE notes SET body = (body::jsonb || '{\"judged\":[1,9],\"waited\":1}')::text WHERE name = 'cleanup' RETURNING 1) SELECT count(*) FROM u");
+    };
+    let status = || {
+        let srv = w.start(&[]);
+        tool(srv.1, "status", json!({})).0
+    };
+    let judged = |id: &str| w.sql(&format!("SELECT count(*) FROM notes WHERE name LIKE 'sweep/%' AND name LIKE '%b_{id}%'"));
+    let all = "SELECT count(*) FROM notes WHERE name LIKE 'sweep/%'";
+
+    add(1..=5);
+    // One memory has more pairs than the day allows; it is finished, and no other begun.
+    let out = clean("1");
+    assert!(out.contains("1 memories looked at, 4 left, 4 pairs judged"), "{out}");
+    assert_eq!((judged("5"), w.sql(all)), (4, 4));
+    // A second run on the same day has nothing left to spend.
+    assert!(clean("1").contains("0 memories looked at, 4 left"));
+    assert!(status().starts_with("All is well.") && status().contains("\"unswept\":4"), "{}", status());
+
+    // Two more came: they go before the old ones, and the one that isn't reached makes the rest grow.
+    add(6..=7);
+    next_day();
+    let out = clean("1");
+    assert!(out.contains("1 memories looked at, 5 left, 6 pairs judged"), "{out}");
+    assert_eq!((judged("7"), judged("4")), (6, 2));
+    assert!(status().contains("falling behind: 5 were left after the last clean-up, 4 the day before"), "{}", status());
+
+    // With enough to spend, both stretches are walked to their end. Every pair was judged, or was connected by the dreaming in between.
+    next_day();
+    let out = clean("100");
+    assert!(out.contains("5 memories looked at, 0 left"), "{out}");
+    let done = "SELECT count(*) FROM (SELECT substr(name, 7) FROM notes WHERE name LIKE 'sweep/%' UNION SELECT least(subject, object) || '|' || greatest(subject, object) FROM edges) p";
+    assert_eq!(w.sql(done), 21);
+    assert!(status().starts_with("All is well.") && status().contains("\"unswept\":0"), "{}", status());
+    // The log says what it did and what is left.
+    assert_eq!(w.sql("SELECT count(*) FROM lines WHERE body LIKE '%\"cmd\":\"cleanup\"%' AND (body::jsonb->>'left')::int = 0"), 1);
+}
+
+/// A store whose clean-up walked from the oldest on goes on with what that hadn't reached.
+#[test]
+fn a_walk_from_the_oldest_is_taken_over() {
+    let Some(w) = World::new("taken") else { return };
+    for d in 1..=4 {
+        std::fs::write(w.sb.store().join(format!("b_{d}.md")), format!("---\nid: b_{d}\nslug: fact-{d}\nscope: repo:widgets\nclaim:\n  kind: text\n  text: >-\n    The unrelated fact number {d}.\nprovenance:\n  txn_time: 2026-01-0{d}T00:00:00Z\n---\n")).unwrap();
+    }
+    w.run(&["db", "import", &w.sb.store().display().to_string()]);
+    w.age();
+    let rule = memory_consolidate::SWEEP_RULE;
+    let note = format!("INSERT INTO notes (name, body) SELECT 'cleanup', json_build_object('rule', {rule}, 'since', 1, 'swept', max(seq) - 1)::text FROM log RETURNING 1::bigint");
+    assert_eq!(w.sql(&note), 1);
+    let out = w.run(&["__worker", "--cleanup"]);
+    assert!(out.contains("1 memories looked at, 0 left, 3 pairs judged"), "{out}");
+}
+
 #[test]
 fn a_late_rejection_reaches_a_client_that_polls() {
     let Some(w) = World::new("task") else { return };
@@ -500,7 +574,7 @@ fn a_shared_name_replaces_nothing_and_loses_nothing() {
     };
     old("b_a");
     let srv = w.start(&[("MEM_SAVE_WAIT_SECS", "1")]);
-    let replace = |claim: &str, name: &str| tool(srv.1, "remember", json!({ "claim": claim, "repo": "dana/widgets", "supersedes": name }));
+    let replace = |claim: &str, name: &str| tool(srv.1, "remember", json!({ "claim": claim, "repo": "dana/widgets", "evidence": "Seen in the config.", "supersedes": name }));
     // Accepted while the name was one memory's, checked once it is two's: filed, replacing neither.
     w.model.down.store(true, SeqCst);
     let (out, err) = replace("The first widget is new.", "as-of");

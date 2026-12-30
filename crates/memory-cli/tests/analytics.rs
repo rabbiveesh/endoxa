@@ -211,6 +211,23 @@ fn forgetting_a_false_memory_brings_back_what_it_hid() {
 }
 
 #[test]
+fn a_memory_rated_stale_is_handed_back_to_its_rater() {
+    let sb = Sandbox::new();
+    let s = [("MEM_SESSION", "s-78")];
+    sb.mem(&s, &["remember", "the queue holds ten jobs"]);
+    let old = sb.name("the-queue-holds-ten-jobs");
+    let id = recall_id(&sb.mem(&s, &["recall", "queue"]));
+    assert!(!sb.mem(&s, &["rate", &id, "1:used"]).contains(&old));
+    let said = sb.mem(&s, &["rate", &id, "1:stale"]);
+    assert!(said.contains(&format!("[{old}]")) && said.contains("mem remember --supersedes"), "{said}");
+    let said = sb.mem(&[("MEM_SESSION", "s-78"), ("MEM_VIA", "mcp-local")], &["rate", &id, "1:wrong"]);
+    assert!(said.contains("call `remember`") && !said.contains("mem remember"), "{said}");
+    sb.mem(&s, &["remember", "--supersedes", &old, "--body", "seen in queue.rs", "the queue holds fifty jobs"]);
+    assert!(!sb.mem(&s, &["rate", &id, "1:stale"]).contains(&old), "it no longer stands");
+    assert!(sb.mem(&[], &["stats"]).contains("settling  1 memories rated no longer true were handed back, 1 replaced since"));
+}
+
+#[test]
 fn an_overloaded_server_shows_in_its_stats() {
     let sb = Sandbox::new();
     sb.mem(&[], &["remember", "the cache is keyed by tenant"]);
@@ -229,7 +246,9 @@ fn an_overloaded_server_shows_in_its_stats() {
         r#""cmd":"remember","recheck":true,"ms":100"#,
         r#""cmd":"job_failed","kind":"check","tries":1,"ms":0"#,
         r#""cmd":"link","edges":2,"ok":true,"ms":10"#,
-        r#""cmd":"cleanup","ok":true,"swept":40,"pairs":3,"stale":1,"bridges":0,"rechecked":2,"split":1,"ms":10"#,
+        r#""cmd":"cleanup","ok":true,"swept":40,"pairs":3,"stale":1,"bridges":0,"rechecked":2,"split":1,"left":7,"ms":10,"tokens":{"claude-haiku-5-5":[1500,250]}"#,
+        r#""cmd":"link","edges":0,"ok":true,"ms":10,"tokens":{"claude-haiku-5-5":[2000,1000]}"#,
+        r#""cmd":"link","edges":0,"ok":true,"ms":10,"tokens":{"claude-haiku-5-5":[1000,1000]}"#,
     ] {
         lines += &format!("{{\"at\":\"2026-12-27T00:00:00.000Z\",\"t\":{t},{e}}}\n");
     }
@@ -237,8 +256,10 @@ fn an_overloaded_server_shows_in_its_stats() {
     let out = sb.mem(&[], &["stats", "--by", "arm"]);
     assert!(out.contains("3 call(s) turned away busy · 1 repeated save(s)"), "{out}");
     assert!(out.contains("3 memories embedded afterwards in 4s · model failed 1 times"), "{out}");
-    assert!(out.contains("1 stored first · 1 not stored · 1 answered before the check was done · 1 linked with 2 edge(s) · 1 job tries failed"), "{out}");
+    assert!(out.contains("1 stored first · 1 not stored · 1 answered before the check was done · 3 linked with 2 edge(s) · 1 job tries failed"), "{out}");
     assert!(out.contains("1 run(s), 0 stopped early · 40 memories looked at · 3 pairs judged, 1 stale · 0 connections · 2 checked late, 1 split"), "{out}");
+    assert!(out.contains("7 memories left to look at after the last one"), "{out}");
+    assert!(out.contains("tokens    cleanup claude-haiku-5-5 1.5k in, 0.2k out · link claude-haiku-5-5 3.0k in, 2.0k out"), "{out}");
     assert!(out.contains("0 of 1 agent saves named their conversation (0 a chat) · 0 sent back"), "{out}");
     // A call that was turned away recalled and saved nothing.
     assert!(out.contains("remember  1") && !out.contains("recall    1"), "{out}");

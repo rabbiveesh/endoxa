@@ -99,3 +99,29 @@ At today's size (hundreds of beliefs) files are as fast or faster. The database 
 - A cluster that pauses when idle may take a while to wake, so connecting waits up to 30 s.
 - The client is the blocking `postgres` crate. Don't call the store from inside an async runtime.
 - Tests need `MEM_TEST_DATABASE_URL`; without it they skip, except in CI.
+
+## Several stores in one database
+
+`tenant_id` is the first column of every key and index (`pg/tenants.rs`), rather than a schema for each store: a change to the
+tables is made once, and a store more costs one row and one small table. There is no row-level security. Every statement goes
+through `know` in `pg.rs`, which refuses one that names a table without saying whose rows it means, and `seen_by`, which
+turns `@beliefs` into this store's rows that the reader may see. Without tenants, `alone` turns the same statement into what
+it was before there were any.
+
+A pgvector index can't have the tenant in it, so `embeddings` is partitioned by tenant and each partition has an HNSW
+index per model, made when its first vectors come. Measured with 157,000 vectors of public commit subjects at 1,024
+numbers, `shared_buffers` 256 MB, in a container:
+
+| Searched | All compared | By index | 10 best found |
+| --- | --- | --- | --- |
+| a repo of 5,000 | 22 ms | not used | 100% |
+| a repo of 14,000 | 61 ms | 45 ms | 99.4% |
+| a repo of 29,000 | 104 ms | 19 ms | 99.6% |
+| all 157,000 | 366 ms | 20 ms | 99.0% |
+
+- Up to 5,000 candidates are all compared (`MANY`): as fast, and none is missed.
+- The index knows nothing of scopes. Without iterative scans the repo of 14,000 got 43% of the 200 candidates asked for,
+  with them 97%.
+- Building it over 157,000 takes 673 s of CPU, and more memory than a small database has. Letting it grow costs a save
+  10 ms of CPU and 220 kB of log.
+- It takes 2.7 kB a memory, beside as much for the vector itself.

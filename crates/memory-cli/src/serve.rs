@@ -159,6 +159,12 @@ pub fn cmd_serve(host: String, port: Option<u16>, open: bool, world: Option<Stri
         std::thread::spawn(move || sleep_when_idle(&s, Duration::from_secs(secs)));
     }
     analytics::write_behind();
+    if memory_store::url().is_some() {
+        // Set them all up now rather than during somebody's first call.
+        for s in memory_store::all_stores() {
+            memory_store::within_store(&s, || memory_store::open(&crate::store_dir()));
+        }
+    }
     memory_store::serving();
     crate::backlog::start(crate::store_dir());
     for stream in listener.incoming().flatten() {
@@ -325,6 +331,8 @@ fn handle(s: &Server, stream: TcpStream) -> std::io::Result<()> {
     if req.path.starts_with("/api/") {
         req.seen = seen(s, &req);
     }
+    memory_store::view_as(memory_store::account(&req.seen).unwrap_or(""));
+    memory_store::enter(oauth::store_of(&req.seen).as_deref());
     let resp = route(s, &req);
     // Health checks and strangers don't keep a hosted server awake.
     if resp.status < 400 && req.path != "/healthz" {
@@ -398,7 +406,7 @@ fn authorized(s: &Server, r: &Req) -> bool {
     let Some(t) = &s.token else { return true };
     let bearer = r.headers.get("authorization").and_then(|v| v.strip_prefix("Bearer ")).map(str::trim);
     let given = bearer.or(oauth::cookie(r, "mem_token")).unwrap_or("");
-    same(t, given) || (from_here(r) && s.oauth.as_ref().is_some_and(|o| o.signed_in(r)))
+    (memory_store::stores().is_empty() && same(t, given)) || (from_here(r) && s.oauth.as_ref().is_some_and(|o| o.signed_in(r)))
 }
 
 /// What this server can vouch for about a call to its API. The header it marks itself with is no proof of
@@ -547,7 +555,7 @@ fn ctx_from(header: &str) -> Option<context::Context> {
     let list = |k: &str| v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
     let repo = st("repo");
     let products = repo.as_deref().map(|rp| context::ScopeMap::load(&crate::store_dir()).products_of(rp)).unwrap_or_default();
-    Some(context::Context { machine: st("machine"), toolchains: list("toolchains"), products, repo, branch: st("branch"), extra: list("extra") })
+    Some(context::Context { machine: st("machine").map(|m| if memory_store::team() { format!("{m}-{}", memory_store::viewer()) } else { m }), toolchains: list("toolchains"), products, repo, branch: st("branch"), extra: list("extra") })
 }
 
 fn remote(r: &Req) -> bool {
@@ -1260,7 +1268,7 @@ const RECENT: &str = ".recent-recalls.json";
 fn recent(dir: &Path) -> Vec<Value> {
     let side = memory_store::side(dir);
     if side.many() {
-        return side.newest("recall/", RECENT_RECALLS as i64).unwrap_or_default().iter().filter_map(|(_, t)| serde_json::from_str(t).ok()).collect();
+        return side.newest("recall/", RECENT_RECALLS as i64).unwrap_or_default().iter().filter_map(|(_, t)| serde_json::from_str(t).ok()).filter(mine).collect();
     }
     let mut list: Vec<Value> = side.read(RECENT).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     list.reverse();
@@ -1268,10 +1276,15 @@ fn recent(dir: &Path) -> Vec<Value> {
 }
 
 /// What a recall showed, while it can still be rated.
+/// In a team store, only who asked may see what was asked.
+fn mine(v: &Value) -> bool {
+    !memory_store::team() || v["who"] == json!(memory_store::viewer())
+}
+
 fn recalled(dir: &Path, id: &str) -> Option<Value> {
     let side = memory_store::side(dir);
     if side.many() {
-        return serde_json::from_str(&side.read(&format!("recall/{id}")).ok()??).ok();
+        return serde_json::from_str(&side.read(&format!("recall/{id}")).ok()??).ok().filter(mine);
     }
     recent(dir).into_iter().find(|x| x["id"] == id)
 }
@@ -1282,7 +1295,7 @@ pub fn remember_recent(dir: &Path, id: &str, query: &str, hits: &[String], via: 
     if id.is_empty() {
         return;
     }
-    let one = json!({ "id": id, "at": crate::iso_now(), "query": query, "hits": hits, "via": via, "session": analytics::session() });
+    let one = json!({ "id": id, "at": crate::iso_now(), "query": query, "hits": hits, "via": via, "session": analytics::session(), "who": memory_store::viewer() });
     let side = memory_store::side(dir);
     // A list of the last few is enough for one person; dozens of sessions would push each other's
     // recalls off it before they were rated.
@@ -1382,13 +1395,19 @@ fn api_rate(r: &Req) -> Resp {
     caller(&mut ev, r);
     ev.set("recall", recall);
     ev.set("labels", labels.clone());
+    let rated: Vec<(String, String)> = labels.iter().filter_map(|l| Some((l["id"].as_str()?.to_string(), l["label"].as_str()?.to_string()))).collect();
+    // A person at the viewer sees what they rate; an agent is asked to put it right.
+    let settle = if remote(r) { crate::settle::standing(&crate::store_dir(), &rated) } else { Vec::new() };
+    if !settle.is_empty() {
+        ev.set("settle", settle.iter().map(|x| x["id"].clone()).collect::<Vec<_>>());
+    }
     if !remote(r) {
         ev.set("via", "viewer");
     }
     if let Some(vd) = verdict {
         ev.set("verdict", vd);
     }
-    Resp::json(200, json!({ "rated": recall, "labels": labels.len(), "verdict": verdict }))
+    Resp::json(200, json!({ "rated": recall, "labels": labels.len(), "verdict": verdict, "settle": settle }))
 }
 
 #[cfg(test)]

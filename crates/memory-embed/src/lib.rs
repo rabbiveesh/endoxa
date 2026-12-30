@@ -34,6 +34,29 @@ static EMBED_TEXTS: AtomicU64 = AtomicU64::new(0);
 static EMBED_MS: AtomicU64 = AtomicU64::new(0);
 static EMBED_ERRORS: AtomicU64 = AtomicU64::new(0);
 
+/// Tokens the Claude API billed, by model: (in, out).
+pub type Tokens = std::collections::BTreeMap<String, (u64, u64)>;
+
+thread_local! {
+    static TOKENS: std::cell::RefCell<Tokens> = const { std::cell::RefCell::new(Tokens::new()) };
+}
+
+/// What this thread's Claude API calls used since the last time this was asked. By thread, because a
+/// server judges several saves at once and each has its own line in the log.
+pub fn take_tokens() -> Tokens {
+    TOKENS.take()
+}
+
+/// Count these as this thread's: from threads that worked for it.
+pub fn add_tokens(more: Tokens) {
+    TOKENS.with_borrow_mut(|t| {
+        for (model, (i, o)) in more {
+            let had = t.entry(model).or_default();
+            *had = (had.0 + i, had.1 + o);
+        }
+    })
+}
+
 /// A snapshot of this process's cumulative LLM traffic. Subtract two snapshots for a per-pass
 /// delta (`later.delta(&earlier)`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -510,7 +533,14 @@ fn anthropic_chat_json(model: &str, system: &str, user: &str) -> Result<Value, S
         return Err(format!("Claude API {status}: {}", anthropic_error(&text)));
     }
     let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    add_tokens([(model.to_string(), billed(&v["usage"]))].into());
     anthropic_reply(&v)
+}
+
+/// (in, out) of a response's `usage`. Thinking is part of what comes out.
+fn billed(usage: &Value) -> (u64, u64) {
+    let n = |k: &str| usage[k].as_u64().unwrap_or(0);
+    (n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens"), n("output_tokens"))
 }
 
 /// The JSON object in a Messages API response. Thinking blocks are skipped; a refusal or a reply
@@ -715,6 +745,7 @@ mod tests {
 
         let reply = json!({ "stop_reason": "end_turn", "content": [{ "type": "thinking", "thinking": "{\"no\":1}" }, { "type": "text", "text": "```json\n{\"ok\":true}\n```" }] });
         assert_eq!(anthropic_reply(&reply).unwrap()["ok"], true);
+        assert_eq!(billed(&json!({ "input_tokens": 10, "cache_read_input_tokens": 5, "output_tokens": 7 })), (15, 7));
         assert!(anthropic_reply(&json!({ "stop_reason": "refusal", "content": [] })).is_err());
         assert!(anthropic_reply(&json!({ "stop_reason": "max_tokens", "content": [{ "type": "text", "text": "{}" }] })).is_err());
     }

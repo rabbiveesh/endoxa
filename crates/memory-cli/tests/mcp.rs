@@ -152,6 +152,63 @@ fn fake() -> Fake {
     Fake { port, seen }
 }
 
+/// A memory rated stale is handed back to its rater, and two that contradict each other can be settled.
+#[test]
+fn what_a_session_finds_wrong_it_puts_right() {
+    let sb = Sandbox::new("settle");
+    let srv = start(&sb, free_port(), &[("MEM_SERVE_TOKEN", "sekrit")]);
+    let (p, t) = (srv.1, "sekrit");
+    let call = |name: &str, mut a: Value| {
+        a["repo"] = json!("dana/widgets");
+        tool(p, t, name, a)
+    };
+    let name_of = |out: &str| out.split(['[', ']']).nth(1).unwrap_or_else(|| panic!("{out}")).to_string();
+    let save = |a: Value| name_of(&call("remember", a).0);
+    let recall = |q: &str| call("recall", json!({ "query": q })).0;
+    let id_of = |out: &str| out.split("(recall ").nth(1).map(|x| x[..7].to_string()).unwrap_or_else(|| out.split("with recall \"").nth(1).unwrap()[..7].to_string());
+
+    let old = save(json!({ "claim": "The gizmo queue holds ten jobs." }));
+    let rule = save(json!({ "claim": "Dana wants gizmo names in lower case.", "kind": "preference" }));
+    let out = recall("gizmo queue names");
+    let at = |n: &str| out.lines().find(|l| l.contains(n)).unwrap().split('.').next().unwrap().parse::<u64>().unwrap();
+    let (said, _) = call("rate", json!({ "recall": id_of(&out), "labels": [{ "rank": at(&old), "label": "stale" }, { "rank": at(&rule), "label": "used" }] }));
+    assert!(said.contains(&format!("[{old}]")) && said.contains("`supersedes`") && !said.contains(&rule), "{said}");
+    assert!(recall("gizmo queue").contains(&old), "a rating alone hides nothing");
+    call("remember", json!({ "claim": "The gizmo queue holds fifty jobs.", "supersedes": old, "evidence": "QUEUE=50 in queue.rs" }));
+    let (said, _) = call("rate", json!({ "recall": id_of(&out), "labels": [{ "rank": at(&old), "label": "stale" }] }));
+    assert!(!said.contains(&old), "it no longer stands: {said}");
+
+    // Two that clash, one of them false, say.
+    let a = save(json!({ "claim": "The gizmo lock is taken on every read." }));
+    let b = save(json!({ "claim": "The gizmo lock is never taken when reading." }));
+    let (out, err) = call("remember", json!({ "claim": "The gizmo lock is fine.", "both_hold": [a, b] }));
+    assert!(err && out.contains("nothing to settle"), "{out}");
+    let id = |slug: &str| {
+        let md = std::fs::read_dir(sb.store()).unwrap().flatten().filter_map(|e| std::fs::read_to_string(e.path()).ok()).find(|m| m.contains(&format!("slug: {slug}\n"))).unwrap();
+        md.split("id: ").nth(1).unwrap().lines().next().unwrap().to_string()
+    };
+    std::fs::write(
+        sb.store().join("b_c1a5h0000000.md"),
+        format!("---\nid: b_c1a5h0000000\nslug: rel-c1a5h0000000\nscope: repo:widgets\nclaim:\n  kind: text\n  text: >-\n    clash\nauthor:\n  kind: linker\n  id: judge@1\nrelation:\n  kind: attacks\n  subject: {}\n  object: {}\nedges: []\n---\n\n", id(&a), id(&b)),
+    )
+    .unwrap();
+    let out = recall("gizmo lock reading");
+    assert!(out.contains("CONTESTED") && out.contains("`both_hold`"), "{out}");
+    let (out, err) = call("remember", json!({ "claim": "The gizmo lock is taken on every read of the disk, and never on one of the cache.", "both_hold": [a, b], "evidence": "lock.rs:40" }));
+    assert!(!err, "{out}");
+    let why = name_of(&out);
+    let out = recall("gizmo lock reading");
+    assert!(!out.contains("CONTESTED") && out.contains(&a) && out.contains(&b), "both stay, unmarked: {out}");
+    // It holds as long as the memory that says so does.
+    sb.mem(&sb.repo("widgets"), &["forget", &id(&why)]);
+    assert!(recall("gizmo lock reading").contains("CONTESTED"));
+
+    let ev = events(&sb);
+    assert!(ev.iter().any(|e| e["settle"] == json!([id(&old)])) && ev.iter().any(|e| e["replaced"] == json!([id(&old)])) && ev.iter().any(|e| e["both_hold"] == 1));
+    let stats = sb.mem(&sb.root, &["stats"]);
+    assert!(stats.contains("settling  1 memories rated no longer true were handed back, 1 replaced since · 1 contradiction(s) settled as both holding"), "{stats}");
+}
+
 #[test]
 fn a_store_being_moved_answers_recalls_and_takes_no_saves() {
     let sb = Sandbox::new("mcp-paused");
@@ -205,11 +262,16 @@ fn a_cloud_session_saves_and_recalls() {
     assert!(!err, "{out}");
 
     // Replacing it works from another place than the server's own.
-    let (out, _) = tool(p, t, "remember", json!({ "claim": "The widget cache now expires after a day.", "repo": "dana/widgets", "supersedes": slug }));
+    let day = json!({ "claim": "The widget cache now expires after a day.", "repo": "dana/widgets", "supersedes": slug });
+    let (out, err) = tool(p, t, "remember", day.clone());
+    assert!(err && out.contains("`evidence`"), "hiding a memory takes a reason: {out}");
+    let mut day = day;
+    day["evidence"] = json!("max-age=86400 in cdn.toml");
+    let (out, _) = tool(p, t, "remember", day);
     assert!(!out.contains("no memory"), "{out}");
     let (out, _) = tool(p, t, "expand", json!({ "ref": slug, "repo": "dana/widgets" }));
     assert!(out.contains("superseded by"), "{out}");
-    let (out, _) = tool(p, t, "remember", json!({ "claim": "The widget cache is warmed at boot.", "repo": "dana/widgets", "supersedes": "no-such-thing" }));
+    let (out, _) = tool(p, t, "remember", json!({ "claim": "The widget cache is warmed at boot.", "evidence": "boot.rs", "repo": "dana/widgets", "supersedes": "no-such-thing" }));
     assert!(out.contains("no memory [no-such-thing]"), "{out}");
 
     // It has to say which conversation it is, and is told how.
@@ -258,9 +320,9 @@ fn a_cloud_session_saves_and_recalls() {
     let one = |cmd: &str| ev.iter().find(|e| e["cmd"] == cmd).unwrap_or_else(|| panic!("no {cmd} event"));
     assert_eq!((&one("recall")["via"], &one("recall")["repo"], &one("recall")["session"]), (&json!("mcp"), &json!("widgets"), &json!("mcp-abc")));
     assert_eq!((&one("expand")["from"], &one("expand")["recall"]), (&json!("hit"), &json!(recall)));
-    assert_eq!(ev.iter().filter(|e| e["cmd"] == "mcp").map(|e| e["refused"].as_str().unwrap()).collect::<Vec<_>>(), ["no_place", "repo", "no_session", "no_session", "no_session", "no_session"]);
+    assert_eq!(ev.iter().filter(|e| e["cmd"] == "mcp").map(|e| e["refused"].as_str().unwrap()).collect::<Vec<_>>(), ["no_place", "repo", "no_evidence", "no_session", "no_session", "no_session", "no_session"]);
     let stats = sb.mem(&sb.root, &["stats"]);
-    assert!(stats.contains("mcp       2 recalls · 5 expands · 0 asks · 8 memories written · 1 ratings · 6 refused"), "{stats}");
+    assert!(stats.contains("mcp       2 recalls · 5 expands · 0 asks · 8 memories written · 1 ratings · 7 refused"), "{stats}");
 
     // It asks for a rating now and then, and says the name of every recall for those who always rate.
     let (out, _) = tool(p, t, "recall", json!({ "query": "widget cache expiry", "repo": "dana/widgets" }));
@@ -362,7 +424,7 @@ fn a_repeated_save_is_stored_once() {
     assert_eq!(count(), 3);
 
     // Once it has been replaced, saying it again is news.
-    let (out, _) = tool(port, "sekrit", "remember", json!({ "claim": "The widget cache expires after a day.", "repo": "dana/gadgets", "supersedes": elsewhere.split(['[', ']']).nth(1).unwrap() }));
+    let (out, _) = tool(port, "sekrit", "remember", json!({ "claim": "The widget cache expires after a day.", "repo": "dana/gadgets", "evidence": "The new config.", "supersedes": elsewhere.split(['[', ']']).nth(1).unwrap() }));
     assert!(out.starts_with("Saved [") && !out.contains("no memory"), "{out}");
     assert!(save("dana/gadgets", "Read off the config.").starts_with("Saved ["));
     assert_eq!(events(&sb).iter().filter(|e| e["again"] == true).count(), 7);
@@ -866,10 +928,10 @@ fn a_shared_name_is_never_guessed_at() {
     assert!(!err && out.contains("body of b_aaa"), "{out}");
 
     // Nor does it replace one, or save anything on the way.
-    let (out, err) = call("remember", json!({ "claim": "As of 2026-12-24 perl parser holds 13 rules.", "supersedes": "as-of-2026-12-24-perl" }));
+    let (out, err) = call("remember", json!({ "claim": "As of 2026-12-24 perl parser holds 13 rules.", "evidence": "Counted them.", "supersedes": "as-of-2026-12-24-perl" }));
     assert!(err && out.contains("Nothing was saved") && out.contains("[b_aaa]"), "{out}");
     assert_eq!(files(), 2);
-    let (out, err) = call("remember", json!({ "claim": "As of 2026-12-24 perl parser holds 13 rules.", "supersedes": "b_aaa" }));
+    let (out, err) = call("remember", json!({ "claim": "As of 2026-12-24 perl parser holds 13 rules.", "evidence": "Counted them.", "supersedes": "b_aaa" }));
     assert!(!err && !out.contains("still stands"), "{out}");
     let (out, _) = call("expand", json!({ "ref": "b_aaa" }));
     assert!(out.contains("superseded by"), "{out}");

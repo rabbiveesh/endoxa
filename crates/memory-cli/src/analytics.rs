@@ -176,6 +176,10 @@ impl Event {
         for (k, v) in std::mem::take(&mut self.fields) {
             line.insert(k, v);
         }
+        let tokens = memory_embed::take_tokens();
+        if !tokens.is_empty() {
+            line.insert("tokens".into(), serde_json::json!(tokens));
+        }
         append(&dir, &Value::Object(line));
     }
 }
@@ -188,14 +192,15 @@ impl Drop for Event {
 
 /// Lines waiting to be written, on a server whose log is in a database: a caller doesn't wait for
 /// its own log line, least of all when the database is what's slow.
-static WAITING: Mutex<Option<Vec<String>>> = Mutex::new(None);
+static WAITING: Mutex<Option<Vec<(String, String)>>> = Mutex::new(None);
 /// Lines kept while the database is away. Past this, the newest are lost and the memory isn't.
 const MOST_WAITING: usize = 20_000;
 
 fn append(dir: &Path, v: &Value) {
     if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         if w.len() < MOST_WAITING {
-            w.push(v.to_string());
+            // What happened before anyone was let in goes with the sign-ins.
+            w.push((memory_store::store_here().unwrap_or_else(memory_store::home), v.to_string()));
         }
         return;
     }
@@ -218,9 +223,15 @@ pub fn flush() {
     static WRITING: Mutex<()> = Mutex::new(());
     let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(lines) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(std::mem::take).filter(|l| !l.is_empty()) else { return };
-    if memory_store::side(&crate::store_dir()).append(LOG, &lines.join("\n")).is_err() {
-        if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            w.splice(0..0, lines);
+    let mut by_store: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for (store, line) in lines {
+        by_store.entry(store).or_default().push(line);
+    }
+    for (store, lines) in by_store {
+        if memory_store::within_store(&store, || memory_store::side(&crate::store_dir()).append(LOG, &lines.join("\n"))).is_err() {
+            if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                w.splice(0..0, lines.into_iter().map(|l| (store.clone(), l)));
+            }
         }
     }
 }
@@ -478,12 +489,20 @@ pub fn cmd_rate(items: Vec<String>, verdict: Option<String>, note: String) {
     if !note.trim().is_empty() {
         ev.set("note", note.trim());
     }
+    let rated: Vec<(String, String)> = labels.iter().map(|(n, l)| (hits[n - 1].clone(), l.clone())).collect();
+    let settle = crate::settle::standing(&dir, &rated);
+    if !settle.is_empty() {
+        ev.set("settle", settle.iter().map(|x| x["id"].clone()).collect::<Vec<_>>());
+    }
     ev.finish();
     println!(
         "rated {id}: {} label(s){}",
         labels.len(),
         verdict.map(|v| format!(", verdict {v}")).unwrap_or_default()
     );
+    if let Some(more) = crate::settle::put_right(&settle, crate::route::local()) {
+        println!("{more}");
+    }
 }
 
 // --- mem stats ---------------------------------------------------------------------------
@@ -522,6 +541,11 @@ struct Group {
     forgets: usize,
     restored: usize,
     contested: usize,
+    /// Memories a rater was asked to put right, and those of them replaced since.
+    to_settle: HashSet<String>,
+    put_right: HashSet<String>,
+    /// Saves that settled a contradiction by saying how both sides hold.
+    both_hold: usize,
     agent_saves: usize,
     named: usize,
     chats: usize,
@@ -552,6 +576,8 @@ struct Group {
     link_edges: usize,
     cleanups: [usize; 2], // daily clean-ups: all, stopped early
     cleaned: [usize; 6],  // memories looked at, pairs judged, found stale, connections, checked late, of those split
+    unswept: Option<u64>, // memories the last clean-up left for the next
+    tokens: BTreeMap<(String, String), [u64; 2]>, // the Claude API's, by command and model: in, out
     claude_signins: [usize; 2], // sign-ins to the Claude API as a Fly machine, at startup: all, failed
     floor_on: usize,     // recalls that ran with a score floor
     floor_empty: usize,  // ... and came back "nothing on file"
@@ -565,6 +591,10 @@ struct Group {
     lifted_shown: usize,
     lifted_labels: [usize; 2], // ratings of those hits: (used or relevant, all)
     cos_labels: [usize; 2],    // ratings of the other hits of keyword-ranked recalls
+}
+
+fn ids(v: &Value) -> impl Iterator<Item = String> + '_ {
+    v.as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from)
 }
 
 fn week_of(t: u64) -> String {
@@ -712,6 +742,10 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 g.mcp[i] += 1;
             }
         }
+        for (model, t) in e["tokens"].as_object().into_iter().flatten() {
+            let sum = g.tokens.entry((e["cmd"].as_str().unwrap_or("").into(), model.clone())).or_default();
+            *sum = [0, 1].map(|i| sum[i] + t[i].as_u64().unwrap_or(0));
+        }
         g.busy += usize::from(e["busy"] == true);
         g.again += usize::from(e["again"] == true);
         g.alike[0] += usize::from(e["cmd"] == "remember" && e["alike"].as_array().is_some_and(|a| !a.is_empty()) && e["id"].is_string());
@@ -750,6 +784,7 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 for (i, k) in ["swept", "pairs", "stale", "bridges", "rechecked", "split"].iter().enumerate() {
                     g.cleaned[i] += e[*k].as_u64().unwrap_or(0) as usize;
                 }
+                g.unswept = e["left"].as_u64().or(g.unswept);
             }
             // Not a new memory: a try that will be made again, or an old one checked late.
             "remember" if e["retry"] == true || e["recheck"] == true => {}
@@ -834,12 +869,16 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                         bucket[0] += good;
                     }
                 }
+                g.to_settle.extend(ids(&e["settle"]));
                 if let Some(v) = e["verdict"].as_str() {
                     *g.verdicts.entry(v.to_string()).or_default() += 1;
                 }
             }
             "remember" => {
                 g.remembers += 1;
+                g.both_hold += usize::from(e["both_hold"].as_u64().unwrap_or(0) > 0);
+                let done: Vec<String> = ids(&e["replaced"]).filter(|x| g.to_settle.contains(x)).collect();
+                g.put_right.extend(done);
                 match e["prejudge"].as_str().unwrap_or("") {
                     "rejected" => g.rejected += 1,
                     "unavailable" => g.unavailable += 1,
@@ -1004,6 +1043,13 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 g.cleanups[0], g.cleanups[1], c[0], c[1], c[2], c[3], c[4], c[5]
             );
         }
+        if let Some(n) = g.unswept {
+            println!("            {n} memories left to look at after the last one");
+        }
+        if !g.tokens.is_empty() {
+            let used: Vec<String> = g.tokens.iter().map(|((cmd, model), [i, o])| format!("{cmd} {model} {:.1}k in, {:.1}k out", *i as f64 / 1000.0, *o as f64 / 1000.0)).collect();
+            println!("  tokens    {}", used.join(" · "));
+        }
         if !g.no_vector.is_empty() {
             let why: Vec<String> = g.no_vector.iter().map(|(w, n)| format!("{w} {n}")).collect();
             println!("  embedder  {} recall(s) without the embedding model: {}", g.no_vector.values().sum::<usize>(), why.join(", "));
@@ -1020,6 +1066,9 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
         }
         if g.contested > 0 {
             println!("  contested {} recall(s) showed a memory that another one contradicts", g.contested);
+        }
+        if g.to_settle.len() + g.both_hold > 0 {
+            println!("  settling  {} memories rated no longer true were handed back, {} replaced since · {} contradiction(s) settled as both holding", g.to_settle.len(), g.put_right.len(), g.both_hold);
         }
         println!("  other     ask {} · forget {} ({} memories held again)\n", g.asks, g.forgets, g.restored);
     }
@@ -1075,8 +1124,11 @@ fn surface_sessions(events: &[Value]) -> BTreeMap<String, Surfaced> {
         if !["recall", "expand", "ask", "remember", "rate"].contains(&cmd) {
             continue;
         }
-        x.calls[0] += 1;
-        x.calls[1] += usize::from((e["via"] == crate::route::LOCAL) != (e["arm"] == "mcp"));
+        // Settling a lead has no tool, so its save is no choice of route.
+        if e["resolves"] != true {
+            x.calls[0] += 1;
+            x.calls[1] += usize::from((e["via"] == crate::route::LOCAL) != (e["arm"] == "mcp"));
+        }
         match cmd {
             "recall" => x.recalls += 1,
             "expand" => x.expands += 1,
@@ -1243,6 +1295,7 @@ mod tests {
             log.push(json!({"cmd": "hook", "event": "Stop", "worked": worked, "session": id, "arm": "mcp"}));
         }
         log.push(json!({"cmd": "recall", "session": "mcp0", "arm": "mcp"})); // `mem recall` though it has the tools
+        log.push(json!({"cmd": "remember", "resolves": true, "session": "mcp0", "arm": "mcp"})); // `mem plan resolve`
         let text = surface_report(&surface_sessions(&log)).unwrap();
         assert!(text.contains("2 of 110") && text.contains("2 forked, resumed or without work") && text.contains("1 of 5 memory calls"), "{text}");
     }

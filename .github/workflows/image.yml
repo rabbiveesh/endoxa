@@ -18,7 +18,7 @@ jobs:
           for i in $(seq 60); do curl -sf localhost:8080/healthz && break; sleep 1; done
           call() { curl -sf localhost:8080/mcp -H 'Authorization: Bearer ci' -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}"; }
           for i in $(seq 60); do docker exec endoxa curl -sf localhost:11434/api/ps | grep -q nomic && break; sleep 1; done
-          call remember '{"claim":"Widget thumbnails are resized by an edge worker.","repo":"dana/widgets"}'
+          call remember '{"claim":"Widget thumbnails are resized by an edge worker.","repo":"dana/widgets","session":"chat: checking the hosted image"}'
           time call recall '{"query":"where do thumbnails get resized","repo":"dana/widgets"}' | tee out.json
           grep -q 'widget-thumbnails' out.json
           if grep -q 'words only' out.json; then echo 'the embedding model did not answer'; exit 1; fi
