@@ -41,7 +41,7 @@ gave up is dropped, except an accepted save. Past 500 open connections a server 
 `mem __worker --cleanup` (`clean.rs`), on its own machine so that it takes no CPU from recalls. It shares only the
 database, so it goes easy on that: it reads one memory's neighbourhood at a time, rests as long as each read took, and
 stands back for 30 s after a read over 1 s. In order: the copy to the bucket (`export.rs`), saves filed unchecked, pairs
-that may have gone stale (300 a day), dreaming (12 memories a week), old records. It stops after 2 hours and goes on
+that may have gone stale (4,000 a day, `MEM_CLEANUP_PAIRS`; the newest memories first, then the ones it hasn't reached yet), dreaming (12 memories a week), old records. It stops after 2 hours and goes on
 the next day. Its job row is also its lock.
 
 ## No disk
@@ -53,7 +53,7 @@ what recall and the sweep remember. On files they are the same files as ever. In
 ## Knowing that it works
 
 The `status` tool (`health.rs`) turns the numbers into sentences: jobs waiting over 5 minutes, failing jobs, unchecked
-saves, calls turned away, recalls by words only, slow recalls, a clean-up or copy older than 48 hours. It is meant for
+saves, more memories waiting for that check than the day before, calls turned away, recalls by words only, slow recalls, a clean-up or copy older than 48 hours. It is meant for
 a check that runs outside, because a server that is down can't say so.
 
 ## Left out

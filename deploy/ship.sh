@@ -13,7 +13,7 @@ label="$app-$(git rev-parse --short HEAD)-$(date +%s)"
 fly deploy --image-label "$label" "$@"
 old=$(fly machine list -a "$app" --json | python3 -c 'import json, sys; print(*[m["id"] for m in json.load(sys.stdin) if m.get("name") == "cleanup"])')
 for id in $old; do fly machine destroy --force -a "$app" "$id"; done
-# The models are the server's; its secrets, the database's address among them, come with the app.
-set -- $(sed -n 's/^  \([A-Z]*_MODEL\) = "\(.*\)"/-e \1=\2/p' fly.toml)
+# The models and the daily limit are fly.toml's; its secrets, the database's address among them, come with the app.
+set -- $(sed -n -e 's/^  \([A-Z]*_MODEL\) = "\(.*\)"/-e \1=\2/p' -e 's/^  \(MEM_CLEANUP_PAIRS\) = "\(.*\)"/-e \1=\2/p' fly.toml)
 fly machine run "registry.fly.io/$app:$label" sh /usr/local/bin/start cleanup \
   -a "$app" --name cleanup --region "$region" --schedule daily --restart no --vm-size shared-cpu-2x --vm-memory 1024 "$@"

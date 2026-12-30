@@ -141,6 +141,14 @@ pub trait Store {
     fn after(&self, _seq: i64, _max: usize) -> Result<Vec<(i64, Id)>> {
         Err("this store has no index".into())
     }
+    /// As `after`, newest first: those stored after `after` and up to `upto`.
+    fn latest(&self, _after: i64, _upto: i64, _max: usize) -> Result<Vec<(i64, Id)>> {
+        Err("this store has no index".into())
+    }
+    /// How many `latest` would return without its `max`.
+    fn stored(&self, _after: i64, _upto: i64) -> Result<usize> {
+        Err("this store has no index".into())
+    }
     /// Every belief with this very claim, and whatever decides its standing. A store without an index
     /// returns everything.
     fn claimed(&self, _claim: &str) -> Result<Graph> {
