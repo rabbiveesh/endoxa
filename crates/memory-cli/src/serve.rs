@@ -1382,13 +1382,19 @@ fn api_rate(r: &Req) -> Resp {
     caller(&mut ev, r);
     ev.set("recall", recall);
     ev.set("labels", labels.clone());
+    let rated: Vec<(String, String)> = labels.iter().filter_map(|l| Some((l["id"].as_str()?.to_string(), l["label"].as_str()?.to_string()))).collect();
+    // A person at the viewer sees what they rate; an agent is asked to put it right.
+    let settle = if remote(r) { crate::settle::standing(&crate::store_dir(), &rated) } else { Vec::new() };
+    if !settle.is_empty() {
+        ev.set("settle", settle.iter().map(|x| x["id"].clone()).collect::<Vec<_>>());
+    }
     if !remote(r) {
         ev.set("via", "viewer");
     }
     if let Some(vd) = verdict {
         ev.set("verdict", vd);
     }
-    Resp::json(200, json!({ "rated": recall, "labels": labels.len(), "verdict": verdict }))
+    Resp::json(200, json!({ "rated": recall, "labels": labels.len(), "verdict": verdict, "settle": settle }))
 }
 
 #[cfg(test)]

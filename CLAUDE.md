@@ -96,6 +96,9 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   read and write anything beside the beliefs through `memory_store::side(dir)`, never `fs`. `src/clean.rs` = the daily
   clean-up on its own machine, `src/export.rs` = the nightly copy to a bucket, `src/health.rs` = the `status` tool.
   `deploy/ship.sh` deploys. `touch .paused` in a store of files refuses saves while it is moved.
+- **Settling** (`src/settle.rs`, `docs/design/settling.md`): `rate` hands back a memory called stale or wrong that still stands, and a recall says how to
+  settle contested ones: `supersedes`, or `both_hold` when they don't clash, which retracts the `attacks` edge in the new memory's name. `/mcp` refuses a
+  replacing save without `evidence` or `refs`. Nothing here may hide a memory by itself.
 - **Who waits** (`memory_store::answering()`/`waited_for()`): a request's thread has its own database connections and its own
   turns at reading (`backlog::turn()`); jobs have theirs. Never let background work use a caller's.
 - **Load on a server** (`src/backlog.rs`): a call that can't get a turn in 2 s is told the server is busy and
@@ -187,20 +190,21 @@ better instead of guessing, so **anything a change does that could matter must b
     `mode` (semantic|lexical), `top`, `dropped`, `words`, `asked`, `floor` (0 = off), `floored`
     (hits cut because even the top was under the floor), `below` (that top's score), `elsewhere`
     (ids shown from scopes not active here), `keyword` (the BM25 share the ranking ran with, 0 = off
-    or lexical), `contested` (hosted: shown hits that another current memory contradicts), `worded` (with `below`: ids kept under the floor for holding every word asked for), `lifted` (shown in-scope ids that embeddings alone would have left out of the list).
+    or lexical), `contested` (hosted: shown hits that another current memory contradicts; the command logs it too), `worded` (with `below`: ids kept under the floor for holding every word asked for), `lifted` (shown in-scope ids that embeddings alone would have left out of the list).
     `top` is the first hit's plain cosine. `embedder` = the embedding model; `no_vector` = why the query got none
     (busy|spent|down|refused|setup). `vector_ms`/`store_ms` = the part of `ms` spent waiting for the query's vector and
     reading an indexed store (absent on files).
   - expand: `id`, `neighbors`, `from` (hit|neighbor|cold), `rank`, `depth`, `recall`.
     These chain into drill-downs.
   - remember: `scope`, `kind`, `prejudge` (accepted|rejected|unavailable), `linked`, `supersedes`,
-    `alike` (ids of current memories that say nearly the same, which the author was told of; absent = it didn't look), `waited` (ms in line for its turns), `again` (the same memory was already on file, so nothing was written), `resolves` (`mem plan resolve` made it).
+    `alike` (ids of current memories that say nearly the same, which the author was told of; absent = it didn't look), `waited` (ms in line for its turns), `again` (the same memory was already on file, so nothing was written), `resolves` (`mem plan resolve` made it),
+    `replaced` (ids the author named to replace, copies included), `both_hold` (contradictions it settled as both holding).
   - `via` = `mcp-local` on any of these when `mem mcp` ran it (absent = the command). mcp_local (a session's server starting): `offers`.
   - `busy` on a recall, remember or ask: a server turned it away (`backlog.rs`). `mem stats` counts it as neither
     a recall nor a memory written.
   - embed (a server's vectors for saved memories, made after the answer, or `mem embed`): `embedder`, `embedded`,
     `refused` (texts the model won't take), `failed`, `why` (as `no_vector`, or store).
-  - rate: `recall`, `labels` [{rank,id,label}], `verdict`, `note`.
+  - rate: `recall`, `labels` [{rank,id,label}], `verdict`, `note`, `settle` (ids rated stale or wrong that still stood and were handed back to the rater).
   - hook: `event`, `fired`, `held`, `chars`, `source` (SessionStart: startup|resume|clear|compact|fork), `worked` (Stop: it has used a tool that isn't endoxa's), plus per feature; the plan hook adds `leads` (lead ids
     filed by this call) and `asked` (lead ids whose closing asked what came of it).
   - accept (a save stored by a hosted server, before its check): `stored` (yes|already|no|unknown), `save`, `stored_ms`, `state` (checking = the verdict was late),
@@ -211,11 +215,11 @@ better instead of guessing, so **anything a change does that could matter must b
   - db: `action` (status|import|export|reindex), `added`/`skipped`/`conflicts`/`unreadable`/`vectors`, `failed`.
   - resolve (`mem plan resolve`): `outcome` (dead_end|confirmed|dropped), `id` (the lead), `settled`
     (it already was), `found`/`empty` on the error exits.
-  - shared_name (a ref that is the name of several memories, sent back with their ids): `on` (replace|expand|forget|link|resolve), `sharing`.
+  - shared_name (a ref that is the name of several memories, sent back with their ids): `on` (replace|expand|forget|link|resolve|settle), `sharing`.
   - ask, forget (`copies`: how many were retracted; `restored`: how many memories hold again because of it).
   - scope (`mem scope rename|unrename`): `action`, `changed`, `memories` (how many moved), `replaced`.
   - mcp: any of the above from `/mcp` has `via: mcp`. A call refused before its tool ran is `mcp`
-    (`tool`, `refused`: repo|no_place|no_session). `signin` has `ok` and `why` (expired|declined|google|not_allowed|store);
+    (`tool`, `refused`: repo|no_place|no_session|no_evidence). `signin` has `ok` and `why` (expired|declined|google|not_allowed|store);
     a browser's has `via: viewer`, and so has its `signout` (`ok`).
   - sleep (a hosted server stopping itself when idle): `up` (seconds it ran), `served` (requests that kept it up).
   - claude_signin (a hosted server signing in to the Claude API as its Fly machine, at startup): `ok`.
@@ -246,6 +250,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - claude: startup sign-ins as the Fly machine, failures
   - savers: agent saves that named their conversation, how many of those a chat, saves sent back for not naming it
   - saves: accepted, late, not stored; jobs that failed; clean-ups and what they found
+  - settling: memories handed back to their rater, replaced since, contradictions settled as both holding
   - names: refs that named several memories, by what was asked for
   - ask and forget counts
   - with `--by arm`, the surface test: how many sessions are in, and once 110 are, MCP against CLI by its rule
@@ -298,6 +303,7 @@ Rules when you change `mem`:
   (`Req.seen`, `Author.received`) and is never filled from what an agent writes. Its `conversation` is what Claude's app sent (`app_session()`).
   `/mcp` refuses a conversation's first save unless the agent names it (`conversation()` in mcp.rs); `whose()` puts that name on its later ones. The plugin's PreToolUse hook (`hooks/session.sh`) fills it in. Every value in a belief file goes through `one_line`.
 - A verdict on a belief also stops what it superseded from being hidden (`defeated_with`); being superseded doesn't.
+  A reified verdict falls the same way with the belief it speaks for, unless that is its own target (`forget`).
 - Edges reify: an assertional edge is its own defeasible belief authored by a *Linker* (not the
   proposition's author). Only `derived_from` (self-provenance) stays inline.
 - Compare two beliefs' ages by `Belief::said()`, never `txn_time`, after `memory_store::date_copies`: a promoted copy is

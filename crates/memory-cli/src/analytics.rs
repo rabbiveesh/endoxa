@@ -478,12 +478,20 @@ pub fn cmd_rate(items: Vec<String>, verdict: Option<String>, note: String) {
     if !note.trim().is_empty() {
         ev.set("note", note.trim());
     }
+    let rated: Vec<(String, String)> = labels.iter().map(|(n, l)| (hits[n - 1].clone(), l.clone())).collect();
+    let settle = crate::settle::standing(&dir, &rated);
+    if !settle.is_empty() {
+        ev.set("settle", settle.iter().map(|x| x["id"].clone()).collect::<Vec<_>>());
+    }
     ev.finish();
     println!(
         "rated {id}: {} label(s){}",
         labels.len(),
         verdict.map(|v| format!(", verdict {v}")).unwrap_or_default()
     );
+    if let Some(more) = crate::settle::put_right(&settle, crate::route::local()) {
+        println!("{more}");
+    }
 }
 
 // --- mem stats ---------------------------------------------------------------------------
@@ -522,6 +530,11 @@ struct Group {
     forgets: usize,
     restored: usize,
     contested: usize,
+    /// Memories a rater was asked to put right, and those of them replaced since.
+    to_settle: HashSet<String>,
+    put_right: HashSet<String>,
+    /// Saves that settled a contradiction by saying how both sides hold.
+    both_hold: usize,
     agent_saves: usize,
     named: usize,
     chats: usize,
@@ -565,6 +578,10 @@ struct Group {
     lifted_shown: usize,
     lifted_labels: [usize; 2], // ratings of those hits: (used or relevant, all)
     cos_labels: [usize; 2],    // ratings of the other hits of keyword-ranked recalls
+}
+
+fn ids(v: &Value) -> impl Iterator<Item = String> + '_ {
+    v.as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from)
 }
 
 fn week_of(t: u64) -> String {
@@ -834,12 +851,16 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                         bucket[0] += good;
                     }
                 }
+                g.to_settle.extend(ids(&e["settle"]));
                 if let Some(v) = e["verdict"].as_str() {
                     *g.verdicts.entry(v.to_string()).or_default() += 1;
                 }
             }
             "remember" => {
                 g.remembers += 1;
+                g.both_hold += usize::from(e["both_hold"].as_u64().unwrap_or(0) > 0);
+                let done: Vec<String> = ids(&e["replaced"]).filter(|x| g.to_settle.contains(x)).collect();
+                g.put_right.extend(done);
                 match e["prejudge"].as_str().unwrap_or("") {
                     "rejected" => g.rejected += 1,
                     "unavailable" => g.unavailable += 1,
@@ -1020,6 +1041,9 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
         }
         if g.contested > 0 {
             println!("  contested {} recall(s) showed a memory that another one contradicts", g.contested);
+        }
+        if g.to_settle.len() + g.both_hold > 0 {
+            println!("  settling  {} memories rated no longer true were handed back, {} replaced since · {} contradiction(s) settled as both holding", g.to_settle.len(), g.put_right.len(), g.both_hold);
         }
         println!("  other     ask {} · forget {} ({} memories held again)\n", g.asks, g.forgets, g.restored);
     }

@@ -26,6 +26,9 @@ pub enum Cmd {
         /// The belief this one replaces
         #[arg(long, value_name = "SLUG|ID")]
         supersedes: Option<String>,
+        /// Two contested memories that don't really clash, when the claim says how both hold (once for each)
+        #[arg(long = "both-hold", value_name = "SLUG|ID")]
+        both_hold: Vec<String>,
         /// Write to the global scope instead of this repo
         #[arg(long)]
         global: bool,

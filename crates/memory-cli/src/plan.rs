@@ -582,7 +582,7 @@ pub fn cmd_resolve(reference: String, outcome: Outcome, body: String) {
     mark_resolved(&dir, &id);
     // Dropping is the agent's call more often than the user's; don't claim the user said so.
     let flags = if matches!(outcome, Outcome::Dropped(_)) { crate::cli::AspectArgs { grounding: None, ..flags } } else { flags };
-    crate::cmd_remember(claim, Some(id), false, Vec::new(), Vec::new(), full_body, flags, false, true);
+    crate::cmd_remember(claim, Some(id), Vec::new(), false, Vec::new(), Vec::new(), full_body, flags, false, true);
 }
 
 fn mark_resolved(dir: &Path, belief: &str) {

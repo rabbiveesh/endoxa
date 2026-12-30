@@ -211,6 +211,23 @@ fn forgetting_a_false_memory_brings_back_what_it_hid() {
 }
 
 #[test]
+fn a_memory_rated_stale_is_handed_back_to_its_rater() {
+    let sb = Sandbox::new();
+    let s = [("MEM_SESSION", "s-78")];
+    sb.mem(&s, &["remember", "the queue holds ten jobs"]);
+    let old = sb.name("the-queue-holds-ten-jobs");
+    let id = recall_id(&sb.mem(&s, &["recall", "queue"]));
+    assert!(!sb.mem(&s, &["rate", &id, "1:used"]).contains(&old));
+    let said = sb.mem(&s, &["rate", &id, "1:stale"]);
+    assert!(said.contains(&format!("[{old}]")) && said.contains("mem remember --supersedes"), "{said}");
+    let said = sb.mem(&[("MEM_SESSION", "s-78"), ("MEM_VIA", "mcp-local")], &["rate", &id, "1:wrong"]);
+    assert!(said.contains("call `remember`") && !said.contains("mem remember"), "{said}");
+    sb.mem(&s, &["remember", "--supersedes", &old, "--body", "seen in queue.rs", "the queue holds fifty jobs"]);
+    assert!(!sb.mem(&s, &["rate", &id, "1:stale"]).contains(&old), "it no longer stands");
+    assert!(sb.mem(&[], &["stats"]).contains("settling  1 memories rated no longer true were handed back, 1 replaced since"));
+}
+
+#[test]
 fn an_overloaded_server_shows_in_its_stats() {
     let sb = Sandbox::new();
     sb.mem(&[], &["remember", "the cache is keyed by tenant"]);
