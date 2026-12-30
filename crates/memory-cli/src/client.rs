@@ -251,8 +251,8 @@ fn recall(base: &str, query: &str, limit: usize) {
         }
     }
     println!("\ndrill into linked context: mem expand <slug>");
-    if hits.iter().any(|h| h["contested_by"].as_array().is_some_and(|c| !c.is_empty())) {
-        println!("{}", crate::settle::contested(false));
+    for say in crate::settle::under(&v, false) {
+        println!("{say}");
     }
     if flagged {
         println!("⚑ = changed on another branch; it still holds here until that branch merges.");
@@ -289,6 +289,9 @@ fn expand(base: &str, reference: &str) {
         let dead = if e["edge_current"] == false { "  (edge withdrawn)" } else { "" };
         let status = if o["status"] == "defeated" { " [defeated]" } else { "" };
         println!("  {arrow} {} [{}]{status} {}{dead}", e["kind"].as_str().unwrap_or("?"), o["slug"].as_str().unwrap_or("?"), o["claim"].as_str().unwrap_or(""));
+    }
+    for say in crate::settle::under(&v, false) {
+        println!("{say}");
     }
 }
 
@@ -331,6 +334,9 @@ fn ask(base: &str, question: &str, limit: usize, world: Option<&str>) {
     }
     for c in v["edge_conflicts"].as_array().into_iter().flatten() {
         println!("⚠ conflict (live attack): [{}] vs [{}] — both current, surfaced not resolved", c[0].as_str().unwrap_or("?"), c[1].as_str().unwrap_or("?"));
+    }
+    for say in crate::settle::under(&v, false) {
+        println!("{say}");
     }
 }
 

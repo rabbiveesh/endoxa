@@ -588,16 +588,20 @@ fn recalled(query: &str, v: &Value) -> String {
         let flags: Vec<&str> = h["flags"].as_array().into_iter().flatten().filter_map(|f| f["branch"].as_str()).collect();
         let flag = if flags.is_empty() { String::new() } else { format!("  (changed on branch {}, not merged yet)", flags.join(", ")) };
         let rivals: Vec<String> = strs(&h["contested_by"]).iter().map(|x| format!("[{x}]")).collect();
-        let flag = if rivals.is_empty() { flag } else { format!("{flag}  (CONTESTED: contradicts {}, and nothing says which is right; check before relying on either)", rivals.join(", ")) };
+        let flag = if rivals.is_empty() {
+            flag
+        } else if crate::settle::is_users(v["ask_user"].as_array().map_or(&[], Vec::as_slice), &h["id"]) {
+            format!("{flag}  (CONTESTED: contradicts {}; ask the user which holds)", rivals.join(", "))
+        } else {
+            format!("{flag}  (CONTESTED: contradicts {}, and nothing says which is right; check before relying on either)", rivals.join(", "))
+        };
         out.push(format!("{}. [{}] {}{tags}{branch}{flag}", h["rank"], s(h, "slug"), s(h, "claim")));
     }
     if !away.is_empty() {
         out.push("\nFrom other places, so they may not apply here:".into());
         out.extend(away.iter().map(|h| format!("{}. [{}] {}  ({})", h["rank"], s(h, "slug"), s(h, "claim"), s(h, "scope"))));
     }
-    if hits.iter().any(|h| h["contested_by"].as_array().is_some_and(|c| !c.is_empty())) {
-        out.push(crate::settle::contested(true));
-    }
+    out.extend(crate::settle::under(v, true));
     if v["mode"] == "lexical" {
         out.push("\n(Matched on words only: the embedding model is busy or down, so other wordings may be missed.)".into());
     }
@@ -633,6 +637,7 @@ fn expanded(v: &Value) -> String {
     if !edges.is_empty() {
         out.push(format!("\nLinked:\n{}", edges.join("\n")));
     }
+    out.extend(crate::settle::under(v, true));
     out.join("\n")
 }
 
@@ -661,6 +666,7 @@ fn asked(v: &Value) -> String {
     for c in v["edge_conflicts"].as_array().into_iter().flatten() {
         out.push(format!("Unsettled: [{}] and [{}] contradict each other, and both still stand.", c[0].as_str().unwrap_or("?"), c[1].as_str().unwrap_or("?")));
     }
+    out.extend(crate::settle::under(v, true));
     out.join("\n")
 }
 

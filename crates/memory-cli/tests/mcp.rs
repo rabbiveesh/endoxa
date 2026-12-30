@@ -209,6 +209,56 @@ fn what_a_session_finds_wrong_it_puts_right() {
     assert!(stats.contains("settling  1 memories rated no longer true were handed back, 1 replaced since · 1 contradiction(s) settled as both holding"), "{stats}");
 }
 
+/// What an agent finds out against a decision of the user's stands beside it, and whoever recalls either is
+/// told to ask. Only the user's own answer settles it.
+#[test]
+fn a_clash_with_the_users_decision_is_put_to_the_user() {
+    let sb = Sandbox::new("theirs");
+    let srv = start(&sb, free_port(), &[("MEM_SERVE_TOKEN", "sekrit")]);
+    let (p, t) = (srv.1, "sekrit");
+    let call = |name: &str, mut a: Value| {
+        a["repo"] = json!("dana/widgets");
+        tool(p, t, name, a)
+    };
+    let at = sb.repo("widgets");
+    let name_of = |out: &str| out.split(['[', ']']).nth(1).unwrap_or_else(|| panic!("{out}")).to_string();
+    let decided = "Dana decided that gizmo answers are shared between queries.";
+    let theirs = name_of(&sb.mem(&at, &["remember", "--scope", "repo", "--kind", "decision", "--grounding", "told_by_user", decided]));
+    let found = "Sharing gizmo answers between queries makes them depend on asking order.";
+    let (out, err) = call("remember", json!({ "claim": found, "supersedes": theirs, "evidence": "order.rs:12" }));
+    assert!(!err && out.contains("the user's own decision, so it still stands") && out.contains(&theirs), "{out}");
+    let finding = name_of(&out);
+
+    // Whichever side comes up, both are shown and nobody is told to settle it alone.
+    let (out, _) = call("recall", json!({ "query": "gizmo answers shared between queries" }));
+    assert!(out.contains("ASK THE USER") && out.contains(&format!("The user decided: [{theirs}] {decided}")) && out.contains(&format!("Against it: [{finding}] {found}")), "{out}");
+    assert!(out.contains("ask the user which holds") && !out.contains("If your work shows which"), "{out}");
+    let (out, _) = call("recall", json!({ "query": "asking order", "limit": 1 }));
+    assert!(out.contains(&format!("The user decided: [{theirs}]")), "{out}");
+    for name in [&theirs, &finding] {
+        assert!(call("expand", json!({ "ref": name })).0.contains("ASK THE USER"));
+        assert!(sb.mem(&at, &["expand", name]).contains("ASK THE USER"));
+    }
+    let out = sb.mem(&at, &["recall", "gizmo answers shared"]);
+    assert!(out.contains("⚠ ASK THE USER") && out.contains("`mem remember --grounding told_by_user`") && !out.contains("If your work shows which"), "{out}");
+
+    // An agent can't declare that both hold either.
+    let (out, err) = call("remember", json!({ "claim": "Gizmo answers may be shared where order is fixed.", "both_hold": [theirs, finding], "evidence": "order.rs:12" }));
+    assert!(!err && out.contains("it still stands"), "{out}");
+    assert!(call("recall", json!({ "query": "gizmo answers shared between queries" })).0.contains("ASK THE USER"));
+
+    // The user's answer does.
+    let out = sb.mem(&at, &["remember", "--scope", "repo", "--kind", "decision", "--grounding", "told_by_user", "--supersedes", &theirs, "Dana decided that gizmo answers are shared within one query only."]);
+    assert!(!out.contains("still stands"), "{out}");
+    let (out, _) = call("recall", json!({ "query": "gizmo answers shared between queries" }));
+    assert!(!out.contains("ASK THE USER") && !out.contains(&theirs) && out.contains(&finding), "{out}");
+
+    let ev = events(&sb);
+    assert!(ev.iter().any(|e| e["kept"] == 1 && e["replaced"] == json!([])) && ev.iter().any(|e| e["cmd"] == "recall" && e["ask_user"] == 1));
+    let stats = sb.mem(&sb.root, &["stats"]);
+    assert!(stats.contains("ask user  ") && stats.contains("2 save(s) didn't get to overrule one"), "{stats}");
+}
+
 #[test]
 fn a_store_being_moved_answers_recalls_and_takes_no_saves() {
     let sb = Sandbox::new("mcp-paused");

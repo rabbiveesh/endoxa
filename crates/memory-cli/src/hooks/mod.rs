@@ -503,6 +503,11 @@ pub fn quick_recall_in(scopes: &[String], query: &str, kinds: &[&str], limit: us
     for h in &mut hits {
         if let Some(b) = sg.by_id(&h.0) {
             h.1 = sg.name(b).to_string();
+            if let Some(x) = crate::settle::users_to_settle(&sg, &defeated, std::iter::once(h.0.as_str())).first() {
+                let rival = if x["theirs"]["id"] == h.0.as_str() { "against" } else { "theirs" };
+                // Ahead of the claim, which is cut to fit.
+                h.2 = format!("(contradicts [{}]; ask the user which holds) {}", x[rival]["name"].as_str().unwrap_or("?"), h.2);
+            }
         }
     }
     note("mode", if semantic.is_some() { "semantic" } else { "lexical" });

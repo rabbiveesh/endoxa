@@ -80,8 +80,8 @@ opens `/authorize`; you see which app is asking, continue to Google, and only an
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` | for Cloudflare: the account, and a token that can only use Workers AI |
 | `PREJUDGE_MODEL`, `ASK_MODEL`, `JUDGE_MODEL`, `SWEEP_MODEL` | who judges. `fly.toml` uses `anthropic:sonnet` for the check on each save and for `ask`, and `anthropic:haiku` for the background passes; `opus` or a full model id works too. `ANTHROPIC_EFFORT` sets the effort |
 
-A save costs about one cent in model calls with that split ($0.007 to $0.011, measured through
-Claude Code rather than this server), so $200 covers roughly 600 to 900 saves a day.
+A save costs about $0.0064 in model calls with that split (five saves on this server, 2026-12-30, at list prices), most
+of it Sonnet's check, so $200 a month covers roughly 1,000 saves a day.
 
 If the sign-in to Claude fails or the account is out of credit, saves still work: they are stored, wait ten minutes for a
 check, and are then filed unchecked. The clean-up checks those again.
@@ -97,9 +97,11 @@ outdated before one is hidden.
 - **Why 4,000.** On 2026-12-30 a day's 186 new memories made about 2,200 pairs, and the 2,078 memories not looked at
   yet about 20,000. 4,000 keeps up with the new ones and works off the rest in about 11 days. The limit before was 300.
 - **Order.** The newest memories first, then the older ones it hasn't reached.
-- **Cost.** An estimate from prompt lengths and list prices, not a measurement: $0.0002 to $0.0005 a pair, so $0.80 to
-  $2 on a day that reaches the limit, and about half of that once only new memories are left. `mem stats` shows the
-  tokens it really used, by model (`tokens`, `cleanup`).
+- **Your own decisions are never hidden by it.** Where a newer finding goes against one, both stay, and an agent that
+  recalls either is told to ask you (`docs/design/settling.md`).
+- **Cost.** Measured on the first run at this limit (2026-12-30): 4,012 pairs in 30 minutes for $1.08 at list prices,
+  so $0.00027 a pair, nearly all of it Haiku. About $0.60 a day once only new memories are left, going by 2,200 pairs.
+  `mem stats` shows the tokens it used, by model (`tokens`, `cleanup`).
 - **Is it keeping up?** The `status` tool gives the memories not looked at yet (`unswept`), and reports a problem when
   there are more than the day before.
 - **To change it,** edit `MEM_CLEANUP_PAIRS` in `fly.toml` and run `deploy/ship.sh`. A lower number spends less and

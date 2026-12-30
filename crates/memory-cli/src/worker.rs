@@ -938,7 +938,7 @@ fn passes(dir: &PathBuf, w: &WorkerSettings, trigger: &str, cli: bool, scopes: &
                 // minutes forever (review finding: unbounded no-backoff retry storm).
                 swept = true;
                 sm.targets = r.judged as u64;
-                sm.new_edges = r.drawn as u64;
+                sm.new_edges = (r.drawn + r.clashes) as u64;
                 if r.errors > 0 {
                     sm.ok = false;
                     sm.error = format!("{} judge error(s)", r.errors);
@@ -949,6 +949,9 @@ fn passes(dir: &PathBuf, w: &WorkerSettings, trigger: &str, cli: bool, scopes: &
                     ));
                 } else if r.judged > 0 || r.drawn > 0 {
                     let mut p = format!("sweep: {} pair(s) → {} supersedes edge(s)", r.judged, r.drawn);
+                    if r.clashes > 0 {
+                        p.push_str(&format!(", {} for the user to settle", r.clashes));
+                    }
                     if r.backlog_remaining > 0 {
                         p.push_str(&format!(" ({} pair(s) left — mem sweep covers them)", r.backlog_remaining));
                     }

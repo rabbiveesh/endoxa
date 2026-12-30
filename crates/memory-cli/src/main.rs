@@ -432,13 +432,13 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     }
     let unclear = unclear.map(|why| format!("Nothing was replaced. {why}"));
     // The same for two memories that are said to agree after all.
-    let clash = if both_hold.is_empty() { Ok(Vec::new()) } else { settle::clashes(&dir, &both_hold, &[ctx.tags(), tags.clone()].concat()) };
+    let clash = if both_hold.is_empty() { Ok(settle::Clash::default()) } else { settle::clashes(&dir, &both_hold, &[ctx.tags(), tags.clone()].concat()) };
     if let (Err(why), true) = (&clash, at.is_none()) {
         return Err(RememberErr::Usage(format!("Nothing was saved. {why}")));
     }
     let (clash, unsettled) = match clash {
         Ok(c) => (c, None),
-        Err(why) => (Vec::new(), Some(format!("No contradiction was settled. {why}"))),
+        Err(why) => (settle::Clash::default(), Some(format!("No contradiction was settled. {why}"))),
     };
     let unclear = match (unclear, unsettled) {
         (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
@@ -465,10 +465,10 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     if let Some((id, slug, tags)) = on_file(&dir, &claim, if part { "" } else { &body }, &tags, &ctx.tags(), aspects.audience.as_deref() == Some("private"))?.filter(|(had, ..)| !resumed || *had != id) {
         ev.set("again", true);
         ev.set("id", id.clone());
-        let mut linked = if hints.is_empty() { 0 } else { consolidate(&dir, &id, &tags[0], ctx.tags(), &hints, ev) };
-        linked += settled(&dir, &id, &clash, &tags[0], ev);
+        let (mut linked, mut kept) = if hints.is_empty() { (0, Vec::new()) } else { consolidate(&dir, &id, &tags[0], ctx.tags(), &hints, ev) };
+        linked += settled(&dir, &id, &clash, &tags[0], &mut kept, ev);
         ev.set("linked", linked);
-        return Ok(RememberOut { id, slug, tags, linked, aspects, again: true, prejudge: "off", note: unclear });
+        return Ok(RememberOut { id, slug, tags, linked, aspects, again: true, prejudge: "off", note: with_kept(unclear, kept, ev) });
     }
 
     // PREJUDGE: one claim per belief, aspects filled before the belief exists (cheap to get right
@@ -552,8 +552,9 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     }
     memory_store::open(&dir).put(&id, &md).map_err(RememberErr::Io)?;
 
-    let mut linked = consolidate(&dir, &id, &scope, ctx.tags(), &hints, ev);
-    linked += settled(&dir, &id, &clash, &scope, ev);
+    let (mut linked, mut kept) = consolidate(&dir, &id, &scope, ctx.tags(), &hints, ev);
+    linked += settled(&dir, &id, &clash, &scope, &mut kept, ev);
+    let note = with_kept(note, kept, ev);
     if let Some((kind, object)) = link {
         ev.set("edge", kind.as_str().to_string());
         let p = LinkProposal {
@@ -579,12 +580,29 @@ pub(crate) fn remember_core(req: RememberReq, ev: &mut analytics::Event) -> Resu
     Ok(RememberOut { id, slug, tags, linked, aspects, again: false, prejudge: prejudge_state, note })
 }
 
-/// Take back the contradictions a save settles, and log it.
-fn settled(dir: &std::path::Path, id: &str, clash: &[String], scope: &str, ev: &mut analytics::Event) -> usize {
-    if clash.is_empty() {
+/// Tell the author of the decisions of the user's that its save didn't overrule, and log them.
+fn with_kept(note: Option<String>, mut kept: Vec<String>, ev: &mut analytics::Event) -> Option<String> {
+    kept.dedup();
+    if !kept.is_empty() {
+        ev.set("kept", kept.len());
+    }
+    match (note, settle::kept(&kept)) {
+        (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Take back the contradictions a save settles, and log it. One with a decision of the user's stays, unless
+/// the save is the user's word too: `kept` gets its name.
+fn settled(dir: &std::path::Path, id: &str, clash: &settle::Clash, scope: &str, kept: &mut Vec<String>, ev: &mut analytics::Event) -> usize {
+    if clash.edges.is_empty() {
         return 0;
     }
-    let n = settle::take_back(dir, id, clash, scope);
+    if !clash.theirs.is_empty() && !memory_store::open(dir).around(&[id]).is_ok_and(|g| g.by_id(id).is_some_and(Belief::from_user)) {
+        kept.extend(clash.theirs.iter().cloned());
+        return 0;
+    }
+    let n = settle::take_back(dir, id, &clash.edges, scope);
     ev.set("both_hold", n);
     n
 }
@@ -759,6 +777,8 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
     let mut any_expandable = false;
     let mut any_contest = false;
     let mut n_contested = 0;
+    let theirs = settle::users_to_settle(&sg, &defeated, hits.iter().map(|h| h.0.as_str()));
+    let mut n_theirs = 0;
     for (id, slug, claim, score) in &hits {
         let raw = adj.get(id).map(|v| v.as_slice()).unwrap_or(&[]);
         let edges = collapse(id, raw);
@@ -773,7 +793,9 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
         // band (V1 affordance, carry-don't-drive): a contested CURRENT belief keeps its necessity but
         // shows a depressed possibility — the honest "still current, but under live attack" signal.
         n_contested += usize::from(contested);
-        let warn = if contested {
+        let for_user = settle::is_users(&theirs, &serde_json::json!(id));
+        n_theirs += usize::from(for_user);
+        let warn = if for_user { "  ⚠ ASK THE USER" } else { "" }.to_string() + &if contested {
             let named = contest_str(id, &edges, &slug_of);
             let band = sg
                 .by_id(id)
@@ -880,8 +902,12 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
         println!("\n⚑ {n_review} edge(s) may be justifications (depends_on) — run `mem review` to adjudicate.");
     }
     ev.set("contested", n_contested);
-    if n_contested > 0 {
+    if n_contested > n_theirs {
         println!("{}", settle::contested(route::local()));
+    }
+    ev.set("ask_user", theirs.len());
+    if let Some(say) = settle::ask_user(&theirs, route::local()) {
+        println!("{say}");
     }
     // Printed order: in-scope hits, then the ones from elsewhere. Ratings label by that rank.
     let ids: Vec<String> = hits.iter().chain(elsewhere.iter()).map(|h| h.0.clone()).collect();
@@ -1240,6 +1266,11 @@ fn cmd_expand(reference: String) {
     if printed == 0 {
         println!("(no linked context)");
     }
+    let theirs = settle::users_to_settle(&sg, &defeated, std::iter::once(id.as_str()));
+    ev.set("ask_user", theirs.len());
+    if let Some(say) = settle::ask_user(&theirs, route::local()) {
+        println!("{say}");
+    }
     analytics::note_expand(&mut ev, &id, &shown);
 }
 
@@ -1313,6 +1344,10 @@ fn cmd_ask(question: String, limit: usize, world_name: Option<String>) {
     for (a, b) in &out.detected_conflicts {
         println!("⚠ conflict (live attack): [{a}] vs [{b}] — both current, surfaced not resolved");
     }
+    ev.set("ask_user", out.ask_user.len());
+    if let Some(say) = settle::ask_user(&out.ask_user, route::local()) {
+        println!("{say}");
+    }
 }
 
 /// The model's reduction of a neighborhood: an answer, the slugs it cites, conflicts it saw, gaps.
@@ -1331,6 +1366,8 @@ pub(crate) struct AskOut {
     pub error: Option<String>,
     pub model: String,
     pub detected_conflicts: Vec<(String, String)>,
+    /// The ones only the user can settle, also where one side didn't come up (`settle::users_to_settle`).
+    pub ask_user: Vec<serde_json::Value>,
 }
 
 pub(crate) enum AskMiss {
@@ -1399,6 +1436,7 @@ pub(crate) fn ask_core(dir: &std::path::Path, scopes: &[String], question: &str,
     // unconditionally afterward regardless of what the LLM volunteers. This is the conflict half of
     // the trusted-reducer gate; the frontier pre-filter is the other half.
     let detected_conflicts = live_conflicts_among_hits(&sg, &defeated, &hits);
+    let ask_user = settle::users_to_settle(&sg, &defeated, hits.iter().map(|h| h.0.as_str()));
 
     let mut ctx = String::new();
     if let Some(w) = &world {
@@ -1419,6 +1457,14 @@ pub(crate) fn ask_core(dir: &std::path::Path, scopes: &[String], question: &str,
         );
         for (a, b) in &detected_conflicts {
             ctx.push_str(&format!("- [{a}] vs [{b}]\n"));
+        }
+    }
+
+    if !ask_user.is_empty() {
+        ctx.push_str("\nFOR THE USER TO SETTLE: each of these goes against a decision of the user's. Give both sides and say that the user has to decide:\n");
+        for x in &ask_user {
+            let side = |k: &str| format!("[{}] {}", x[k]["name"].as_str().unwrap_or("?"), x[k]["claim"].as_str().unwrap_or(""));
+            ctx.push_str(&format!("- the user decided {} | against it {}\n", side("theirs"), side("against")));
         }
     }
 
@@ -1445,7 +1491,7 @@ pub(crate) fn ask_core(dir: &std::path::Path, scopes: &[String], question: &str,
         }
         Err(e) => (None, Some(truncate(&e, 200))),
     };
-    Ok(AskOut { world, hits, lexical, answer, error, model, detected_conflicts })
+    Ok(AskOut { world, hits, lexical, answer, error, model, detected_conflicts, ask_user })
 }
 
 /// Detect genuine open conflicts among the recalled hits: unordered pairs `(slugA, slugB)` joined by
@@ -1941,10 +1987,11 @@ fn contest_str(anchor: &str, edges: &[Relation], slug_of: &dyn Fn(&str) -> Optio
 
 // --- consolidation (on write) ----------------------------------------------------------
 
-fn consolidate(dir: &PathBuf, new_id: &str, scope: &str, mut scopes: Vec<String>, hints: &[Hint], ev: &mut analytics::Event) -> usize {
+fn consolidate(dir: &PathBuf, new_id: &str, scope: &str, mut scopes: Vec<String>, hints: &[Hint], ev: &mut analytics::Event) -> (usize, Vec<String>) {
+    let nothing = (0, Vec::new());
     backlog::wake();
     if hints.is_empty() && backlog::on() {
-        return 0; // nothing to link it to yet, and the vector comes later
+        return nothing; // nothing to link it to yet, and the vector comes later
     }
     let store = memory_store::open(dir);
     // `scopes` is where the writer is, which for a hosted store isn't where this process runs.
@@ -1954,22 +2001,19 @@ fn consolidate(dir: &PathBuf, new_id: &str, scope: &str, mut scopes: Vec<String>
     let hints: Vec<Hint> = if hints.is_empty() {
         Vec::new()
     } else {
-        let Ok(g) = store.around(&hints.iter().map(|h| h.target_ref.as_str()).collect::<Vec<_>>()) else { return 0 };
+        let Ok(g) = store.around(&hints.iter().map(|h| h.target_ref.as_str()).collect::<Vec<_>>()) else { return nothing };
         let sg = scoped_graph(&g, &scopes);
         let meant = |h: &Hint| sg.resolve_ref(&h.target_ref).and_then(|id| sg.by_id(&id)).map(|b| copies(dir, b, &scopes)).unwrap_or_default();
         hints.iter().flat_map(|h| meant(h).into_iter().map(|(id, _)| Hint { kind: h.kind.clone(), target_ref: id })).collect()
     };
-    if !hints.is_empty() {
-        ev.set("replaced", hints.iter().map(|h| h.target_ref.clone()).collect::<Vec<_>>());
-    }
     let refs: Vec<&str> = std::iter::once(new_id).chain(hints.iter().map(|h| h.target_ref.as_str())).collect();
     let g = match store.around(&refs) {
         Ok(g) => g,
-        Err(_) => return 0,
+        Err(_) => return nothing,
     };
     let sg = scoped_graph(&g, &scopes);
     let Some(new) = sg.by_id(new_id) else {
-        return 0;
+        return nothing;
     };
     let emb = memory_embed::Embedder::from_env();
     // The write-time linkers read only the hints, so an indexed store needn't hand over every vector.
@@ -1984,7 +2028,15 @@ fn consolidate(dir: &PathBuf, new_id: &str, scope: &str, mut scopes: Vec<String>
     // write-time = cheap only (explicit-supersede hint). The LLM judge + proximity run in the
     // deliberate `mem consolidate` pass, off the write hot path.
     let proposals = Orchestrator::with_defaults().run(&ctx, &[Cadence::OnWrite]);
-    Consolidator::commit(dir, &proposals, scope)
+    // What the author named and didn't get to replace: decisions of the user's (`heed_user`).
+    let named = |id: &str| hints.iter().any(|h| h.target_ref == id);
+    let (kept, replaced): (Vec<&LinkProposal>, Vec<&LinkProposal>) =
+        proposals.iter().filter(|p| named(&p.object) && matches!(p.kind, EdgeKind::Attacks | EdgeKind::Supersedes)).partition(|p| p.kind == EdgeKind::Attacks);
+    if !hints.is_empty() {
+        ev.set("replaced", replaced.iter().map(|p| p.object.clone()).collect::<Vec<_>>());
+    }
+    let kept = kept.iter().filter_map(|p| sg.by_id(&p.object)).map(|b| sg.name(b).to_string()).collect();
+    (Consolidator::commit(dir, &proposals, scope), kept)
 }
 
 /// `mem consolidate [--limit N] [--fg]` — the deliberate REM pass: embed in-scope beliefs, run
@@ -2170,6 +2222,8 @@ pub struct SweepPassResult {
     pub confirmed: usize,
     pub errors: usize,
     pub drawn: usize,
+    /// Pairs marked for the user to settle, because the older one is the user's own decision.
+    pub clashes: usize,
     pub backlog_remaining: usize,
 }
 
@@ -2307,7 +2361,7 @@ pub fn sweep_pass(dir: &PathBuf, scopes: &[String], limit: usize, threshold: Opt
                 if sg.by_id(older).is_none() || sg.by_id(newer).is_none() || defeated.contains(older) {
                     continue;
                 }
-                replay.push(memory_core::LinkProposal {
+                replay.push(memory_consolidate::heed_user(&sg, memory_core::LinkProposal {
                     kind: EdgeKind::Supersedes,
                     subject: newer.to_string(),
                     object: older.to_string(),
@@ -2317,7 +2371,7 @@ pub fn sweep_pass(dir: &PathBuf, scopes: &[String], limit: usize, threshold: Opt
                         v.get("why").and_then(|x| x.as_str()).unwrap_or("confirmed stale")
                     ),
                     linker: "sweep@1".into(),
-                });
+                }));
             }
         }
     }
@@ -2364,7 +2418,7 @@ pub fn sweep_pass(dir: &PathBuf, scopes: &[String], limit: usize, threshold: Opt
     );
     let mut ledger = ledger_cell.into_inner();
 
-    let mut drawn = 0;
+    let (mut drawn, mut clashes) = (0, 0);
     if dry {
         println!(
             "\ndry-run: {} pair(s) confirmed stale ({} from this run's judging); nothing committed.",
@@ -2374,7 +2428,8 @@ pub fn sweep_pass(dir: &PathBuf, scopes: &[String], limit: usize, threshold: Opt
     } else {
         for p in replay.iter().chain(props.iter()) {
             let scope = sg.by_id(&p.object).map(|b| belief_scope(b).to_string()).unwrap_or_else(|| "global".into());
-            drawn += Consolidator::commit(dir, std::slice::from_ref(p), &scope);
+            let n = Consolidator::commit(dir, std::slice::from_ref(p), &scope);
+            if p.kind == EdgeKind::Attacks { clashes += n } else { drawn += n }
             if let Some(v) = ledger.get_mut(&Sweeper::pair_key(&p.object, &p.subject)) {
                 v["committed"] = serde_json::Value::Bool(true);
             }
@@ -2388,6 +2443,9 @@ pub fn sweep_pass(dir: &PathBuf, scopes: &[String], limit: usize, threshold: Opt
     );
     if !dry {
         println!("drew {drawn} supersedes edge(s) — recall now surfaces only the current side; nothing was deleted");
+        if clashes > 0 {
+            println!("{clashes} more go against a decision of the user's: both sides stay, marked for the user to settle");
+        }
         if drawn > 0 {
             println!("undo any of them: mem expand <old-slug> shows the edge; mem forget <edge-slug> reinstates (the veto is durable — sweep never re-judges a pair)");
         }
@@ -2409,6 +2467,7 @@ pub fn sweep_pass(dir: &PathBuf, scopes: &[String], limit: usize, threshold: Opt
         confirmed: st.confirmed,
         errors: st.errors,
         drawn,
+        clashes,
         backlog_remaining: remaining,
     })
 }

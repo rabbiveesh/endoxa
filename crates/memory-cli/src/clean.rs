@@ -10,6 +10,7 @@
 
 use crate::{analytics, backlog, belief_scope, context, strict_graph, worker, Belief, Consolidator};
 use memory_consolidate::{NoveltyDreamer, SweepCandidate, SweepVerdict, Sweeper, SWEEP_RULE};
+use memory_core::EdgeKind;
 use memory_store::{Queue, Side, Store};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -44,6 +45,7 @@ struct Did {
     swept: usize,
     pairs: usize,
     stale: usize,
+    clashes: usize, // pairs left for the user to settle: the older one is their own decision
     dreamt: usize,
     bridges: usize,
     rechecked: usize,
@@ -103,6 +105,7 @@ pub fn cmd_clean() {
         ("swept", did.swept),
         ("pairs", did.pairs),
         ("stale", did.stale),
+        ("clashes", did.clashes),
         ("dreamt", did.dreamt),
         ("bridges", did.bridges),
         ("rechecked", did.rechecked),
@@ -116,8 +119,8 @@ pub fn cmd_clean() {
     ev.set("ok", r.is_ok());
     ev.finish();
     println!(
-        "clean-up: {} memories looked at, {} left, {} pairs judged, {} found stale; {} dreamt about, {} connections; {} saves checked late, {} of them split",
-        did.swept, did.left, did.pairs, did.stale, did.dreamt, did.bridges, did.rechecked, did.split
+        "clean-up: {} memories looked at, {} left, {} pairs judged, {} found stale, {} for the user to settle; {} dreamt about, {} connections; {} saves checked late, {} of them split",
+        did.swept, did.left, did.pairs, did.stale, did.clashes, did.dreamt, did.bridges, did.rechecked, did.split
     );
     let _ = q.done(&job, None, &[]);
     analytics::flush();
@@ -323,7 +326,8 @@ fn sweep(store: &dyn Store, side: &dyn Side, dir: &Path, id: &str, did: &mut Did
     did.errors += st.errors;
     for p in &props {
         let home = sg.by_id(&p.object).map_or_else(|| "global".into(), |b: &Belief| belief_scope(b).into_owned());
-        did.stale += Consolidator::commit(dir, std::slice::from_ref(p), &home);
+        let n = Consolidator::commit(dir, std::slice::from_ref(p), &home);
+        if p.kind == EdgeKind::Attacks { did.clashes += n } else { did.stale += n }
         side.write(&ledger(&p.object, &p.subject), &judged("confirmed", &p.rationale))?;
     }
     Ok(st.errors == 0)

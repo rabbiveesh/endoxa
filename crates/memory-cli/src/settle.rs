@@ -6,8 +6,9 @@
 //! hold: it takes back the edge between them, and if that save is later withdrawn, the clash shows again.
 
 use crate::{context, copies, scoped_graph, shared_name, truncate};
-use memory_core::{Confidence, EdgeKind, Id, LinkProposal};
+use memory_core::{Belief, Confidence, EdgeKind, Graph, Id, LinkProposal};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// The labels that say a memory no longer holds.
@@ -51,7 +52,7 @@ pub fn put_right(all: &[Value], tools: bool) -> Option<String> {
     Some(format!(
         "\nYou rated {} as no longer true, but it still stands, so the next session will be told it again. You know what changed, so put it right now:{list}\n\
          For each: {how} (a commit, a file and line, a run).\n\
-         Leave it if you only suspect it. A decision, rule or preference isn't undone by code that differs from it: replace one only if the user said it changed, and otherwise tell the user what you saw.",
+         Leave it if you only suspect it. A decision, rule or preference isn't undone by code that differs from it: replace one only if the user said it changed, and otherwise ask the user, telling them what you saw.",
         if all.len() == 1 { "this".into() } else { format!("these {}", all.len()) }
     ))
 }
@@ -70,8 +71,83 @@ pub fn contested(tools: bool) -> String {
     )
 }
 
+/// The contradictions touching `ids` that only the user can settle, because a side of them is the user's own
+/// decision, rule or preference: that one, and what goes against it.
+pub fn users_to_settle<'a>(g: &Graph, defeated: &HashSet<Id>, ids: impl Iterator<Item = &'a str>) -> Vec<Value> {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut out = Vec::new();
+    for b in ids.filter_map(|id| g.by_id(id)) {
+        for o in g.disputes(&b.id, defeated) {
+            let (theirs, against) = if b.users_call() { (b, o) } else { (o, b) };
+            if !theirs.users_call() || seen.contains(&(against.id.clone(), theirs.id.clone())) || !seen.insert((theirs.id.clone(), against.id.clone())) {
+                continue;
+            }
+            let side = |b: &Belief| json!({ "id": b.id, "name": g.name(b), "claim": b.claim });
+            out.push(json!({ "theirs": side(theirs), "against": side(against), "both_theirs": against.users_call() }));
+        }
+    }
+    out
+}
+
+/// Whether the memory `id` is a side of one of them.
+pub fn is_users(all: &[Value], id: &Value) -> bool {
+    all.iter().any(|x| x["theirs"]["id"] == *id || x["against"]["id"] == *id)
+}
+
+/// What a recall that came as JSON says under its hits about the contradictions among them.
+pub fn under(v: &Value, tools: bool) -> Vec<String> {
+    let theirs = v["ask_user"].as_array().map_or(&[][..], Vec::as_slice);
+    let open = v["hits"].as_array().into_iter().flatten().any(|h| h["contested_by"].as_array().is_some_and(|c| !c.is_empty()) && !is_users(theirs, &h["id"]));
+    open.then(|| contested(tools)).into_iter().chain(ask_user(theirs, tools)).collect()
+}
+
+/// What an agent that was shown them is told: put it to the user.
+pub fn ask_user(all: &[Value], tools: bool) -> Option<String> {
+    if all.is_empty() {
+        return None;
+    }
+    let line = |x: &Value| format!("[{}] {}", x["name"].as_str().unwrap_or("?"), truncate(x["claim"].as_str().unwrap_or(""), 300));
+    let list: String = all
+        .iter()
+        .map(|x| {
+            let head = if x["both_theirs"] == true { "The user also decided" } else { "Against it" };
+            format!("\n  The user decided: {}\n    {head}: {}", line(&x["theirs"]), line(&x["against"]))
+        })
+        .collect();
+    let save = if tools {
+        "`remember` their answer as what the user said, with `supersedes` naming the side that no longer holds, or `both_hold` naming both"
+    } else {
+        "`mem remember --grounding told_by_user` their answer, with `--supersedes` naming the side that no longer holds, or `--both-hold` naming each"
+    };
+    Some(format!(
+        "\nASK THE USER: {} with a decision of theirs, and only they can settle it.{list}\n\
+         If your work touches this, show the user both sides and ask which holds. Don't pick one yourself, however well the other side is backed. \
+         If they can't answer now, keep to their decision and put the question in your reply. Then {save}.",
+        if all.len() == 1 { "a memory conflicts".into() } else { format!("{} memories conflict", all.len()) }
+    ))
+}
+
+/// Said to an agent whose save would have overruled the user: the decisions in `names` still stand.
+pub fn kept(names: &[String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let list = names.iter().map(|n| format!("[{n}]")).collect::<Vec<_>>().join(", ");
+    Some(format!(
+        "{list} is the user's own decision, so it still stands, and is marked as contradicted for the user to settle. \
+         Ask them which holds. If they have already told you, save that, saying that the user said it, and name the same memory again."
+    ))
+}
+
+/// Contradictions a save says it settles: the edges, and which of the memories are the user's own decisions.
+#[derive(Default)]
+pub struct Clash {
+    pub edges: Vec<Id>,
+    pub theirs: Vec<String>,
+}
+
 /// The edges that set the memories named in `refs` against each other, or why there is nothing to settle.
-pub fn clashes(dir: &Path, refs: &[String], scopes: &[String]) -> Result<Vec<Id>, String> {
+pub fn clashes(dir: &Path, refs: &[String], scopes: &[String]) -> Result<Clash, String> {
     if refs.len() < 2 {
         return Err("`both_hold` takes the names of the memories that seem to contradict each other, two or more.".into());
     }
@@ -91,16 +167,18 @@ pub fn clashes(dir: &Path, refs: &[String], scopes: &[String]) -> Result<Vec<Id>
     let sg = scoped_graph(&g, scopes);
     let defeated = sg.defeated();
     let side = |id: &str| sides.iter().position(|s| s.iter().any(|x| x == id));
-    let found: Vec<Id> = sg
+    let edges: Vec<Id> = sg
         .relations()
         .filter(|(e, r)| r.kind == EdgeKind::Attacks && !defeated.contains(&e.id))
         .filter(|(_, r)| matches!((side(&r.subject), side(&r.object)), (Some(a), Some(b)) if a != b))
         .map(|(e, _)| e.id.clone())
         .collect();
-    if found.is_empty() {
+    if edges.is_empty() {
         return Err("Those memories aren't marked as contradicting each other here, so there is nothing to settle.".into());
     }
-    Ok(found)
+    let mut theirs: Vec<String> = sides.iter().flatten().filter_map(|id| sg.by_id(id)).filter(|b| b.users_call()).map(|b| sg.name(b).to_string()).collect();
+    theirs.dedup();
+    Ok(Clash { edges, theirs })
 }
 
 /// `clashes` for a save as it was sent, before it is accepted.

@@ -906,6 +906,8 @@ fn api_belief(r: &Req, reference: &str) -> Resp {
         }));
     }
     out["edges"] = Value::Array(list);
+    let theirs = crate::settle::users_to_settle(&l.view.graph, &l.defeated, std::iter::once(id.as_str()));
+    out["ask_user"] = json!(theirs);
     out["body"] = json!(b.body);
     out["valid_from"] = json!(b.valid_from);
     out["valid_until"] = json!(b.valid_until);
@@ -917,6 +919,7 @@ fn api_belief(r: &Req, reference: &str) -> Resp {
     let mcp = over_mcp(r);
     let mut ev = analytics::Event::start(if mcp.is_some() { "expand" } else { "view" });
     caller(&mut ev, r);
+    ev.set("ask_user", theirs.len());
     if let Some(session) = mcp {
         ev.set("found", true);
         analytics::note_expand_in(&mut ev, session, &id, &others);
@@ -1065,11 +1068,13 @@ fn api_recall(r: &Req) -> Resp {
     if let Some(top) = top_cosine {
         ev.set("top", (top as f64 * 1000.0).round() / 1000.0);
     }
+    let theirs = crate::settle::users_to_settle(&sg, &defeated, hits.iter().map(|h| h.0.as_str()));
+    ev.set("ask_user", theirs.len());
     ev.set("contested", hits.iter().filter(|h| !sg.disputes(&h.0, &defeated).is_empty()).count());
     let (id, rate) = note(&mut ev, r, &q, &ids);
     Resp::json(
         200,
-        json!({ "recall": id, "hits": rows, "elsewhere": away, "dropped": dropped, "floor": floor, "floored": floored, "below": best_below, "rate": rate,
+        json!({ "recall": id, "hits": rows, "elsewhere": away, "dropped": dropped, "floor": floor, "floored": floored, "below": best_below, "rate": rate, "ask_user": theirs,
                 "mode": if lexical { "lexical" } else { "semantic" } }),
     )
 }
@@ -1143,6 +1148,7 @@ fn api_ask(r: &Req) -> Resp {
     ev.set("hits", out.hits.iter().map(|h| h.0.clone()).collect::<Vec<_>>());
     ev.set("answered", out.answer.is_some());
     ev.set("conflicts", out.detected_conflicts.len());
+    ev.set("ask_user", out.ask_user.len());
     ev.set("mode", if out.lexical { "lexical" } else { "semantic" });
     Resp::json(
         200,
@@ -1156,6 +1162,7 @@ fn api_ask(r: &Req) -> Resp {
             "conflicts": out.answer.as_ref().map(|a| a.conflicts.clone()).unwrap_or_default(),
             "gaps": out.answer.as_ref().map(|a| a.gaps.clone()).unwrap_or_default(),
             "edge_conflicts": out.detected_conflicts.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
+            "ask_user": out.ask_user,
             "error": out.error,
         }),
     )
