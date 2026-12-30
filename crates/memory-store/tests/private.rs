@@ -40,8 +40,8 @@ fn every_query_says_whose_rows() {
         assert!(ok, "`{} {t}` doesn't say whose rows it means", w[0]);
     }
     assert!(asked > 20 && written > 15, "{asked} {written}");
-    // Meant to read all of a store: the rebuild (2), the clash check, table sizes, owners (2), new vectors, the walk.
-    assert_eq!(whole, 8, "a query that reads everybody's memories was added or taken away: is it meant to?");
+    // Meant to read all of a store: the rebuild (2), the clash check, table sizes, owners (2), new vectors, the walk (3, which read only ids and give those the reader may see).
+    assert_eq!(whole, 10, "a query that reads everybody's memories was added or taken away: is it meant to?");
 }
 
 fn md(id: &str, claim: &str, who: &str, private: bool, extra: &str) -> (String, String) {
