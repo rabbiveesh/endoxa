@@ -610,6 +610,16 @@ impl Store for Pg {
         self.with(|c| Ok(c.query(sql, &[&seq, &(max as i64)])?.iter().map(|r| (r.get(0), r.get(1))).collect()))
     }
 
+    fn latest(&self, after: i64, upto: i64, max: usize) -> Result<Vec<(i64, Id)>> {
+        let sql = "SELECT l.seq, l.id FROM log l JOIN beliefs b USING (id) WHERE l.seq > $1 AND l.seq <= $2 AND b.content AND l.stored_at < now() - interval '1 minute' ORDER BY l.seq DESC LIMIT $3";
+        self.with(|c| Ok(c.query(sql, &[&after, &upto, &(max as i64)])?.iter().map(|r| (r.get(0), r.get(1))).collect()))
+    }
+
+    fn stored(&self, after: i64, upto: i64) -> Result<usize> {
+        let sql = "SELECT count(*) FROM log l JOIN beliefs b USING (id) WHERE l.seq > $1 AND l.seq <= $2 AND b.content AND l.stored_at < now() - interval '1 minute'";
+        self.with(|c| Ok(c.query_one(sql, &[&after, &upto])?.get::<_, i64>(0) as usize))
+    }
+
     fn claimed(&self, claim: &str) -> Result<Graph> {
         self.read_renames()?;
         self.with(|c| {

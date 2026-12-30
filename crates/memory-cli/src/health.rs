@@ -3,14 +3,14 @@
 //! a memory says. The `status` tool of `/mcp` serves it, for a check that runs outside the server.
 
 use crate::clean;
-use memory_store::{Queue, Side};
+use memory_store::{Queue, Side, Store};
 use serde_json::{json, Value};
 
 /// How far back it looks.
 const HOURS: i64 = 3;
 
 /// `problems` is empty when all is well.
-pub fn check(q: &dyn Queue, side: &dyn Side) -> Result<Value, String> {
+pub fn check(q: &dyn Queue, store: &dyn Store, side: &dyn Side) -> Result<Value, String> {
     let mut problems: Vec<String> = Vec::new();
     let b = q.backlog()?;
     if b.oldest_secs > 300 {
@@ -55,10 +55,17 @@ pub fn check(q: &dyn Queue, side: &dyn Side) -> Result<Value, String> {
             _ => {}
         }
     }
+    // More is saved than the clean-up looks at.
+    let left = clean::waiting(store, &at)?;
+    if let (Some(was), Some(is)) = (at["waiting"][0].as_u64(), at["waiting"][1].as_u64()) {
+        if is > was {
+            problems.push(format!("The check for outdated memories is falling behind: {is} were left after the last clean-up, {was} the day before."));
+        }
+    }
     Ok(json!({
         "ok": problems.is_empty(), "problems": problems,
         "waiting": b.open, "failing": b.failing, "unchecked": unchecked, "hours": HOURS,
         "calls": calls.len(), "turned_away": away, "recalls": recalls.len(), "by_words": words, "recall_p95_ms": p95,
-        "cleaned_hours_ago": age("finished_at"), "exported_hours_ago": age("exported_at"),
+        "cleaned_hours_ago": age("finished_at"), "unswept": left, "exported_hours_ago": age("exported_at"),
     }))
 }

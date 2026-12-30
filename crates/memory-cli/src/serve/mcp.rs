@@ -374,7 +374,7 @@ fn call(s: &Server, r: &Req, who: &Caller, name: &str, a: &Map<String, Value>, m
         }
         "status" => {
             let Some(q) = memory_store::queue() else { return Some(Ok("The store is on files, so nothing waits in a queue. No problems to report.".into())) };
-            crate::health::check(&*q, &*memory_store::side(&crate::store_dir())).map_err(|e| format!("The store's database isn't answering: {e}")).map(|v| {
+            crate::health::check(&*q, &*memory_store::open(&crate::store_dir()), &*memory_store::side(&crate::store_dir())).map_err(|e| format!("The store's database isn't answering: {e}")).map(|v| {
                 let wrong: Vec<String> = strs(&v["problems"]).iter().map(|p| format!("- {p}")).collect();
                 let head = if wrong.is_empty() { "All is well.".to_string() } else { format!("{} problem(s):\n{}", wrong.len(), wrong.join("\n")) };
                 format!("{head}\n\n{v}")

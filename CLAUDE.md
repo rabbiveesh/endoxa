@@ -196,6 +196,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - remember: `scope`, `kind`, `prejudge` (accepted|rejected|unavailable), `linked`, `supersedes`,
     `alike` (ids of current memories that say nearly the same, which the author was told of; absent = it didn't look), `waited` (ms in line for its turns), `again` (the same memory was already on file, so nothing was written).
   - `via` = `mcp-local` on any of these when `mem mcp` ran it (absent = the command). mcp_local (a session's server starting): `offers`.
+  - `tokens` on any of these: what its Claude API calls used, `{model: [in, out]}` (absent = none, or another provider).
   - `busy` on a recall, remember or ask: a server turned it away (`backlog.rs`). `mem stats` counts it as neither
     a recall nor a memory written.
   - embed (a server's vectors for saved memories, made after the answer, or `mem embed`): `embedder`, `embedded`,
@@ -207,7 +208,7 @@ better instead of guessing, so **anything a change does that could matter must b
     `named` (an agent said which conversation it is), `named_by` (cloud|local|chat, before = the name this conversation gave on an earlier save, or app when only Claude's app said it), `app_session` (the form of what Claude's app said: cloud|local|chat|unknown|empty|absent, `object(keys)`, `untrusted` from another app), `sent` (names of the headers and `_meta` keys that came with it, never values). The `remember` it leads to
     has `save`, `tries`, `age`, and `retry`/`part`/`recheck` when it isn't the first.
   - link (a saved memory's edges): `ok`, `edges`. job_failed: `kind`, `tries`.
-  - cleanup: `swept`, `pairs`, `stale`, `dreamt`, `bridges`, `rechecked`, `split`, `errors`, `slow`, `exported` (bytes).
+  - cleanup: `swept`, `pairs`, `stale`, `dreamt`, `bridges`, `rechecked`, `split`, `errors`, `slow`, `exported` (bytes), `left` (memories not looked at yet).
   - db: `action` (status|import|export|reindex), `added`/`skipped`/`conflicts`/`unreadable`/`vectors`, `failed`.
   - resolve (`mem plan resolve`): `outcome` (dead_end|confirmed|dropped), `id` (the lead), `settled`
     (it already was), `found`/`empty` on the error exits.
@@ -247,6 +248,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - savers: agent saves that named their conversation, how many of those a chat, saves sent back for not naming it
   - saves: accepted, late, not stored; jobs that failed; clean-ups and what they found
   - names: refs that named several memories, by what was asked for
+  - tokens: the Claude API's, by command and model
   - ask and forget counts
   - with `--by arm`, the surface test: how many sessions are in, and once 110 are, MCP against CLI by its rule
 

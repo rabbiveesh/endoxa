@@ -176,6 +176,10 @@ impl Event {
         for (k, v) in std::mem::take(&mut self.fields) {
             line.insert(k, v);
         }
+        let tokens = memory_embed::take_tokens();
+        if !tokens.is_empty() {
+            line.insert("tokens".into(), serde_json::json!(tokens));
+        }
         append(&dir, &Value::Object(line));
     }
 }
@@ -552,6 +556,8 @@ struct Group {
     link_edges: usize,
     cleanups: [usize; 2], // daily clean-ups: all, stopped early
     cleaned: [usize; 6],  // memories looked at, pairs judged, found stale, connections, checked late, of those split
+    unswept: Option<u64>, // memories the last clean-up left for the next
+    tokens: BTreeMap<(String, String), [u64; 2]>, // the Claude API's, by command and model: in, out
     claude_signins: [usize; 2], // sign-ins to the Claude API as a Fly machine, at startup: all, failed
     floor_on: usize,     // recalls that ran with a score floor
     floor_empty: usize,  // ... and came back "nothing on file"
@@ -712,6 +718,10 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 g.mcp[i] += 1;
             }
         }
+        for (model, t) in e["tokens"].as_object().into_iter().flatten() {
+            let sum = g.tokens.entry((e["cmd"].as_str().unwrap_or("").into(), model.clone())).or_default();
+            *sum = [0, 1].map(|i| sum[i] + t[i].as_u64().unwrap_or(0));
+        }
         g.busy += usize::from(e["busy"] == true);
         g.again += usize::from(e["again"] == true);
         g.alike[0] += usize::from(e["cmd"] == "remember" && e["alike"].as_array().is_some_and(|a| !a.is_empty()) && e["id"].is_string());
@@ -750,6 +760,7 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 for (i, k) in ["swept", "pairs", "stale", "bridges", "rechecked", "split"].iter().enumerate() {
                     g.cleaned[i] += e[*k].as_u64().unwrap_or(0) as usize;
                 }
+                g.unswept = e["left"].as_u64().or(g.unswept);
             }
             // Not a new memory: a try that will be made again, or an old one checked late.
             "remember" if e["retry"] == true || e["recheck"] == true => {}
@@ -1003,6 +1014,13 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 "  clean-up  {} run(s), {} stopped early · {} memories looked at · {} pairs judged, {} stale · {} connections · {} checked late, {} split",
                 g.cleanups[0], g.cleanups[1], c[0], c[1], c[2], c[3], c[4], c[5]
             );
+        }
+        if let Some(n) = g.unswept {
+            println!("            {n} memories left to look at after the last one");
+        }
+        if !g.tokens.is_empty() {
+            let used: Vec<String> = g.tokens.iter().map(|((cmd, model), [i, o])| format!("{cmd} {model} {:.1}k in, {:.1}k out", *i as f64 / 1000.0, *o as f64 / 1000.0)).collect();
+            println!("  tokens    {}", used.join(" · "));
         }
         if !g.no_vector.is_empty() {
             let why: Vec<String> = g.no_vector.iter().map(|(w, n)| format!("{w} {n}")).collect();

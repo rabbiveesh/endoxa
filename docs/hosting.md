@@ -74,6 +74,7 @@ opens `/authorize`; you see which app is asking, continue to Google, and only an
 | `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID` | sign in to the Claude API as this Fly machine, with no key (see [below](#signing-in-to-claude)). `ANTHROPIC_WORKSPACE_ID` too, if the rule covers more than one workspace |
 | `ANTHROPIC_API_KEY` | a Claude API key instead. If both are set, the key wins |
 | `MEM_DATABASE_URL` | the Postgres that holds the store. A direct address, not a pooler's: sessions set their own time limits. At most 10 connections per server |
+| `MEM_CLEANUP_PAIRS` | how many pairs of memories the daily clean-up may have judged a day (4,000 unless set). Each costs a call to `SWEEP_MODEL`; `mem stats` shows the tokens |
 | `AWS_ENDPOINT_URL_S3`, `BUCKET_NAME`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` | where the nightly copy goes, any S3-compatible bucket (region `auto` unless set). Unset, there is no copy |
 | `EMBED_MODEL` | what embeds. Unset is nomic on the machine; `cloudflare:@cf/qwen/qwen3-embedding-0.6b` is Cloudflare |
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` | for Cloudflare: the account, and a token that can only use Workers AI |
