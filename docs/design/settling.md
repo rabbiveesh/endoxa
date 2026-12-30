@@ -27,11 +27,12 @@ So a decision, rule or preference that is the user's own word (`grounding: told_
 replaced by the user's word. Anything else that would hide it is turned into an `attacks` edge by `heed_user` in `memory-consolidate`, and both stay:
 
 - the linking after a save, the daily check on a server and `mem sweep`;
-- an agent's save that names it in `supersedes`. The save is kept and its author is told that the decision still stands;
+- an agent's save that names it in `supersedes`. The save is kept and its author is told that the decision isn't hidden;
 - `both_hold` from an agent leaves the mark on, and says so.
 
-A recall, expand or ask that touches such a conflict shows both sides in full, also when only one came up, under ASK THE USER, and doesn't
-say to settle it. With nobody to ask, the agent keeps to the decision and puts the question in its reply. The user's answer, saved as what they said,
+A recall, expand or ask that touches such a conflict shows both sides in full, also when only one came up, under ASK THE USER AFTERWARDS, and doesn't
+say to settle it. The agent takes the newer side as current, goes ahead, and asks afterwards (the user, the same day: "I'd rather agents assume
+their overriding memory is more current and ask after"). Newer is the side the `attacks` edge starts from. The user's answer, saved as what they said,
 replaces either side or says that both hold.
 
 Not covered: `mem link`, `mem forget` and the viewer, which act on what they are told. Whether a text is the user's word is the

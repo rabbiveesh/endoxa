@@ -99,7 +99,7 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
 - **Settling** (`src/settle.rs`, `docs/design/settling.md`): `rate` hands back a memory called stale or wrong that still stands, and a recall says how to
   settle contested ones: `supersedes`, or `both_hold` when they don't clash, which retracts the `attacks` edge in the new memory's name. `/mcp` refuses a
   replacing save without `evidence` or `refs`. Nothing here may hide a memory by itself. A decision of the user's (`Belief::users_call`) is only replaced by
-  the user's word: `heed_user` turns any other supersedes into `attacks`, and reads say ASK THE USER (`settle::users_to_settle`). Draw a new kind of supersedes through it.
+  the user's word: `heed_user` turns any other supersedes into `attacks`, and reads say to go by the newer side and ask the user afterwards (`settle::users_to_settle`). Draw a new kind of supersedes through it.
 - **Several people, several stores** (`docs/hosting.md`, off by default): `MEM_TEAM=1` = private memories, seen by their saver only; `MEM_STORES` = several
   stores in one server, by sign-in. Who reads and which store are the thread's (`memory_store::viewing`, `within_store`; a new thread has neither, so
   hand them on). In `pg.rs` write `FROM @beliefs`, `@all_beliefs` for a whole store, and `tenant_id = @tenant` in a write: anything else is refused before it runs.

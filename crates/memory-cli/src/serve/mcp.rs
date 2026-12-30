@@ -591,7 +591,7 @@ fn recalled(query: &str, v: &Value) -> String {
         let flag = if rivals.is_empty() {
             flag
         } else if crate::settle::is_users(v["ask_user"].as_array().map_or(&[], Vec::as_slice), &h["id"]) {
-            format!("{flag}  (CONTESTED: contradicts {}; ask the user which holds)", rivals.join(", "))
+            format!("{flag}  (CONTESTED: contradicts {}; go by the newer one and ask the user afterwards)", rivals.join(", "))
         } else {
             format!("{flag}  (CONTESTED: contradicts {}, and nothing says which is right; check before relying on either)", rivals.join(", "))
         };

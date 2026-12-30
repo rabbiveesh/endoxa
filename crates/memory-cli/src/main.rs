@@ -795,7 +795,7 @@ fn cmd_recall(query: String, limit: usize, no_bridges: bool) {
         n_contested += usize::from(contested);
         let for_user = settle::is_users(&theirs, &serde_json::json!(id));
         n_theirs += usize::from(for_user);
-        let warn = if for_user { "  ⚠ ASK THE USER" } else { "" }.to_string() + &if contested {
+        let warn = if for_user { "  ⚠ ASK THE USER AFTERWARDS" } else { "" }.to_string() + &if contested {
             let named = contest_str(id, &edges, &slug_of);
             let band = sg
                 .by_id(id)
@@ -1461,9 +1461,9 @@ pub(crate) fn ask_core(dir: &std::path::Path, scopes: &[String], question: &str,
     }
 
     if !ask_user.is_empty() {
-        ctx.push_str("\nFOR THE USER TO SETTLE: each of these goes against a decision of the user's. Give both sides and say that the user has to decide:\n");
+        ctx.push_str("\nFOR THE USER TO SETTLE: each of these goes against a decision of the user's. Answer from the one marked newer, give the other side too, and say that the user still has to confirm:\n");
         for x in &ask_user {
-            let side = |k: &str| format!("[{}] {}", x[k]["name"].as_str().unwrap_or("?"), x[k]["claim"].as_str().unwrap_or(""));
+            let side = |k: &str| format!("{}[{}] {}", if x["newer"] == x[k]["id"] { "(newer) " } else { "" }, x[k]["name"].as_str().unwrap_or("?"), x[k]["claim"].as_str().unwrap_or(""));
             ctx.push_str(&format!("- the user decided {} | against it {}\n", side("theirs"), side("against")));
         }
     }

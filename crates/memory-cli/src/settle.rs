@@ -72,21 +72,28 @@ pub fn contested(tools: bool) -> String {
 }
 
 /// The contradictions touching `ids` that only the user can settle, because a side of them is the user's own
-/// decision, rule or preference: that one, and what goes against it.
+/// decision, rule or preference: that one, what goes against it, and which of the two is the newer
+/// (`attacks` edges are drawn from the newer memory, by dates that see through promoted copies).
 pub fn users_to_settle<'a>(g: &Graph, defeated: &HashSet<Id>, ids: impl Iterator<Item = &'a str>) -> Vec<Value> {
+    let ids: Vec<&str> = ids.collect();
     let mut seen: HashSet<(String, String)> = HashSet::new();
-    let mut out = Vec::new();
-    for b in ids.filter_map(|id| g.by_id(id)) {
-        for o in g.disputes(&b.id, defeated) {
-            let (theirs, against) = if b.users_call() { (b, o) } else { (o, b) };
-            if !theirs.users_call() || seen.contains(&(against.id.clone(), theirs.id.clone())) || !seen.insert((theirs.id.clone(), against.id.clone())) {
-                continue;
-            }
-            let side = |b: &Belief| json!({ "id": b.id, "name": g.name(b), "claim": b.claim });
-            out.push(json!({ "theirs": side(theirs), "against": side(against), "both_theirs": against.users_call() }));
+    let mut found: Vec<(usize, Value)> = Vec::new();
+    for (e, r) in g.relations().filter(|(e, r)| r.kind == EdgeKind::Attacks && r.subject != r.object && !defeated.contains(&e.id)) {
+        let Some(at) = ids.iter().position(|id| *id == r.subject || *id == r.object) else { continue };
+        let (Some(newer), Some(older)) = (g.by_id(&r.subject), g.by_id(&r.object)) else { continue };
+        if defeated.contains(&newer.id) || defeated.contains(&older.id) || !(newer.users_call() || older.users_call()) {
+            continue;
         }
+        let pair = if newer.id < older.id { (newer.id.clone(), older.id.clone()) } else { (older.id.clone(), newer.id.clone()) };
+        if !seen.insert(pair) {
+            continue;
+        }
+        let (theirs, against) = if older.users_call() { (older, newer) } else { (newer, older) };
+        let side = |b: &Belief| json!({ "id": b.id, "name": g.name(b), "claim": b.claim });
+        found.push((at, json!({ "theirs": side(theirs), "against": side(against), "both_theirs": against.users_call(), "newer": newer.id, "edge": e.id })));
     }
-    out
+    found.sort_by_key(|x| x.0);
+    found.into_iter().map(|x| x.1).collect()
 }
 
 /// Whether the memory `id` is a side of one of them.
@@ -101,17 +108,21 @@ pub fn under(v: &Value, tools: bool) -> Vec<String> {
     open.then(|| contested(tools)).into_iter().chain(ask_user(theirs, tools)).collect()
 }
 
-/// What an agent that was shown them is told: put it to the user.
+/// What an agent that was shown them is told: work from the newer one, and ask the user afterwards.
 pub fn ask_user(all: &[Value], tools: bool) -> Option<String> {
     if all.is_empty() {
         return None;
     }
-    let line = |x: &Value| format!("[{}] {}", x["name"].as_str().unwrap_or("?"), truncate(x["claim"].as_str().unwrap_or(""), 300));
+    let line = |all: &Value, k: &str| {
+        let x = &all[k];
+        let newer = if all["newer"] == x["id"] { " (newer)" } else { "" };
+        format!("{newer}: [{}] {}", x["name"].as_str().unwrap_or("?"), truncate(x["claim"].as_str().unwrap_or(""), 300))
+    };
     let list: String = all
         .iter()
         .map(|x| {
             let head = if x["both_theirs"] == true { "The user also decided" } else { "Against it" };
-            format!("\n  The user decided: {}\n    {head}: {}", line(&x["theirs"]), line(&x["against"]))
+            format!("\n  The user decided{}\n    {head}{}", line(x, "theirs"), line(x, "against"))
         })
         .collect();
     let save = if tools {
@@ -120,22 +131,23 @@ pub fn ask_user(all: &[Value], tools: bool) -> Option<String> {
         "`mem remember --grounding told_by_user` their answer, with `--supersedes` naming the side that no longer holds, or `--both-hold` naming each"
     };
     Some(format!(
-        "\nASK THE USER: {} with a decision of theirs, and only they can settle it.{list}\n\
-         If your work touches this, show the user both sides and ask which holds. Don't pick one yourself, however well the other side is backed. \
-         If they can't answer now, keep to their decision and put the question in your reply. Then {save}.",
+        "\nASK THE USER AFTERWARDS: {} with a decision of theirs.{list}\n\
+         If your work touches this, take the newer one as current and go ahead without waiting. Then tell the user, in your reply, \
+         what you went by: show them both sides and ask which holds. Don't settle it in memory before they answer. Once they have, {save}.",
         if all.len() == 1 { "a memory conflicts".into() } else { format!("{} memories conflict", all.len()) }
     ))
 }
 
-/// Said to an agent whose save would have overruled the user: the decisions in `names` still stand.
+/// Said to an agent whose save named decisions of the user's to replace: `names` stay in view beside it.
 pub fn kept(names: &[String]) -> Option<String> {
     if names.is_empty() {
         return None;
     }
     let list = names.iter().map(|n| format!("[{n}]")).collect::<Vec<_>>().join(", ");
     Some(format!(
-        "{list} is the user's own decision, so it still stands, and is marked as contradicted for the user to settle. \
-         Ask them which holds. If they have already told you, save that, saying that the user said it, and name the same memory again."
+        "{list} is the user's own decision, so it isn't hidden: both are shown, as a conflict. \
+         Go ahead with the newer one, and ask the user afterwards which holds. \
+         If they have already told you, save that, saying that the user said it, and name the same memory again."
     ))
 }
 

@@ -506,7 +506,8 @@ pub fn quick_recall_in(scopes: &[String], query: &str, kinds: &[&str], limit: us
             if let Some(x) = crate::settle::users_to_settle(&sg, &defeated, std::iter::once(h.0.as_str())).first() {
                 let rival = if x["theirs"]["id"] == h.0.as_str() { "against" } else { "theirs" };
                 // Ahead of the claim, which is cut to fit.
-                h.2 = format!("(contradicts [{}]; ask the user which holds) {}", x[rival]["name"].as_str().unwrap_or("?"), h.2);
+                let age = if x["newer"] == h.0.as_str() { "newer than" } else { "older than" };
+                h.2 = format!("(contradicts [{}], and is {age} it; go by the newer and ask the user afterwards) {}", x[rival]["name"].as_str().unwrap_or("?"), h.2);
             }
         }
     }

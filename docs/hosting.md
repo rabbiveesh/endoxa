@@ -97,8 +97,8 @@ outdated before one is hidden.
 - **Why 4,000.** On 2026-12-30 a day's 186 new memories made about 2,200 pairs, and the 2,078 memories not looked at
   yet about 20,000. 4,000 keeps up with the new ones and works off the rest in about 11 days. The limit before was 300.
 - **Order.** The newest memories first, then the older ones it hasn't reached.
-- **Your own decisions are never hidden by it.** Where a newer finding goes against one, both stay, and an agent that
-  recalls either is told to ask you (`docs/design/settling.md`).
+- **Your own decisions are never hidden by it.** Where a newer finding goes against one, both stay. An agent that
+  recalls either goes by the newer one and asks you afterwards (`docs/design/settling.md`).
 - **Cost.** Measured on the first run at this limit (2026-12-30): 4,012 pairs in 30 minutes for $1.08 at list prices,
   so $0.00027 a pair, nearly all of it Haiku. About $0.60 a day once only new memories are left, going by 2,200 pairs.
   `mem stats` shows the tokens it used, by model (`tokens`, `cleanup`).

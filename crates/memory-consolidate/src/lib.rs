@@ -427,14 +427,15 @@ impl Orchestrator {
 }
 
 /// A decision of the user's is never hidden on anyone else's word. Where `p` would do that, the two are
-/// marked as contradicting each other instead: both stay in view, and the reader is told to ask.
+/// marked as contradicting each other instead: both stay in view, and the reader is told to work from the
+/// newer one and ask the user afterwards.
 pub fn heed_user(g: &Graph, mut p: LinkProposal) -> LinkProposal {
     let overrules = p.kind == EdgeKind::Supersedes
         && g.by_id(&p.object).is_some_and(Belief::users_call)
         && !g.by_id(&p.subject).is_some_and(Belief::from_user);
     if overrules {
         p.kind = EdgeKind::Attacks;
-        p.rationale = format!("goes against the user's own decision, which stands until they say otherwise; {}", p.rationale);
+        p.rationale = format!("goes against the user's own decision, which only they can take back; {}", p.rationale);
     }
     p
 }
