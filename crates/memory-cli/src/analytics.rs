@@ -546,6 +546,10 @@ struct Group {
     put_right: HashSet<String>,
     /// Saves that settled a contradiction by saying how both sides hold.
     both_hold: usize,
+    /// Reads that told the agent to ask the user, and saves that didn't get to overrule the user.
+    ask_user: usize,
+    kept: usize,
+    clashes: usize, // pairs the clean-up left for the user to settle
     agent_saves: usize,
     named: usize,
     chats: usize,
@@ -751,6 +755,7 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
         g.alike[0] += usize::from(e["cmd"] == "remember" && e["alike"].as_array().is_some_and(|a| !a.is_empty()) && e["id"].is_string());
         g.alike[1] += usize::from(e["again"] == true && e["supersedes"] == true);
         g.by_words += usize::from(e["cmd"] == "recall" && e["mode"] == "lexical" && e["via"] == "mcp");
+        g.ask_user += usize::from(e["ask_user"].as_u64().unwrap_or(0) > 0);
         if let Some(why) = e["no_vector"].as_str() {
             *g.no_vector.entry(why.to_string()).or_default() += 1;
         }
@@ -784,6 +789,7 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
                 for (i, k) in ["swept", "pairs", "stale", "bridges", "rechecked", "split"].iter().enumerate() {
                     g.cleaned[i] += e[*k].as_u64().unwrap_or(0) as usize;
                 }
+                g.clashes += e["clashes"].as_u64().unwrap_or(0) as usize;
                 g.unswept = e["left"].as_u64().or(g.unswept);
             }
             // Not a new memory: a try that will be made again, or an old one checked late.
@@ -876,6 +882,7 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
             }
             "remember" => {
                 g.remembers += 1;
+                g.kept += usize::from(e["kept"].as_u64().unwrap_or(0) > 0);
                 g.both_hold += usize::from(e["both_hold"].as_u64().unwrap_or(0) > 0);
                 let done: Vec<String> = ids(&e["replaced"]).filter(|x| g.to_settle.contains(x)).collect();
                 g.put_right.extend(done);
@@ -1069,6 +1076,9 @@ pub fn cmd_stats(by: Option<String>, since: Option<u64>, repo: Option<String>) {
         }
         if g.to_settle.len() + g.both_hold > 0 {
             println!("  settling  {} memories rated no longer true were handed back, {} replaced since · {} contradiction(s) settled as both holding", g.to_settle.len(), g.put_right.len(), g.both_hold);
+        }
+        if g.ask_user + g.kept + g.clashes > 0 {
+            println!("  ask user  {} read(s) showed a conflict with a decision of the user's · {} save(s) didn't get to overrule one · {} found by the clean-up", g.ask_user, g.kept, g.clashes);
         }
         println!("  other     ask {} · forget {} ({} memories held again)\n", g.asks, g.forgets, g.restored);
     }

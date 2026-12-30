@@ -204,7 +204,8 @@ impl Sweeper {
 
     /// Judge candidates through the two gates. `propose` and `refute` take (older, newer) and
     /// return None on judge error (the pair is left un-judged for a future run). Emits one
-    /// double-verified `supersedes` proposal (newer -> older) per confirmed pair; `record` is
+    /// double-verified `supersedes` proposal (newer -> older) per confirmed pair, or an `attacks` one
+    /// where the older is the user's own decision (`heed_user`); `record` is
     /// called with (pair_key, verdict-str) for every completed judgment so the caller can
     /// persist the ledger incrementally.
     pub fn run(
@@ -235,7 +236,7 @@ impl Sweeper {
             }
             st.confirmed += 1;
             record(&key, "confirmed", &p.why);
-            props.push(LinkProposal {
+            props.push(heed_user(g, LinkProposal {
                 kind: EdgeKind::Supersedes,
                 subject: c.newer.clone(),
                 object: c.older.clone(),
@@ -245,7 +246,7 @@ impl Sweeper {
                     p.why, c.sim, r.why
                 ),
                 linker: "sweep@1".into(),
-            });
+            }));
         }
         (props, st)
     }
@@ -418,11 +419,25 @@ impl Orchestrator {
         let mut props = Vec::new();
         for l in &self.linkers {
             if cadences.contains(&l.cadence()) {
-                props.extend(l.link(ctx));
+                props.extend(l.link(ctx).into_iter().map(|p| heed_user(ctx.graph, p)));
             }
         }
         props
     }
+}
+
+/// A decision of the user's is never hidden on anyone else's word. Where `p` would do that, the two are
+/// marked as contradicting each other instead: both stay in view, and the reader is told to work from the
+/// newer one and ask the user afterwards.
+pub fn heed_user(g: &Graph, mut p: LinkProposal) -> LinkProposal {
+    let overrules = p.kind == EdgeKind::Supersedes
+        && g.by_id(&p.object).is_some_and(Belief::users_call)
+        && !g.by_id(&p.subject).is_some_and(Belief::from_user);
+    if overrules {
+        p.kind = EdgeKind::Attacks;
+        p.rationale = format!("goes against the user's own decision, which only they can take back; {}", p.rationale);
+    }
+    p
 }
 
 // --- Linker 1: supersede-from-hint (Cheap, OnWrite, no LLM) -----------------------------
@@ -1128,6 +1143,29 @@ mod sweeper_tests {
         let cands = sw.candidates(&g, &HashSet::new(), &v, &HashSet::new(), Some("2026-03-01T00:00:00Z"));
         assert_eq!(cands.len(), 2);
         assert!(cands.iter().all(|p| p.newer == "b_c"));
+    }
+
+    #[test]
+    fn only_the_users_word_hides_the_users_decision() {
+        let edge = |kind: &str, by: &str, newer: &str, author: &str| {
+            let mut old = belief("b_old", "old", "2026-01-01T00:00:00Z");
+            old.aspects.kind = Some(kind.into());
+            old.aspects.grounding = Some(by.into());
+            let mut new = belief("b_new", "new", "2026-02-01T00:00:00Z");
+            new.aspects.grounding = Some(newer.into());
+            new.author_kind = author.into();
+            let g = Graph::from_beliefs(vec![old, new]);
+            let c = [SweepCandidate { sim: 0.9, older: "b_old".into(), newer: "b_new".into() }];
+            let (props, _) = Sweeper { threshold: 0.8 }.run(&g, &c, &mut |_, _| yes("x"), &mut |_, _| yes("y"), &mut |_, _, _| {});
+            props[0].kind.clone()
+        };
+        for kind in ["decision", "rule", "preference"] {
+            assert_eq!(edge(kind, "told_by_user", "measured", "agent"), EdgeKind::Attacks);
+        }
+        assert_eq!(edge("decision", "told_by_user", "told_by_user", "agent"), EdgeKind::Supersedes, "they changed their mind");
+        assert_eq!(edge("decision", "told_by_user", "measured", "human"), EdgeKind::Supersedes, "they wrote it themselves");
+        assert_eq!(edge("decision", "read_in_code", "measured", "agent"), EdgeKind::Supersedes, "an agent's own decision");
+        assert_eq!(edge("event", "told_by_user", "measured", "agent"), EdgeKind::Supersedes, "no decision");
     }
 
     #[test]

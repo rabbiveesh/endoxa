@@ -372,6 +372,17 @@ impl Belief {
         if self.first_said.is_empty() { &self.txn_time } else { &self.first_said }
     }
 
+    /// It is the user's own word: they told an agent, or wrote it themselves.
+    pub fn from_user(&self) -> bool {
+        self.author_kind == "human" || self.aspects.grounding.as_deref() == Some("told_by_user")
+    }
+
+    /// A decision, rule or preference of the user's. Only their own word replaces it: anything else that
+    /// goes against it is shown beside it, for them to settle (docs/design/settling.md).
+    pub fn users_call(&self) -> bool {
+        self.from_user() && matches!(self.aspects.kind.as_deref(), Some("decision" | "rule" | "preference"))
+    }
+
     /// Was this claim — per its declared validity window — true of the world at `date`?
     /// (ISO date or datetime; only date parts are compared.) A belief with no window claims
     /// no dated validity → true. This is the bitemporal second axis: `as_of` answers "did we

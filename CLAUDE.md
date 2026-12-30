@@ -98,7 +98,8 @@ L0 Belief Log      append-only Merkle DAG · provenance · justification  [SOURC
   `deploy/ship.sh` deploys. `touch .paused` in a store of files refuses saves while it is moved.
 - **Settling** (`src/settle.rs`, `docs/design/settling.md`): `rate` hands back a memory called stale or wrong that still stands, and a recall says how to
   settle contested ones: `supersedes`, or `both_hold` when they don't clash, which retracts the `attacks` edge in the new memory's name. `/mcp` refuses a
-  replacing save without `evidence` or `refs`. Nothing here may hide a memory by itself.
+  replacing save without `evidence` or `refs`. Nothing here may hide a memory by itself. A decision of the user's (`Belief::users_call`) is only replaced by
+  the user's word: `heed_user` turns any other supersedes into `attacks`, and reads say to go by the newer side and ask the user afterwards (`settle::users_to_settle`). Draw a new kind of supersedes through it.
 - **Several people, several stores** (`docs/hosting.md`, off by default): `MEM_TEAM=1` = private memories, seen by their saver only; `MEM_STORES` = several
   stores in one server, by sign-in. Who reads and which store are the thread's (`memory_store::viewing`, `within_store`; a new thread has neither, so
   hand them on). In `pg.rs` write `FROM @beliefs`, `@all_beliefs` for a whole store, and `tenant_id = @tenant` in a write: anything else is refused before it runs.
@@ -204,7 +205,8 @@ better instead of guessing, so **anything a change does that could matter must b
     These chain into drill-downs.
   - remember: `scope`, `kind`, `prejudge` (accepted|rejected|unavailable), `linked`, `supersedes`,
     `alike` (ids of current memories that say nearly the same, which the author was told of; absent = it didn't look), `waited` (ms in line for its turns), `again` (the same memory was already on file, so nothing was written), `resolves` (`mem plan resolve` made it),
-    `replaced` (ids the author named to replace, copies included), `both_hold` (contradictions it settled as both holding).
+    `replaced` (ids the author named to replace, copies included), `both_hold` (contradictions it settled as both holding),
+    `kept` (how many decisions of the user's it named and didn't get to overrule).
   - `via` = `mcp-local` on any of these when `mem mcp` ran it (absent = the command). mcp_local (a session's server starting): `offers`.
   - `tokens` on any of these: what its Claude API calls used, `{model: [in, out]}` (absent = none, or another provider).
   - `busy` on a recall, remember or ask: a server turned it away (`backlog.rs`). `mem stats` counts it as neither
@@ -218,7 +220,8 @@ better instead of guessing, so **anything a change does that could matter must b
     `named` (an agent said which conversation it is), `named_by` (cloud|local|chat, before = the name this conversation gave on an earlier save, or app when only Claude's app said it), `app_session` (the form of what Claude's app said: cloud|local|chat|unknown|empty|absent, `object(keys)`, `untrusted` from another app), `sent` (names of the headers and `_meta` keys that came with it, never values). The `remember` it leads to
     has `save`, `tries`, `age`, and `retry`/`part`/`recheck` when it isn't the first.
   - link (a saved memory's edges): `ok`, `edges`. job_failed: `kind`, `tries`.
-  - cleanup: `swept`, `pairs`, `stale`, `dreamt`, `bridges`, `rechecked`, `split`, `errors`, `slow`, `exported` (bytes), `left` (memories not looked at yet).
+  - `ask_user` on a recall, expand, view or ask: how many conflicts with a decision of the user's it showed.
+  - cleanup: `swept`, `pairs`, `stale`, `clashes` (pairs left for the user to settle), `dreamt`, `bridges`, `rechecked`, `split`, `errors`, `slow`, `exported` (bytes), `left` (memories not looked at yet).
   - db: `action` (status|import|export|reindex|tenants), `step`/`state` (tenants), `added`/`skipped`/`conflicts`/`unreadable`/`vectors`, `failed`.
   - resolve (`mem plan resolve`): `outcome` (dead_end|confirmed|dropped), `id` (the lead), `settled`
     (it already was), `found`/`empty` on the error exits.
@@ -257,6 +260,7 @@ better instead of guessing, so **anything a change does that could matter must b
   - claude: startup sign-ins as the Fly machine, failures
   - savers: agent saves that named their conversation, how many of those a chat, saves sent back for not naming it
   - saves: accepted, late, not stored; jobs that failed; clean-ups and what they found
+  - ask user: reads that showed a conflict with a decision of the user's, saves that didn't get to overrule one, conflicts the clean-up found
   - settling: memories handed back to their rater, replaced since, contradictions settled as both holding
   - names: refs that named several memories, by what was asked for
   - tokens: the Claude API's, by command and model
