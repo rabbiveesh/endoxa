@@ -74,7 +74,7 @@ opens `/authorize`; you see which app is asking, continue to Google, and only an
 | `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID` | sign in to the Claude API as this Fly machine, with no key (see [below](#signing-in-to-claude)). `ANTHROPIC_WORKSPACE_ID` too, if the rule covers more than one workspace |
 | `ANTHROPIC_API_KEY` | a Claude API key instead. If both are set, the key wins |
 | `MEM_DATABASE_URL` | the Postgres that holds the store. A direct address, not a pooler's: sessions set their own time limits. At most 10 connections per server |
-| `MEM_CLEANUP_PAIRS` | how many pairs of memories the daily clean-up may have judged a day (4,000 unless set). Each costs a call to `SWEEP_MODEL`; `mem stats` shows the tokens |
+| `MEM_CLEANUP_PAIRS` | how many pairs of memories the daily clean-up may have judged a day (4,000 unless set), see [below](#the-daily-check-for-outdated-memories) |
 | `AWS_ENDPOINT_URL_S3`, `BUCKET_NAME`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` | where the nightly copy goes, any S3-compatible bucket (region `auto` unless set). Unset, there is no copy |
 | `EMBED_MODEL` | what embeds. Unset is nomic on the machine; `cloudflare:@cf/qwen/qwen3-embedding-0.6b` is Cloudflare |
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` | for Cloudflare: the account, and a token that can only use Workers AI |
@@ -85,6 +85,25 @@ Claude Code rather than this server), so $200 covers roughly 600 to 900 saves a 
 
 If the sign-in to Claude fails or the account is out of credit, saves still work: they are stored, wait ten minutes for a
 check, and are then filed unchecked. The clean-up checks those again.
+
+## The daily check for outdated memories
+
+Once a day the clean-up looks for memories that a newer one has made untrue. It compares pairs of memories that are
+close in meaning: `SWEEP_MODEL` (Haiku) judges each pair, and `REFUTE_MODEL` (Sonnet) checks the few it calls
+outdated before one is hidden.
+
+- **The limit is 4,000 pairs a day**, set as `MEM_CLEANUP_PAIRS` in `fly.toml`. It holds for the whole day (UTC),
+  however often a deploy starts the clean-up. A memory that was begun is finished, so a day can go over by a few pairs.
+- **Why 4,000.** On 2026-12-30 a day's 186 new memories made about 2,200 pairs, and the 2,078 memories not looked at
+  yet about 20,000. 4,000 keeps up with the new ones and works off the rest in about 11 days. The limit before was 300.
+- **Order.** The newest memories first, then the older ones it hasn't reached.
+- **Cost.** An estimate from prompt lengths and list prices, not a measurement: $0.0002 to $0.0005 a pair, so $0.80 to
+  $2 on a day that reaches the limit, and about half of that once only new memories are left. `mem stats` shows the
+  tokens it really used, by model (`tokens`, `cleanup`).
+- **Is it keeping up?** The `status` tool gives the memories not looked at yet (`unswept`), and reports a problem when
+  there are more than the day before.
+- **To change it,** edit `MEM_CLEANUP_PAIRS` in `fly.toml` and run `deploy/ship.sh`. A lower number spends less and
+  leaves more for later. Under about 2,200, a day like that one adds more than the check gets through.
 
 ## Deploying to Fly
 

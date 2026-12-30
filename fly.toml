@@ -14,6 +14,9 @@ primary_region = "iad"
   # Checks each verdict that a memory is out of date, before it is hidden.
   REFUTE_MODEL = "anthropic:sonnet"
   ASK_MODEL = "anthropic:sonnet"
+  # The daily clean-up: how many pairs of memories it may compare a day to find outdated ones. Each is a call to
+  # SWEEP_MODEL. What it costs, and how to change it: docs/hosting.md, "The daily check for outdated memories".
+  MEM_CLEANUP_PAIRS = "4000"
   # EMBED_MODEL isn't here: it is set as a secret once the store has that model's vectors (docs/hosting.md).
 
   # Asleep when idle: after this long without a request, and with its judging done, the server exits
